@@ -30,10 +30,9 @@ jobs:
         include:
           - { os: ubuntu-latest, python: "3.11" }
           - { os: ubuntu-latest, python: "3.14" }
-          # The suite has only ever run on Linux. Drop `experimental` for a
-          # platform once it passes there.
+          - { os: windows-latest, python: "3.14" }
+          # The suite has never run on macOS. Drop `experimental` once it passes.
           - { os: macos-latest, python: "3.14", experimental: true }
-          - { os: windows-latest, python: "3.14", experimental: true }
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental || false }}
     timeout-minutes: 10
