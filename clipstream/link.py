@@ -1,0 +1,86 @@
+"""Frames over a :class:`Transport`: spots new ones, tolerates a busy clipboard.
+
+Used by the engine thread only, without the connection's lock held."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from typing import Optional
+
+from .frame import Frame, looks_like_frame
+from .transport import ClipboardBusy, Transport
+
+
+class FrameLink:
+    def __init__(self, transport: Transport, role: int, cipher,
+                 io_timeout: float, log: Callable[..., None]):
+        self.transport = transport
+        self._role = role
+        self._cipher = cipher
+        self._io_timeout = io_timeout
+        self._log = log
+        self._slot_text: Optional[str] = None  # last text known to be on the clipboard
+        self._seen_token: object = object()
+        self._failing: dict[str, float] = {}   # operation -> time of first failure
+        self._clobbered = False
+        self.undecodable = 0  # frames seen that we can't read: other password?
+
+    def read(self, force: bool = False) -> Optional[Frame]:
+        """The peer's frame if the clipboard holds one we haven't seen.
+        ``force`` looks at the text even if the change counter stands still."""
+        ok, tok = self._io("token")
+        if not ok or (tok is not None and tok == self._seen_token and not force):
+            return None
+        ok, text = self._io("read")
+        if not ok or text is None:
+            return None  # token not recorded: we'll look again next time
+        self._seen_token = tok
+        if text == self._slot_text:
+            return None
+        self._slot_text = text
+        f = Frame.unpack(text, self._cipher)
+        if f is None:
+            if looks_like_frame(text):
+                self.undecodable += 1
+            else:
+                self._clobbered = True
+            return None
+        if f.src == self._role:
+            return None
+        self._log("READ ", f)
+        return f
+
+    def write(self, f: Frame) -> bool:
+        """Put ``f`` on the clipboard -> False if that is busy."""
+        text = f.pack(self._cipher)
+        ok, _ = self._io("write", text)
+        if not ok:
+            return False
+        self._slot_text = text
+        # If the peer wrote between our write and this token() call its frame is
+        # masked. That is repaired by the forced read before any retransmission.
+        ok, tok = self._io("token")
+        if ok:
+            self._seen_token = tok
+        self._log("WROTE", f)
+        return True
+
+    def take_clobbered(self) -> bool:
+        """True if foreign text has replaced a frame since the last call."""
+        was, self._clobbered = self._clobbered, False
+        return was
+
+    def _io(self, name: str, *args):
+        """Run a transport operation -> (ok, value). A busy clipboard is
+        tolerated until it has been unusable for ``io_timeout``."""
+        try:
+            value = getattr(self.transport, name)(*args)
+        except ClipboardBusy as e:
+            now = time.monotonic()
+            self._log("BUSY", name, e)
+            if now - self._failing.setdefault(name, now) > self._io_timeout:
+                raise
+            return False, None
+        self._failing.pop(name, None)
+        return True, value

@@ -1,6 +1,6 @@
 ---
 name: perf-check
-description: Measure whether a change makes clipstream faster or slower, against a base commit. Use before finishing any change to stream, frame, secure, clipboard or transfer, when asked to optimise something, and before stating any performance figure.
+description: Measure whether a change makes clipstream faster or slower, against a base commit. Use before finishing any change to clipstream other than the command line, when asked to optimise something, and before stating any performance figure.
 ---
 
 # Performance check

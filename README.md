@@ -45,7 +45,7 @@ Modelled throughput with 256 KiB frames, 4 MiB of data and 30 ms polling
   lets a peer *cheaply reject* foreign clipboard content (a human pressing
   Ctrl+C) without a full decode; `src` (role) lets a peer never mistake its own
   frame for the other's.
-* **Reliable stream** (`stream.py`): a **per-direction stop-and-wait ARQ**
+* **Reliable stream** (`stream.py`, `protocol.py`): a **per-direction stop-and-wait ARQ**
   (window 1 — forced by the single-slot medium). Full duplex is emulated by
   *piggybacking*: every frame carries the sender's unacked segment **and** a
   cumulative ACK of the other direction, so a frame never loses information by

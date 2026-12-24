@@ -1,0 +1,69 @@
+"""When to repeat an unanswered frame, derived from measured round trips."""
+
+from __future__ import annotations
+
+import random
+from typing import Optional
+
+
+class RetransmitTimer:
+    """``base``: timeout until a round trip has been measured; ``cap``: upper
+    bound for the backed-off timeout; ``poll``: clipboard poll interval."""
+
+    def __init__(self, base: float, cap: float, poll: float):
+        self._base = base
+        self._min = min(base, 0.1)
+        self._cap = cap
+        self._poll = poll
+        self._sent_at: dict[int, float] = {}  # tx -> time written
+        self.srtt: Optional[float] = None     # smoothed round trip
+        self._rttvar = 0.0
+        self._backoff = 1.0
+        self._wrote_at = 0.0
+        self._deadline = 0.0
+        self.data_acked = False  # else only small handshake frames were measured
+
+    def timeout(self) -> float:
+        """The current timeout, before backoff."""
+        if self.srtt is None:
+            return self._base
+        # Keep a margin even if round trips look steady: a needless rewrite of a
+        # big frame costs far more than noticing a rare loss a little later.
+        rto = self.srtt + max(4 * self._rttvar, self.srtt / 2, 2 * self._poll)
+        if not self.data_acked:
+            rto = max(rto, self._base)
+        return min(max(rto, self._min), max(self._cap, 2 * self.srtt))
+
+    def expired(self, now: float) -> bool:
+        return now >= self._deadline
+
+    def back_off(self):
+        self._backoff *= 2
+
+    def reset_backoff(self):
+        self._backoff = 1.0
+
+    def frame_sent(self, tx: int, now: float):
+        """Frame number ``tx`` has been written: restart the timer."""
+        self._wrote_at = now
+        self._sent_at[tx] = now
+        self._sent_at.pop(tx - 64, None)
+        rto = self.timeout()
+        wait = min(rto * self._backoff, max(rto, self._cap))
+        # Jitter, so two waiting peers don't keep colliding.
+        self._deadline = now + wait * random.uniform(1.0, 1.3)
+
+    def frame_answered(self, tx: int, now: float):
+        """The peer just answered our frame number ``tx``."""
+        if tx not in self._sent_at:
+            return
+        rtt = now - self._sent_at[tx]
+        if self.srtt is None:
+            self.srtt, self._rttvar = rtt, rtt / 2
+        else:
+            self._rttvar += (abs(rtt - self.srtt) - self._rttvar) / 4
+            self.srtt += (rtt - self.srtt) / 8
+
+    def answer_pending(self, now: float) -> bool:
+        """True if our last frame is too recent for the peer to have seen it."""
+        return self.srtt is not None and now - self._wrote_at < self.srtt

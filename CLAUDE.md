@@ -35,7 +35,12 @@ cli ──> transfer ──> stream ──> frame, secure, transport
 |---|---|
 | `frame` | wire format: bytes <-> clipboard text. No I/O, no state |
 | `secure` | encryption of a frame's bytes |
-| `stream` | the protocol: reliability, flow control, timing, lifecycle |
+| `stream` | `Connection`: public API, engine thread, locking; wires up the parts below |
+| `protocol` | the state machine: what a frame means, what to write next. No I/O, threads or clock |
+| `buffers` | the two directions: queued, in flight, received |
+| `segment` | cutting and compressing the stream into segments |
+| `timer` | when to retransmit |
+| `link` | reading and writing frames through a `Transport` |
 | `transport` | the port: what the core needs from a clipboard, and its errors |
 | `clipboard` | platform back ends behind `Backend`, and the real `Transport` |
 | `transfer` | files and folders as a tar stream over a connection |
@@ -48,8 +53,8 @@ exceptions to `KNOWN`.
   differs per platform stays in `clipboard.py`.
 - Add behaviour with a new class behind an existing interface (a `Backend`, a
   `Transport`), not with platform or mode checks in the core.
-- `Connection` already does too much. Do not grow it: put new logic in its own small
-  class and have `Connection` use it.
+- Keep `Connection` to threads, locks and the public API. Protocol decisions go in
+  `protocol.py`, which stays free of I/O and takes the time as an argument.
 - Pass collaborators in; create them in `cli`. Tests should not need to patch globals.
 - Apply SOLID to remove a real problem, not in advance. No interface with a single
   implementation unless it breaks a dependency on I/O, time or a platform.
@@ -57,7 +62,8 @@ exceptions to `KNOWN`.
 
 ## Protocol invariants
 
-Use the `protocol-change` skill for any change to `frame.py` or the engine in `stream.py`.
+Use the `protocol-change` skill for any change to `frame.py` or the engine (`stream.py`
+and the modules only it uses).
 
 - The clipboard holds one value and each write replaces it, so there is at most one
   segment in flight per direction. No sliding window.
@@ -84,7 +90,7 @@ Do not make code harder to read for a gain the benchmark cannot show.
 ## Definition of done
 
 - `run_all.py`, `ruff check` and `mypy` pass. A bug fix comes with a test that failed before.
-- Changes to `stream`, `frame`, `secure`, `clipboard` or `transfer`: benchmarked, no regression.
+- Changes to anything but `cli`: benchmarked, no regression.
 - README updated if behaviour, flags, limits or quoted figures changed.
 - Say what was not verified. The Windows back end is only tested against a stand-in API;
   X11, macOS and real RDP/VM links are untested.

@@ -1,0 +1,318 @@
+"""The protocol's state machine: what a received frame means, what to write next.
+
+No threads, clocks, clipboard access or locking in here: time is passed in, and
+`Connection` calls everything with its lock held. See ``stream.py`` for the
+overview and ``frame.py`` for the wire format.
+"""
+
+from __future__ import annotations
+
+import enum
+import secrets
+from typing import Optional
+
+from .buffers import ReceiveBuffer, SendBuffer
+from .frame import (
+    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN,
+    Frame, ROLE_ACTIVE, ROLE_PASSIVE,
+)
+from .timer import RetransmitTimer
+
+HOLD_PROBE = 2.0             # probe a full peer after this long without news
+
+
+class State(enum.Enum):
+    LISTEN = enum.auto()       # passive, no peer yet
+    SYN_SENT = enum.auto()     # active, waiting for SYN-ACK
+    SYN_RCVD = enum.auto()     # passive, SYN seen but peer not proven alive
+    ESTABLISHED = enum.auto()
+    CLOSED = enum.auto()
+
+
+class Due(enum.Enum):
+    """Is it time to write a frame?"""
+    NOTHING = enum.auto()
+    NOW = enum.auto()          # we have news for the peer
+    REPEAT = enum.auto()       # the peer hasn't answered in time
+
+
+class Protocol:
+    """One end of a connection. ``error`` is set once it has failed; if
+    ``rst_reason`` is set, the peer still has to be told."""
+
+    def __init__(self, active: bool, send: SendBuffer, recv: ReceiveBuffer,
+                 timer: RetransmitTimer, idle_timeout: Optional[float], linger: float):
+        self.role = ROLE_ACTIVE if active else ROLE_PASSIVE
+        # high half: the active peer's nonce; low half: the passive peer's
+        self.session = (secrets.randbelow(0xFFFFFFFF) + 1) << 32 if active else 0
+        self.state = State.SYN_SENT if active else State.LISTEN
+        self.error: Optional[str] = None
+        self.rst_reason: Optional[str] = None
+
+        self.send = send
+        self.recv = recv
+        self.timer = timer
+        self._idle_timeout = idle_timeout or None
+        self._keepalive = min(10.0, idle_timeout / 4) if idle_timeout else None
+        self._linger = linger
+
+        # what we owe the peer
+        self._owe_now = active           # write a frame at once (SYN, ACK, ...)
+        self._owe_later = False          # ... when the retransmit timer fires
+
+        self._tx = 0                     # number of the last frame we built
+        self._peer_tx = 0                # ... and of the newest from the peer
+        self._last_heard = 0.0
+        self._closed_at: Optional[float] = None
+        self._fin_after_eof = False      # every frame with our FIN acks theirs
+
+    # -- status ---------------------------------------------------------------
+    @property
+    def connecting(self) -> bool:
+        return self.state in (State.LISTEN, State.SYN_SENT, State.SYN_RCVD)
+
+    @property
+    def closed_cleanly(self) -> bool:
+        """Both streams were completely delivered."""
+        return self._closed_at is not None
+
+    def linger_time(self) -> float:
+        return min(max(self._linger, 3 * self.timer.timeout()), 5.0)
+
+    def finished(self, now: float) -> bool:
+        """True once there is nothing left to do for either side."""
+        if self.error is not None:
+            return self.rst_reason is None
+        if self.state != State.CLOSED or self._owe_now:
+            return False
+        assert self._closed_at is not None  # set by _set_closed()
+        # We only know the peer got our last ACK if our own FIN carried it.
+        return self._fin_after_eof or now - self._closed_at > self.linger_time()
+
+    # -- events ---------------------------------------------------------------
+    def fail(self, msg: str, tell_peer: bool = True):
+        if self.error is None:
+            self.error = msg
+            if tell_peer:
+                self.rst_reason = msg
+
+    def data_read(self) -> bool:
+        """The app has read from the receive buffer -> True if the peer should
+        hear about it now."""
+        if not self.recv.reopened():
+            return False
+        self._owe_now = True  # window update
+        return True
+
+    def abort(self, reason: str):
+        """Drop the connection because our side says so."""
+        if self.state != State.CLOSED and self.error is None:
+            self.error = f"connection aborted: {reason}"
+            self.rst_reason = reason
+
+    def shut_down(self):
+        """Tell the peer we're leaving, unless everything is done already."""
+        if self.state != State.CLOSED and self.rst_reason is None:
+            self.rst_reason = "peer shut down"
+
+    def check_alive(self, now: float) -> bool:
+        """Fail if the peer has been silent for too long -> False if so."""
+        if (self._idle_timeout and self.state == State.ESTABLISHED
+                and now - self._last_heard > self._idle_timeout):
+            self.fail(f"no response from peer for {self._idle_timeout:g}s")
+            return False
+        return True
+
+    def frame_written(self, f: Frame, ok: bool, now: float):
+        if ok:
+            self.timer.frame_sent(f.tx, now)
+        else:
+            self._owe_now = True  # clipboard busy: try again next poll
+
+    # -- inbound --------------------------------------------------------------
+    def wants_data(self, f: Frame) -> bool:
+        """True if ``f`` carries the segment we are waiting for."""
+        return (bool(f.flags & F_DATA) and f.seq == self.recv.next_seq
+                and f.session == self.session)
+
+    def on_frame(self, f: Frame, data: Optional[bytes], now: float):
+        """Handle a frame from the peer; ``data`` is its unpacked segment if
+        `wants_data`."""
+        if self.error is not None:
+            return
+        same_peer = f.session >> 32 == self.session >> 32
+        if self.role == ROLE_PASSIVE and f.flags & F_SYN and not f.flags & F_ACK:
+            self._on_syn(f, same_peer)
+        elif self.state == State.LISTEN:
+            pass  # only a SYN can start a connection
+        elif (self.state in (State.SYN_SENT, State.SYN_RCVD)
+                and f.flags & F_RST and same_peer):
+            self._on_refused(f)
+        elif self.state == State.SYN_SENT:
+            if same_peer and f.flags & F_SYN and f.session & 0xFFFFFFFF:
+                self._on_syn_ack(f, now)
+        elif f.session == self.session and f.tx > self._peer_tx:
+            self._on_peer_frame(f, data, now)
+        # else: another connection, or an old frame resurfacing
+
+    def _on_syn(self, f: Frame, same_peer: bool):
+        # A stale SYN can sit on the clipboard long after its author gave up. So
+        # until the peer proves it is alive by answering our SYN-ACK, any newer
+        # SYN replaces the session, and nothing but a SYN can start one.
+        if self.state in (State.LISTEN, State.SYN_RCVD):
+            if self.state == State.LISTEN or not same_peer:
+                self.session = f.session | (secrets.randbelow(0xFFFFFFFF) + 1)
+                self.state = State.SYN_RCVD
+                self.timer.reset_backoff()
+                self._peer_tx = 0
+            if f.tx > self._peer_tx:
+                self._peer_tx = f.tx
+                self._owe_now = True
+        elif self.state == State.ESTABLISHED and not same_peer:
+            self.fail("peer restarted with a new connection", tell_peer=False)
+
+    def _on_refused(self, f: Frame):
+        if self.role == ROLE_PASSIVE:
+            self.state, self.session = State.LISTEN, 0  # that peer gave up
+            self._owe_now = False
+        else:
+            self.fail(self._rst_text(f), tell_peer=False)
+
+    def _on_syn_ack(self, f: Frame, now: float):
+        self.session = f.session
+        self.state = State.ESTABLISHED
+        self._heard(f, now)
+        self._owe_now = True  # third leg of the handshake
+        self.timer.frame_answered(f.echo, now)
+
+    def _on_peer_frame(self, f: Frame, data: Optional[bytes], now: float):
+        """A new frame of this connection, after the peer's handshake."""
+        self._heard(f, now)
+        if f.flags & F_RST:
+            self._on_rst(f, now)
+            return
+        if f.flags & F_SYN:
+            self._owe_now = True  # our third leg was lost
+            return
+        if self.state == State.SYN_RCVD:
+            self.state = State.ESTABLISHED
+            self.timer.frame_answered(f.echo, now)
+
+        self.send.peer_hold = bool(f.flags & F_HOLD)
+        if f.flags & F_PING:
+            self._owe_now = True
+
+        acked = self.send.acknowledge(f.ack)
+        if acked is not None:
+            self.timer.data_acked = self.send.bytes_acked > 0
+            if f.echo >= acked.first_tx:
+                self.timer.frame_answered(f.echo, now)
+
+        if f.flags & (F_DATA | F_FIN):
+            if f.seq == self.recv.next_seq:
+                self.recv.accept(data, fin=bool(f.flags & F_FIN))
+                self._owe_now = True
+            elif f.seq < self.recv.next_seq:
+                self._on_duplicate(now)
+
+        if self.state != State.CLOSED and self.recv.eof and self.send.fin_acked:
+            self._set_closed(now)
+
+    def _on_duplicate(self, now: float):
+        # Our ACK was lost, or is still on its way if we wrote it less than a
+        # round trip ago; then only repeat it if needed.
+        if self.state != State.CLOSED and self.timer.answer_pending(now):
+            self._owe_later = True
+        else:
+            self._owe_now = True
+        if self.state == State.CLOSED:
+            self._closed_at = now  # peer still closing: keep lingering
+
+    def _on_rst(self, f: Frame, now: float):
+        if self.state == State.CLOSED:
+            return
+        if self.recv.eof and not self.send.has_undelivered:
+            self._set_closed(now)  # nothing was lost in either direction
+            self._fin_after_eof = True
+        else:
+            self.fail(self._rst_text(f), tell_peer=False)
+
+    def _heard(self, f: Frame, now: float):
+        self._peer_tx = f.tx
+        self._last_heard = now
+        self.timer.reset_backoff()
+
+    def _set_closed(self, now: float):
+        self.state = State.CLOSED
+        self._closed_at = now
+
+    @staticmethod
+    def _rst_text(f: Frame) -> str:
+        why = f.payload[:500].decode("utf-8", "replace")
+        why = "".join(c if c.isprintable() else "?" for c in why)
+        return "connection reset by peer" + (f": {why}" if why else "")
+
+    # -- outbound -------------------------------------------------------------
+    def next_raw(self, ahead: bool, now: float) -> Optional[bytes]:
+        """See `SendBuffer.next_raw`."""
+        if self.state != State.ESTABLISHED or self.error is not None:
+            return None
+        return self.send.next_raw(ahead, now)
+
+    def add_segment(self, used: int, payload: bytes, flags: int):
+        if self.send.add_segment(used, payload, flags):
+            self._fin_after_eof = self.recv.eof
+
+    def frame_due(self, now: float, clobbered: bool) -> Due:
+        """``clobbered``: foreign text has replaced a frame on the clipboard."""
+        if self.error is not None or self.state == State.LISTEN:
+            return Due.NOTHING
+        cur = self.send.current
+        waiting = (cur is not None or self._owe_later or self._ping_due(now)
+                   or self.state in (State.SYN_SENT, State.SYN_RCVD))
+        if (self._owe_now or (cur is not None and not cur.first_tx)
+                or (clobbered and waiting)):
+            return Due.NOW
+        return Due.REPEAT if waiting and self.timer.expired(now) else Due.NOTHING
+
+    def build_frame(self, due: Due, now: float) -> Frame:
+        """The frame to write now. It says everything the peer needs to know."""
+        if due == Due.REPEAT:
+            self.timer.back_off()
+        self._tx += 1
+        self._owe_now = self._owe_later = False
+        flags, seq, payload = F_ACK, 0, b""
+        if self.state == State.SYN_SENT:
+            flags = F_SYN
+        elif self.state == State.SYN_RCVD:
+            flags |= F_SYN
+        else:
+            cur = self.send.current
+            if cur is not None:
+                cur.first_tx = cur.first_tx or self._tx
+                seq, payload = cur.seq, cur.payload
+                flags |= cur.flags
+            if self._ping_due(now):
+                flags |= F_PING
+            if self.recv.is_full:
+                flags |= F_HOLD
+                self.recv.told_hold = True
+        return self._frame(flags, seq, payload)
+
+    def build_rst(self) -> Frame:
+        self._tx += 1
+        return self._frame(F_RST | F_ACK, 0,
+                           (self.rst_reason or "").encode("utf-8")[:500])
+
+    def _frame(self, flags: int, seq: int, payload: bytes) -> Frame:
+        return Frame(flags=flags, src=self.role, session=self.session, seq=seq,
+                     ack=self.recv.next_seq, tx=self._tx, echo=self._peer_tx,
+                     payload=payload)
+
+    def _ping_due(self, now: float) -> bool:
+        if self.state != State.ESTABLISHED:
+            return False
+        silent = now - self._last_heard
+        if self.send.peer_hold and self.send.has_unsent:
+            return silent >= HOLD_PROBE
+        return self._keepalive is not None and silent >= self._keepalive

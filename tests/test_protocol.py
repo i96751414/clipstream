@@ -6,8 +6,9 @@ from _util import (FAST, Slot, connect, main, one_way, pair, raises, rand_bytes,
                    synced_pair, wait_for)
 
 from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, F_ZLIB, Frame)
-from clipstream.stream import (LISTEN, Connection, ConnectionError,
-                               ConnectionTimeout)
+from clipstream.protocol import State
+from clipstream.segment import SegmentPacker
+from clipstream.stream import Connection, ConnectionError, ConnectionTimeout
 from clipstream.transport import ClipboardBusy, SharedSlot
 
 
@@ -70,7 +71,7 @@ def test_slow_clipboard():
         ta = Slot(s, 0.05, tokens)
         a, _, _ = one_way(ta, Slot(s, 0.05, tokens), rand_bytes(60_000),
                           mtu=4096, rtx_base=0.1, rtx_cap=2.0)
-        assert ta.writes < 2 * a.snd_nxt + 5, (ta.writes, a.snd_nxt)
+        assert ta.writes < 2 * a._send.next_seq + 5, (ta.writes, a._send.next_seq)
 
 
 def test_retransmit_timeout_adapts():
@@ -78,8 +79,8 @@ def test_retransmit_timeout_adapts():
     ta, tb = synced_pair(0.15)
     a, _, _ = one_way(ta, tb, rand_bytes(60_000), mtu=4096, rtx_base=0.05,
                       rtx_cap=0.1)
-    assert a._srtt > 0.25
-    assert ta.writes < 1.5 * a.snd_nxt + 8, (ta.writes, a.snd_nxt)
+    assert a._protocol.timer.srtt > 0.25
+    assert ta.writes < 1.5 * a._send.next_seq + 8, (ta.writes, a._send.next_seq)
 
 
 def test_sync_that_skips_unchanged_text():
@@ -156,7 +157,7 @@ def test_leftover_frames_ignored():
 
 def test_foreign_session_ignored_while_connected():
     a, b = pair()
-    s = b.transport.slot
+    s = b._link.transport.slot
     for flags in (F_DATA | F_ACK, F_FIN | F_ACK, F_RST | F_ACK):
         s.write(Frame(flags=flags, src=0, session=(777 << 32) | 5, tx=10**6,
                       payload=b"STALE").pack())
@@ -179,9 +180,9 @@ def test_active_giving_up_frees_passive():
     s.write("nothing yet")
     b = Connection(Slot(s), active=False, **FAST)
     b.start()
-    b._on_frame(Frame(flags=F_SYN, session=9 << 32, tx=1), None, 0.0)
-    b._on_frame(Frame(flags=F_RST | F_ACK, session=9 << 32, tx=2), None, 0.0)
-    assert b.state == LISTEN and b._error is None
+    b._protocol.on_frame(Frame(flags=F_SYN, session=9 << 32, tx=1), None, 0.0)
+    b._protocol.on_frame(Frame(flags=F_RST | F_ACK, session=9 << 32, tx=2), None, 0.0)
+    assert b._protocol.state == State.LISTEN and b._protocol.error is None
     b.abort()
 
 
@@ -270,7 +271,7 @@ def test_dead_peer_detected():
     assert "no response" in str(e)
     a, b = pair(idle_timeout=0.4)
     _kill(b)
-    raises(ConnectionError, a.send, bytes(10 * a._out_cap))
+    raises(ConnectionError, a.send, bytes(10 * a._send.capacity))
 
 
 def test_idle_connection_stays_up():
@@ -315,7 +316,7 @@ def test_with_blocks_close_cleanly():
         assert a.recv_exact(5) == b"HELLO"
     t.join(5)
     assert not t.is_alive()
-    assert a._error is None and b._error is None
+    assert a._protocol.error is None and b._protocol.error is None
 
 
 def test_restarted_peer_detected():
@@ -407,9 +408,9 @@ def test_receive_buffer_is_bounded():
     a, b = connect(Slot(s), tb, mtu=2048, recv_buffer=20_000)
     t = threading.Thread(target=lambda: (a.send(data), a.close()), daemon=True)
     t.start()
-    wait_for(lambda: len(b._in) >= 20_000)
+    wait_for(lambda: len(b._recv.unread) >= 20_000)
     time.sleep(0.2)
-    assert len(b._in) <= 20_000 + 2 * 2048, len(b._in)
+    assert len(b._recv.unread) <= 20_000 + 2 * 2048, len(b._recv.unread)
     tb.armed = True
     assert b.recv_exact(len(data), timeout=20) == data
     assert not tb.armed
@@ -425,11 +426,11 @@ def test_segments_fill_but_never_exceed_mtu():
                     for i in range(150_000))
     mixed = b"".join(rand_bytes(3000, i) + bytes(9000) for i in range(200))
     for mtu in (128, 700, 4096, 100 * 1024, 256 * 1024):
-        c = Connection(Slot(SharedSlot()), active=True, mtu=mtu)
+        packer = SegmentPacker(mtu)
         for name, src in dict(text=text, mixed=mixed, zeros=bytes(5 << 20),
                               rand=rand_bytes(600_000), tiny=b"hello").items():
-            raw = src[:c._raw_max]
-            used, payload, flags = c._compress(raw)
+            raw = src[:packer.raw_max]
+            used, payload, flags = packer.pack(raw)
             assert 0 < len(payload) <= mtu, (name, mtu, len(payload))
             back = zlib.decompress(payload) if flags & F_ZLIB else payload
             assert back == raw[:used], (name, mtu)
@@ -441,17 +442,17 @@ def test_segments_fill_but_never_exceed_mtu():
 
 def test_small_writes_are_coalesced():
     a, b = pair(mtu=64 * 1024, poll=0.02)
-    base = a.snd_nxt
+    base = a._send.next_seq
     for _ in range(20):
         a.send(rand_bytes(1000))
     b.recv_exact(20_000, timeout=3)
-    assert a.snd_nxt - base <= 2, a.snd_nxt - base
+    assert a._send.next_seq - base <= 2, a._send.next_seq - base
     a.abort(); b.abort()
 
 
 def test_corrupt_segment_fails_both_sides():
     a, b = pair()
-    a._compress = lambda raw: (len(raw), b"not zlib", F_DATA | F_ZLIB)
+    a._packer.pack = lambda raw: (len(raw), b"not zlib", F_DATA | F_ZLIB)
     a.send(b"x")
     raises(ConnectionError, b.recv, timeout=2)
     raises(ConnectionError, a.close)

@@ -1,6 +1,6 @@
 ---
 name: protocol-change
-description: Checklist for changing clipstream's wire format or protocol engine safely. Use for any change to frame.py, secure.py, or the handshake, ACK, retransmission, flow control, close or reset logic in stream.py.
+description: Checklist for changing clipstream's wire format or protocol engine safely. Use for any change to frame.py, secure.py, or the handshake, ACK, retransmission, flow control, close or reset logic (protocol.py, buffers.py, timer.py, link.py, segment.py, stream.py).
 ---
 
 # Protocol change
@@ -20,7 +20,8 @@ resurface. Work through this in order.
    - left on the clipboard by an earlier run?
    - the last one before either side exits or is killed?
 4. **Write the tests first**, in `tests/test_protocol.py`, using `Slot` (loss, latency, no
-   change counter), `Synced` (two clipboards with a delay) and `one_way`. Cover
+   change counter), `Synced` (two clipboards with a delay) and `one_way`. Decisions of the
+   state machine can be tested without threads or sleeps in `tests/test_engine.py`. Cover
    `tokens=False` if reads or polling changed. Check that the new test fails without the
    change.
 5. **Check the threading**: no clipboard access, compression or encoding under the lock,

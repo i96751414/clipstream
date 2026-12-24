@@ -1,0 +1,133 @@
+"""The engine's parts on their own: no threads, no sleeping."""
+from _util import FAST, Slot, main
+
+from clipstream.buffers import ReceiveBuffer, SendBuffer
+from clipstream.frame import F_ACK, F_DATA, F_FIN, F_HOLD, F_RST, F_SYN
+from clipstream.protocol import Due, Protocol, State
+from clipstream.stream import Connection
+from clipstream.timer import RetransmitTimer
+from clipstream.transport import SharedSlot
+
+
+def _protocol(active):
+    return Protocol(active, SendBuffer(100, 1000, 2000, max_delay=0.01),
+                    ReceiveBuffer(50), RetransmitTimer(1.0, 8.0, 0.01),
+                    idle_timeout=60, linger=1.0)
+
+
+def _tell(src, dst, now, due=Due.NOW):
+    """``src`` writes the frame it owes and ``dst`` reads it."""
+    assert src.frame_due(now, False) == due
+    f = src.build_frame(due, now)
+    src.frame_written(f, True, now)
+    data = f.payload if dst.wants_data(f) else None
+    dst.on_frame(f, data, now)
+    return f
+
+
+def _queue(p, data, now=0.0):
+    p.send.add(memoryview(data), now)
+    raw = p.next_raw(False, now + 1)
+    p.add_segment(len(raw), raw, F_DATA)
+
+
+def _connected():
+    a, b = _protocol(True), _protocol(False)
+    assert _tell(a, b, 1.0).flags == F_SYN
+    assert _tell(b, a, 1.1).flags == F_SYN | F_ACK
+    _tell(a, b, 1.2)
+    assert a.state == b.state == State.ESTABLISHED and a.session == b.session
+    return a, b
+
+
+def test_data_and_clean_close():
+    a, b = _connected()
+    _queue(a, b"hello")
+    _tell(a, b, 2.0)
+    assert b.recv.take(None) == b"hello"
+    a.send.closing = b.send.closing = True
+    _tell(b, a, 2.1)
+    assert a.send.bytes_acked == 5
+    for src, dst, now in ((a, b, 3.0), (b, a, 3.1)):
+        assert src.next_raw(False, now) == b""
+        src.add_segment(0, b"", 0)
+        assert _tell(src, dst, now).flags & F_FIN
+    assert a.closed_cleanly and not a.finished(3.1)  # still owes the last ACK
+    _tell(a, b, 3.2)
+    assert b.closed_cleanly and b.finished(3.2)  # its FIN acknowledged a's
+    assert not a.finished(3.3) and a.finished(10)  # b may have missed that ACK
+
+
+def test_unanswered_frame_is_repeated_with_backoff():
+    a, b = _connected()
+    _queue(a, b"x")
+    first = a.build_frame(Due.NOW, 2.0)
+    a.frame_written(first, True, 2.0)
+    assert a.frame_due(2.05, False) == Due.NOTHING
+    assert a.frame_due(2.05, True) == Due.NOW         # known to be lost
+    assert a.frame_due(3.31, False) == Due.REPEAT     # 1 s timeout, 30% jitter
+    again = a.build_frame(Due.REPEAT, 3.31)
+    a.frame_written(again, True, 3.31)
+    assert (again.seq, again.payload) == (first.seq, first.payload)
+    assert again.tx > first.tx
+    assert a.frame_due(5.30, False) == Due.NOTHING    # now 2 s
+    assert a.frame_due(5.92, False) == Due.REPEAT
+
+
+def test_failed_write_is_retried_at_once():
+    a, _ = _connected()
+    _queue(a, b"x")
+    a.frame_written(a.build_frame(Due.NOW, 2.0), False, 2.0)
+    assert a.frame_due(2.0, False) == Due.NOW
+
+
+def test_old_and_duplicate_frames():
+    a, b = _connected()
+    _queue(a, b"x")
+    f = _tell(a, b, 2.0)
+    _tell(b, a, 2.1)
+    b.on_frame(f, b"x", 2.2)                          # resurfaces: tx is old
+    assert bytes(b.recv.unread) == b"x" and b.frame_due(2.2, False) == Due.NOTHING
+    f.tx += 100                                       # repeated by the peer
+    assert not b.wants_data(f)
+    b.on_frame(f, None, 9.0)
+    assert bytes(b.recv.unread) == b"x" and b.frame_due(9.0, False) == Due.NOW
+
+
+def test_full_receiver_pauses_the_sender():
+    a, b = _connected()
+    _queue(a, bytes(60))
+    _tell(a, b, 2.0)
+    assert _tell(b, a, 2.1).flags & F_HOLD
+    _queue(a, b"more")
+    assert a.send.current is None and a.frame_due(2.2, False) == Due.NOTHING
+    b.recv.take(20)
+    assert not b.data_read()                          # still more than half full
+    b.recv.take(None)
+    assert b.data_read()
+    _tell(b, a, 2.3)
+    assert a.next_raw(False, 2.4) is None and a.send.current is not None
+
+
+def test_silent_peer_and_reset():
+    a, b = _connected()
+    assert a.check_alive(61.0) and not a.check_alive(62.0)
+    assert "no response" in a.error
+    f = a.build_rst()
+    assert f.flags & F_RST
+    b.on_frame(f, None, 62.0)
+    assert "reset by peer: no response" in b.error and b.rst_reason is None
+
+
+def test_clobbered_frame_is_not_rewritten_twice():
+    slot = Slot(SharedSlot())
+    slot.slot.write("a human pressed ctrl+c")
+    c = Connection(slot, active=True, **{**FAST, "rtx_base": 60, "rtx_cap": 60})
+    c._step()
+    assert slot.writes == 1  # the SYN, which was due anyway
+    c._step()
+    assert slot.writes == 1
+
+
+if __name__ == "__main__":
+    main(globals())
