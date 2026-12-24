@@ -9,9 +9,9 @@ from clipstream.timer import RetransmitTimer
 from clipstream.transport import SharedSlot
 
 
-def _protocol(active):
+def _protocol(active, timeout):
     return Protocol(active, SendBuffer(100, 1000, 2000, max_delay=0.01),
-                    ReceiveBuffer(50), RetransmitTimer(1.0, 8.0, 0.01),
+                    ReceiveBuffer(50), RetransmitTimer(timeout, 8.0, 0.01),
                     idle_timeout=60, linger=1.0)
 
 
@@ -31,8 +31,8 @@ def _queue(p, data, now=0.0):
     p.add_segment(len(raw), raw, F_DATA)
 
 
-def _connected():
-    a, b = _protocol(True), _protocol(False)
+def _connected(timeout=1.0):
+    a, b = _protocol(True, timeout), _protocol(False, timeout)
     assert _tell(a, b, 1.0).flags == F_SYN
     assert _tell(b, a, 1.1).flags == F_SYN | F_ACK
     _tell(a, b, 1.2)
@@ -56,6 +56,28 @@ def test_data_and_clean_close():
     _tell(a, b, 3.2)
     assert b.closed_cleanly and b.finished(3.2)  # its FIN acknowledged a's
     assert not a.finished(3.3) and a.finished(10)  # b may have missed that ACK
+
+
+def test_lingers_until_the_peers_next_retry():
+    """The peer repeats its FIN at growing intervals while our ACKs get lost."""
+    a, b = _connected(timeout=0.5)
+    _queue(a, b"x")                                   # a measures short round trips,
+    _tell(a, b, 1.3)
+    _tell(b, a, 1.4)
+    for p, now in ((a, 1.5), (b, 1.6)):               # b keeps its initial timeout
+        p.send.closing = True
+        p.add_segment(0, p.next_raw(False, now), 0)
+        _tell(p, b if p is a else a, now)
+    assert a.closed_cleanly and not b.closed_cleanly
+    now, wait = 1.6, 1.3 * b.timer.timeout()          # longest first interval
+    for _ in range(3):
+        a.build_frame(Due.NOW, now)                   # never arrives
+        assert not a.finished(now + wait), wait
+        now += wait
+        _tell(b, a, now, Due.REPEAT)
+        wait *= 2
+    a.build_frame(Due.NOW, now)
+    assert not a.finished(now + 3) and a.finished(now + 5.1)
 
 
 def test_unanswered_frame_is_repeated_with_backoff():

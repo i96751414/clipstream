@@ -63,7 +63,8 @@ connecting and closing, which add about 2 s to each transfer.
   answered it, so frames left on the clipboard by an earlier run are harmless.
 * **Teardown**: FIN is sequenced like data, so EOF is delivered reliably.
   `send` succeeds only after the receiver has extracted everything. The side
-  that sent the last ACK lingers about a second in case it got lost.
+  that sent the last ACK lingers about a second in case it got
+  lost, or up to 5 s if the other keeps retrying.
 * **Failures**: errors and Ctrl+C are reported to the other side with a reason
   (RST). A peer that vanishes is noticed after `--idle-timeout`; idle
   connections are probed so they aren't mistaken for dead ones. A busy
