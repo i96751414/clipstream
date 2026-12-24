@@ -1,0 +1,155 @@
+# clipstream
+
+A reliable, full-duplex byte stream — and a file/folder transfer tool — that
+runs **entirely over a shared clipboard**. Anywhere two machines share a
+clipboard (an RDP/VNC/Citrix session with clipboard sync, a VM with
+guest↔host clipboard integration, a KVM switch, Windows Cloud Clipboard) you
+can move data between them with no network, no open ports, and no SSH.
+
+clipstream treats the clipboard as a slow, lossy, single-slot wire and runs a
+TCP-like protocol (handshake, sequence/ack, retransmission, collision detection
+and randomized resync) on top of it. Pure standard library — no dependencies.
+
+## Why it's shaped the way it is
+
+The clipboard holds **exactly one value** and every write **fully replaces**
+it. So, unlike a real link, you can never have more than one frame in flight:
+the medium is inherently half-duplex and single-slot. That has one big
+consequence for performance:
+
+> **A sliding window is impossible.** Throughput ≈ `frame_payload / round_trip`.
+
+The levers that *do* help, and which clipstream pulls, are therefore:
+
+1. **Big frames** — fewer round trips. `--mtu` defaults to 256 KiB.
+2. **Compression** — more useful bytes per frame (zlib, automatic, per-segment,
+   only kept when it actually shrinks the data). The MTU limits the
+   *compressed* size: a segment takes in data until its frame is full (at most
+   4 MiB of input), and is prepared while the previous one awaits its ACK.
+3. **Fast change-detection** — on Windows, `GetClipboardSequenceNumber()` lets
+   a peer notice "nothing changed" without reading the (large) clipboard, so
+   the poll loop is cheap. Linux/macOS fall back to content polling.
+
+Modelled throughput with 256 KiB frames, 4 MiB of data and 30 ms polling
+(one shared slot where every clipboard read or write takes a fixed time):
+
+| data | 50 ms per op | 100 ms per op |
+|---|---:|---:|
+| incompressible | ~0.9 MiB/s | ~0.5 MiB/s |
+| source code | ~1.9 MiB/s | |
+
+## Protocol
+
+* **Framing** (`frame.py`): a compact binary header + payload + `crc32`,
+  optionally encrypted, then base64-encoded with a `CS3:` ASCII tag. The tag
+  lets a peer *cheaply reject* foreign clipboard content (a human pressing
+  Ctrl+C) without a full decode; `src` (role) lets a peer never mistake its own
+  frame for the other's.
+* **Reliable stream** (`stream.py`): a **per-direction stop-and-wait ARQ**
+  (window 1 — forced by the single-slot medium). Full duplex is emulated by
+  *piggybacking*: every frame carries the sender's unacked segment **and** a
+  cumulative ACK of the other direction, so a frame never loses information by
+  overwriting an earlier one. Duplicates are re-acked, never re-delivered.
+* **Loss & collisions**: an unacked segment is retransmitted after a timeout
+  derived from the measured round trip, with exponential backoff + jitter so
+  two waiting peers don't keep colliding. Every transmission is numbered: that
+  keeps round-trip samples exact, exposes old frames, and makes retransmissions
+  distinct text so sync tools don't skip them as "unchanged".
+* **Handshake**: three-way SYN / SYN-ACK / ACK; both sides contribute to the
+  session id. The passive side reports a connection only after the peer has
+  answered it, so frames left on the clipboard by an earlier run are harmless.
+* **Teardown**: FIN is sequenced like data, so EOF is delivered reliably.
+  `send` succeeds only after the receiver has extracted everything. The side
+  that sent the last ACK lingers about a second in case it got lost.
+* **Failures**: errors and Ctrl+C are reported to the other side with a reason
+  (RST). A peer that vanishes is noticed after `--idle-timeout`; idle
+  connections are probed so they aren't mistaken for dead ones. A busy
+  clipboard is retried for 15 s before giving up.
+* **Flow control**: a receiver with 8 MiB of unread data asks the sender to
+  pause.
+
+Both ends must run the same protocol version.
+
+## Install / run
+
+No install needed (stdlib only). Linux needs one of `wl-clipboard`, `xclip`,
+or `xsel`; macOS and Windows work out of the box.
+
+```bash
+# receiver (start first)
+python -m clipstream recv --dest ./incoming
+
+# sender (on the other machine / session, sharing the clipboard)
+python -m clipstream send ./bigfile.zip
+python -m clipstream send ./a_whole_folder
+```
+
+Both a file and a directory tree are sent as a streamed tar (no temp copy;
+extraction uses the tar `data` filter to block path traversal). Entries that
+filter rejects, such as absolute symlinks in a Python venv, are left out and
+listed, and `recv` then exits with status 1. The receiver needs a Python that
+has the filter: 3.12+, or a security release of 3.8-3.11.
+
+### Useful flags
+
+| flag | default | meaning |
+|---|---|---|
+| `--mtu KIB` | 256 | max data per clipboard write, after compression. The clipboard text is a third larger, so use about 70 for Win10 Cloud Clipboard (~100 KB) |
+| `--poll S` | 0.03 | clipboard poll interval |
+| `--idle-timeout S` | 60 | give up when the peer is silent this long |
+| `--no-compress` | off | skip zlib (use for already-compressed data) |
+| `--password PW` | — | encrypt (also `CLIPSTREAM_PASSWORD`, or `--ask-password`) |
+| `--role active\|passive` | sender=active | override who opens the connection |
+| `--debug` | off | log every frame |
+
+### Library API
+
+```python
+from clipstream import Connection, ClipboardTransport, get_backend
+
+conn = Connection(ClipboardTransport(get_backend()), active=True, mtu=256*1024)
+conn.connect()
+conn.send(b"hello")            # socket-like, thread-safe, reliable, ordered
+data = conn.recv()             # b'' at EOF
+conn.close(); conn.shutdown()  # close() raises if delivery isn't confirmed
+```
+
+Timeouts raise `ConnectionTimeout` (the connection stays usable); a lost or
+aborted connection raises `ConnectionError`, never a fake EOF. Used as a context
+manager, an exception inside the block aborts the connection instead of closing
+it, so the peer can't take a partial stream for a complete one.
+
+## Security
+
+With `--password`, frames are encrypted-then-MAC'd using a **stdlib-only**
+construction (PBKDF2 key derivation, SHAKE-256 keystream, HMAC-SHA256 tag — see
+`secure.py`). This keeps casual clipboard snoopers and accidental
+cross-talk out, but it is **hand-rolled and unaudited**. For strong
+confidentiality, drop in `cryptography`'s AES-256-GCM in place of `Cipher`.
+Without a password, frames are plaintext base64 — anything that can read the
+clipboard can read the data.
+
+## Status / testing
+
+* `tests/` covers framing, crypto, the protocol and file transfer over
+  **modelled clipboards**: lost frames, noise, slow access, two clipboards with
+  a sync delay, leftovers from earlier runs, busy or hung clipboards, dead
+  peers. `test_cli.py` runs two real CLI processes over a file-backed clipboard.
+* Wayland (`wl-clipboard`) was checked end to end on Linux. The **Windows back
+  end is only tested against a stand-in API**, and X11, macOS and real
+  RDP/VNC/VM links are untested: smoke-test yours with a small file first.
+
+```bash
+python tests/run_all.py        # everything, ~10 s
+python tests/test_protocol.py  # one file
+```
+
+## Notes & limits
+
+* Throughput is bounded by clipboard round-trip latency; this is a
+  convenience/escape-hatch channel, not a fast pipe.
+* It will **clash with normal copy/paste** while running (it owns the
+  clipboard); it resyncs afterward, but don't Ctrl+C mid-transfer.
+* Windows Cloud Clipboard caps synced text (~100 KB) — use `--mtu 70` if you rely on cloud sync rather than a direct RDP/VM channel.
+* Getting files past a locked-down RDP/Citrix clipboard may violate that
+  system's policy — make sure you're allowed to.

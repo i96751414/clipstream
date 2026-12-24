@@ -1,0 +1,161 @@
+"""File and folder transfer on top of a :class:`Connection`.
+
+The payload is a streamed tar archive, so a file or a whole directory tree is
+sent uniformly without a temp copy: the archive is produced on the fly on the
+sender and extracted on the fly on the receiver. Per-frame crc/HMAC already
+guard integrity; extraction uses the tar 'data' filter to prevent path
+traversal from a crafted archive.
+"""
+
+from __future__ import annotations
+
+import os
+import tarfile
+import time
+from typing import Callable, Optional
+
+from .stream import Connection, ConnectionTimeout
+
+ProgressCB = Optional[Callable[[int], None]]
+
+
+class _ConnWriter:
+    def __init__(self, conn: Connection, progress: ProgressCB = None):
+        self.conn = conn
+        self.n = 0
+        self.progress = progress
+
+    def write(self, data: bytes) -> int:
+        self.conn.send(bytes(data))
+        self.n += len(data)
+        if self.progress:
+            self.progress(self.conn.bytes_acked)
+        return len(data)
+
+
+class _ConnReader:
+    def __init__(self, conn: Connection, progress: ProgressCB = None):
+        self.conn = conn
+        self.n = 0
+        self.progress = progress
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks = []
+            while True:
+                c = self.conn.recv(65536)
+                if not c:
+                    break
+                chunks.append(c)
+            data = b"".join(chunks)
+        else:
+            data = self.conn.recv_exact(size)
+        self.n += len(data)
+        if self.progress:
+            self.progress(self.n)
+        return data
+
+
+def check_extraction_support():
+    """Refuse to run where tar archives can't be extracted safely."""
+    if not hasattr(tarfile, "data_filter"):
+        raise RuntimeError(
+            "this Python can't extract archives safely (no tarfile 'data' filter); "
+            "use 3.12+, or a security release of 3.8-3.11 that has it")
+
+
+def send_path(conn: Connection, path: str, progress: ProgressCB = None,
+              arcname: Optional[str] = None):
+    """Send a file or directory over an established connection.
+
+    Returns the number of bytes sent once the receiver has *extracted*
+    everything (it closes its side only then); raises if that isn't confirmed.
+    ``progress`` gets the bytes acknowledged by the peer, not merely queued. On
+    any failure the peer is told, so it doesn't wait for the rest."""
+    try:
+        path = os.path.abspath(path)
+        arcname = arcname or os.path.basename(path.rstrip(os.sep))
+        writer = _ConnWriter(conn, progress)
+        # 'w|' = streaming write; blocksize kept modest so data flows steadily.
+        with tarfile.open(fileobj=writer, mode="w|", bufsize=10240) as tar:
+            tar.add(path, arcname=arcname, recursive=True)
+        conn.send_eof()
+        while not conn.wait_sent(timeout=0.25):
+            if progress:
+                progress(conn.bytes_acked)
+        while conn.recv():
+            pass
+        return writer.n
+    except BaseException as e:
+        conn.abort(_reason(e))
+        raise
+
+
+def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
+              on_skip: Optional[Callable[[str], None]] = None):
+    """Receive and extract into ``dest``. Returns the number of bytes received.
+
+    Entries that would be unsafe to extract (absolute or escaping links,
+    device files, ...) raise `tarfile.FilterError`, or, if ``on_skip`` is given,
+    are left out and described to it. On any failure the peer is told."""
+    try:
+        check_extraction_support()
+
+        def safe(member, dest_path):
+            try:
+                return tarfile.data_filter(member, dest_path)
+            except tarfile.FilterError as e:
+                if on_skip is None:
+                    raise
+                on_skip(str(e))
+                return None
+
+        os.makedirs(dest, exist_ok=True)
+        reader = _ConnReader(conn, progress)
+        with tarfile.open(fileobj=reader, mode="r|") as tar:
+            tar.extractall(dest, filter=safe)
+        reader.read()  # up to EOF: the sender finished without an error
+        try:
+            conn.close(timeout=10.0)
+        except ConnectionTimeout:
+            pass  # we have everything; only the sender's confirmation is missing
+        return reader.n
+    except BaseException as e:
+        conn.abort(_reason(e))
+        raise
+
+
+def _reason(e: BaseException) -> str:
+    return "interrupted" if isinstance(e, KeyboardInterrupt) else (
+        str(e) or type(e).__name__)
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+
+
+class RateMeter:
+    """Simple throughput reporter for the CLI progress callback."""
+
+    def __init__(self, label: str, every: float = 0.5):
+        self.label = label
+        self.every = every
+        self.start = time.monotonic()
+        self.last = 0.0
+
+    def __call__(self, n: int):
+        now = time.monotonic()
+        if now - self.last < self.every:
+            return
+        self.last = now
+        dt = now - self.start
+        rate = n / dt if dt > 0 else 0
+        print(f"\r{self.label}: {human(n)}  ({human(rate)}/s)", end="", flush=True)
+
+    def done(self, n: int):
+        dt = max(1e-9, time.monotonic() - self.start)
+        print(f"\r{self.label}: {human(n)} in {dt:.1f}s "
+              f"({human(n / dt)}/s)            ", flush=True)

@@ -1,0 +1,461 @@
+"""Failure modes of the clipboard wire: loss, delay, leftovers, dead peers."""
+import threading
+import time
+
+from _util import (FAST, Slot, connect, main, one_way, pair, raises, rand_bytes,
+                   synced_pair, wait_for)
+
+from clipstream.clipboard import ClipboardBusy
+from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, F_ZLIB, Frame)
+from clipstream.stream import (LISTEN, Connection, ConnectionError,
+                               ConnectionTimeout, SharedSlot)
+
+
+# -- loss and timing ---------------------------------------------------------
+def test_lost_acks_oneway():
+    """A lost pure ACK must be repeated when the duplicate segment arrives."""
+    class DropAcks(Slot):
+        n = dropped = 0
+
+        def write(self, text):
+            f = Frame.unpack(text)
+            if not f.flags & (F_DATA | F_SYN | F_FIN):
+                self.n += 1
+                if self.n % 3 == 0:
+                    self.dropped += 1
+                    text = "a human pressed ctrl+c"
+            super().write(text)
+
+    for tokens in (True, False):
+        s = SharedSlot()
+        tb = DropAcks(s, tokens=tokens)
+        one_way(Slot(s, tokens=tokens), tb, rand_bytes(40_000), mtu=1024)
+        assert tb.dropped > 5
+
+
+def test_silently_lost_frames():
+    """Frames that vanish without a trace (failed sync), both directions."""
+    class Lossy(Slot):
+        n = 0
+
+        def write(self, text):
+            self.n += 1
+            if self.n % 4:
+                super().write(text)
+
+    s = SharedSlot()
+    one_way(Lossy(s), Lossy(s), rand_bytes(30_000), mtu=1024)
+
+
+def test_oneway_noise():
+    import random
+    for seed in range(4):
+        rng, s, stop = random.Random(seed), SharedSlot(), threading.Event()
+
+        def noise():
+            while not stop.wait(rng.uniform(0.01, 0.04)):
+                s.write(f"garbage {rng.random()}")
+
+        threading.Thread(target=noise, daemon=True).start()
+        try:
+            one_way(Slot(s), Slot(s), rand_bytes(12_000), mtu=512)
+        finally:
+            stop.set()
+
+
+def test_slow_clipboard():
+    """Round trip (~4 ops) well above the initial retransmit timeout."""
+    for tokens in (True, False):
+        s = SharedSlot()
+        ta = Slot(s, 0.05, tokens)
+        a, _, _ = one_way(ta, Slot(s, 0.05, tokens), rand_bytes(60_000),
+                          mtu=4096, rtx_base=0.1, rtx_cap=2.0)
+        assert ta.writes < 2 * a.snd_nxt + 5, (ta.writes, a.snd_nxt)
+
+
+def test_retransmit_timeout_adapts():
+    """On a delayed link only the first segments may be sent needlessly."""
+    ta, tb = synced_pair(0.15)
+    a, _, _ = one_way(ta, tb, rand_bytes(60_000), mtu=4096, rtx_base=0.05,
+                      rtx_cap=0.1)
+    assert a._srtt > 0.25
+    assert ta.writes < 1.5 * a.snd_nxt + 8, (ta.writes, a.snd_nxt)
+
+
+def test_sync_that_skips_unchanged_text():
+    """Retransmissions must differ textually or sync tools won't relay them."""
+    ta, tb = synced_pair(0.01)
+    real, state = tb.slot.write, {"n": 0}
+
+    def drop_some(text):     # the peer->b direction loses every 3rd update
+        state["n"] += 1
+        if state["n"] % 3:
+            real(text)
+    tb.slot.write = drop_some
+    one_way(ta, tb, rand_bytes(20_000), mtu=1024)
+
+
+def test_frame_masked_by_own_token():
+    """Peer's frame lands between our write() and the token() after it."""
+    s = SharedSlot()
+
+    class Racy(Slot):
+        armed = False
+
+        def write(self, text):
+            super().write(text)
+            f = Frame.unpack(text)
+            if self.armed and f.flags & F_DATA:
+                self.armed = False
+                s.write(Frame(flags=F_ACK, src=1, session=f.session,
+                              ack=f.seq + 1, tx=1000, echo=f.tx).pack())
+
+    ta = Racy(s)
+    a = Connection(ta, active=True, **FAST)
+    b = Connection(Slot(s), active=False, **FAST)
+    b.start(); a.connect(5); b.connect(5)
+    b._stop.set(); b._thread.join()  # only the injected ACK can answer
+    ta.armed = True
+    writes = ta.writes
+    a.send(b"x")
+    wait_for(lambda: a.bytes_acked == 1, 1.0)
+    assert ta.writes == writes + 1, "retransmitted although the ACK was there"
+    a._stop.set()
+
+
+# -- leftovers from earlier runs ------------------------------------------------
+def _leftovers():
+    old = (777 << 32) | 5
+    yield "SYN", Frame(flags=F_SYN, src=0, session=777 << 32, tx=3)
+    yield "SYN-ACK", Frame(flags=F_SYN | F_ACK, src=1, session=old, tx=1)
+    for src in (0, 1):
+        yield "DATA", Frame(flags=F_DATA | F_ACK, src=src, session=old, tx=9,
+                            payload=b"STALE")
+        yield "FIN", Frame(flags=F_FIN | F_ACK, src=src, session=old, tx=9)
+        yield "ACK", Frame(flags=F_ACK, src=src, session=old, ack=17, tx=99)
+        yield "RST", Frame(flags=F_RST | F_ACK, src=src, session=old, tx=9)
+
+
+def test_leftover_frames_ignored():
+    for name, f in _leftovers():
+        for tokens in (True, False):
+            s = SharedSlot()
+            s.write(f.pack())
+            b = Connection(Slot(s, tokens=tokens), active=False, **FAST)
+            b.start()
+            time.sleep(0.03)
+            a = Connection(Slot(s, tokens=tokens), active=True, **FAST)
+            a.connect(5); b.connect(5)
+            a.send(b"fresh"); b.send(b"reply")
+            assert b.recv_exact(5, timeout=5) == b"fresh", name
+            assert a.recv_exact(5, timeout=5) == b"reply", name
+            a.send_eof(); b.send_eof()
+            assert a.wait_sent(5) and b.wait_sent(5), name
+            a.shutdown(); b.shutdown()
+
+
+def test_foreign_session_ignored_while_connected():
+    a, b = pair()
+    s = b.transport.slot
+    for flags in (F_DATA | F_ACK, F_FIN | F_ACK, F_RST | F_ACK):
+        s.write(Frame(flags=flags, src=0, session=(777 << 32) | 5, tx=10**6,
+                      payload=b"STALE").pack())
+        time.sleep(0.05)
+    a.send(b"real")
+    assert b.recv(timeout=2) == b"real"
+    a.abort(); b.abort()
+
+
+def test_ghost_syn_is_not_a_connection():
+    s = SharedSlot()
+    s.write(Frame(flags=F_SYN, src=0, session=777 << 32, tx=1).pack())
+    b = Connection(Slot(s), active=False, **FAST)
+    raises(ConnectionTimeout, b.connect, 0.3)
+    b.abort()
+
+
+def test_active_giving_up_frees_passive():
+    s = SharedSlot()
+    s.write("nothing yet")
+    b = Connection(Slot(s), active=False, **FAST)
+    b.start()
+    b._on_frame(Frame(flags=F_SYN, session=9 << 32, tx=1), None, 0.0)
+    b._on_frame(Frame(flags=F_RST | F_ACK, session=9 << 32, tx=2), None, 0.0)
+    assert b.state == LISTEN and b._error is None
+    b.abort()
+
+
+# -- clipboard trouble -------------------------------------------------------------
+def test_transient_clipboard_failures():
+    class Flaky(Slot):
+        n = 0
+
+        def _busy(self):
+            self.n += 1
+            return self.n % 5 == 0
+
+        def read(self):
+            return None if self._busy() else super().read()
+
+        def write(self, text):
+            if self._busy():
+                raise ClipboardBusy("locked by another program")
+            super().write(text)
+
+    s = SharedSlot()
+    one_way(Flaky(s), Flaky(s), rand_bytes(40_000), mtu=1024)
+
+
+def test_failed_read_is_retried_at_once():
+    """The change must not count as seen before it was actually read."""
+    class FailOnce(Slot):
+        fail = False
+
+        def read(self):
+            if self.fail:
+                self.fail = False
+                return None
+            return super().read()
+
+    s = SharedSlot()
+    tb = FailOnce(s)
+    ta = Slot(s)
+    a, b = connect(ta, tb, rtx_base=2.0, rtx_cap=2.0)
+    writes = ta.writes
+    tb.fail = True
+    a.send(b"x")
+    assert b.recv(timeout=1) == b"x"
+    assert not tb.fail and ta.writes == writes + 1
+    a.abort(); b.abort()
+
+
+def test_permanently_busy_clipboard_is_reported():
+    class Busy(Slot):
+        def write(self, text):
+            raise ClipboardBusy("locked by another program")
+
+    a = Connection(Busy(SharedSlot()), active=True, io_timeout=0.2, **FAST)
+    e = raises(ConnectionError, a.connect, 5)
+    assert "locked by another program" in str(e)
+
+
+def test_hung_clipboard_does_not_block_api():
+    class Hung(Slot):
+        def read(self):
+            time.sleep(1.5)
+            return super().read()
+
+    s = SharedSlot()
+    s.write("x")
+    a = Connection(Hung(s), active=True, **FAST)
+    t0 = time.monotonic()
+    raises(ConnectionTimeout, a.connect, 0.2)
+    assert time.monotonic() - t0 < 0.8
+
+
+# -- dead, restarted and failing peers -----------------------------------------------
+def _kill(conn):
+    conn._stop.set()
+    conn._thread.join()
+
+
+def test_dead_peer_detected():
+    a, b = pair(idle_timeout=0.4)
+    _kill(b)
+    a.send(b"x" * 1000)
+    raises(ConnectionError, a.close)       # not silently "delivered"
+    a, b = pair(idle_timeout=0.4)
+    _kill(a)
+    e = raises(ConnectionError, b.recv)    # not a fake end of stream
+    assert "no response" in str(e)
+    a, b = pair(idle_timeout=0.4)
+    _kill(b)
+    raises(ConnectionError, a.send, bytes(10 * a._out_cap))
+
+
+def test_idle_connection_stays_up():
+    a, b = pair(idle_timeout=0.4)
+    time.sleep(1.2)
+    a.send(b"still here")
+    assert b.recv(timeout=2) == b"still here"
+    a.abort(); b.abort()
+
+
+def test_abort_reaches_peer_with_reason():
+    a, b = pair()
+    threading.Timer(0.05, b.abort, ("disk\x1b full",)).start()
+    e = raises(ConnectionError, lambda: [a.send(bytes(100_000)) for _ in range(10**6)])
+    assert "disk? full" in str(e)
+
+
+def test_exception_in_with_block_is_not_eof():
+    a, b = pair()
+    try:
+        with a:
+            a.send(b"half")
+            wait_for(lambda: a.bytes_acked == 4)
+            raise ValueError
+    except ValueError:
+        pass
+    assert b.recv(timeout=2) == b"half"
+    raises(ConnectionError, b.recv, timeout=2)
+
+
+def test_with_blocks_close_cleanly():
+    a, b = pair()
+
+    def server():
+        with b:
+            b.send(b.recv_exact(5).upper())
+            assert b.recv() == b""
+    t = threading.Thread(target=server, daemon=True)
+    t.start()
+    with a:
+        a.send(b"hello")
+        assert a.recv_exact(5) == b"HELLO"
+    t.join(5)
+    assert not t.is_alive()
+    assert a._error is None and b._error is None
+
+
+def test_restarted_peer_detected():
+    s = SharedSlot()
+    a, b = connect(Slot(s), Slot(s))
+    _kill(a)
+    a2 = Connection(Slot(s), active=True, **FAST)
+    a2.start()
+    e = raises(ConnectionError, b.recv, timeout=3)
+    assert "restarted" in str(e)
+    a2.abort()
+
+
+def test_last_ack_lost_still_closes():
+    s = SharedSlot()
+
+    class DropFinalAck(Slot):
+        dropped = 0
+
+        def write(self, text):
+            f = Frame.unpack(text)
+            if f.ack == 1 and not f.flags & F_FIN and self.dropped < 2:
+                self.dropped += 1
+                return
+            super().write(text)
+
+    ta = DropFinalAck(s)
+    a, b = connect(ta, Slot(s))
+    a.send_eof()
+    assert b.recv(timeout=2) == b""
+    t = threading.Thread(target=a.shutdown, daemon=True)
+    t.start()
+    b.close(timeout=3)
+    assert ta.dropped == 2
+    b.shutdown(); t.join(5)
+    assert not t.is_alive()
+
+
+def test_wrong_password_is_explained():
+    s = SharedSlot()
+    a = Connection(Slot(s), active=True, password=b"one", **FAST)
+    b = Connection(Slot(s), active=False, password=b"two", **FAST)
+    a.start()
+    e = raises(ConnectionTimeout, b.connect, 0.5)
+    assert "password" in str(e)
+    a.abort(); b.abort()
+
+
+# -- API contract ----------------------------------------------------------------------
+def test_timeouts_are_not_eof():
+    a, b = pair()
+    raises(ConnectionTimeout, b.recv, timeout=0.05)
+    raises(TimeoutError, b.recv, timeout=0)
+    a.send(b"abc")
+    raises(ConnectionTimeout, b.recv_exact, 5, timeout=0.3)
+    a.send(b"de")
+    assert b.recv_exact(5, timeout=2) == b"abcde"  # nothing was lost
+    _kill(b)
+    a.send(b"x")
+    raises(ConnectionTimeout, a.close, timeout=0.1)
+    raises(ConnectionError, a.send, b"after close")
+    a.abort()
+
+
+def test_close_before_connect():
+    a = Connection(Slot(SharedSlot()), active=True, **FAST)
+    raises(ConnectionError, a.close)
+
+
+def test_parameter_validation():
+    for bad in (dict(mtu=0), dict(mtu=-5), dict(mtu=1 << 40), dict(poll=0)):
+        raises(ValueError, Connection, Slot(SharedSlot()), True, **bad)
+
+
+def test_receive_buffer_is_bounded():
+    data = rand_bytes(400_000)
+    s = SharedSlot()
+
+    class DropWindowUpdate(Slot):  # recovering from that takes a probe
+        armed = False
+
+        def write(self, text):
+            if self.armed:
+                self.armed = False
+                return
+            super().write(text)
+
+    tb = DropWindowUpdate(s)
+    a, b = connect(Slot(s), tb, mtu=2048, recv_buffer=20_000)
+    t = threading.Thread(target=lambda: (a.send(data), a.close()), daemon=True)
+    t.start()
+    wait_for(lambda: len(b._in) >= 20_000)
+    time.sleep(0.2)
+    assert len(b._in) <= 20_000 + 2 * 2048, len(b._in)
+    tb.armed = True
+    assert b.recv_exact(len(data), timeout=20) == data
+    assert not tb.armed
+    t.join(5)
+    assert not t.is_alive()
+    a.abort(); b.abort()
+
+
+# -- segment packing -----------------------------------------------------------------------
+def test_segments_fill_but_never_exceed_mtu():
+    import zlib
+    text = b"".join(b"line %d of some fairly repetitive log\n" % i
+                    for i in range(150_000))
+    mixed = b"".join(rand_bytes(3000, i) + bytes(9000) for i in range(200))
+    for mtu in (128, 700, 4096, 100 * 1024, 256 * 1024):
+        c = Connection(Slot(SharedSlot()), active=True, mtu=mtu)
+        for name, src in dict(text=text, mixed=mixed, zeros=bytes(5 << 20),
+                              rand=rand_bytes(600_000), tiny=b"hello").items():
+            raw = src[:c._raw_max]
+            used, payload, flags = c._compress(raw)
+            assert 0 < len(payload) <= mtu, (name, mtu, len(payload))
+            back = zlib.decompress(payload) if flags & F_ZLIB else payload
+            assert back == raw[:used], (name, mtu)
+            if name == "text" and mtu >= 4096:
+                assert len(payload) > 0.8 * mtu or used == len(raw), (mtu, len(payload))
+            if name == "rand":
+                assert used == min(mtu, len(raw)) and not flags & F_ZLIB
+
+
+def test_small_writes_are_coalesced():
+    a, b = pair(mtu=64 * 1024, poll=0.02)
+    base = a.snd_nxt
+    for _ in range(20):
+        a.send(rand_bytes(1000))
+    b.recv_exact(20_000, timeout=3)
+    assert a.snd_nxt - base <= 2, a.snd_nxt - base
+    a.abort(); b.abort()
+
+
+def test_corrupt_segment_fails_both_sides():
+    a, b = pair()
+    a._compress = lambda raw: (len(raw), b"not zlib", F_DATA | F_ZLIB)
+    a.send(b"x")
+    raises(ConnectionError, b.recv, timeout=2)
+    raises(ConnectionError, a.close)
+
+
+if __name__ == "__main__":
+    main(globals(), workers=4)
