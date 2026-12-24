@@ -6,9 +6,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # A shell may start background jobs with SIGINT ignored; undo that.
 signal.signal(signal.SIGINT, signal.default_int_handler)
+if sys.platform == "win32":  # the only one a test can send there
+    signal.signal(signal.SIGBREAK, signal.default_int_handler)
 
 import clipstream.cli as cli
-from clipstream.clipboard import Backend
+from clipstream.clipboard import Backend, ClipboardBusy
 from clipstream.stream import Connection
 
 PATH = os.environ["CLIPSTREAM_TEST_CLIP"]
@@ -23,12 +25,17 @@ class FileBackend(Backend):
                 return fh.read()
         except FileNotFoundError:
             return None
+        except PermissionError as e:  # Windows, while the peer replaces it
+            raise ClipboardBusy(str(e)) from None
 
     def write(self, text):
         tmp = f"{PATH}.{os.getpid()}"
         with open(tmp, "w") as fh:
             fh.write(text)
-        os.replace(tmp, PATH)
+        try:
+            os.replace(tmp, PATH)
+        except PermissionError as e:  # Windows, while the peer reads it
+            raise ClipboardBusy(str(e)) from None
 
 
 wait = os.environ.get("CLIPSTREAM_TEST_CONNECT")
