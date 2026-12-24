@@ -11,6 +11,7 @@ from _util import main, rand_bytes, wait_for
 from clipstream.frame import F_RST, Frame
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+WINDOWS = sys.platform == "win32"
 
 
 class Bench:
@@ -27,7 +28,9 @@ class Bench:
             env["CLIPSTREAM_TEST_CONNECT"] = str(connect)
         return subprocess.Popen(
             [sys.executable, os.path.join(HERE, "_file_clipboard_cli.py"), *args],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            # On Windows, only a process group of its own can be interrupted.
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0)
 
     def make(self, size):
         with open(self.src, "wb") as fh:
@@ -35,6 +38,10 @@ class Bench:
 
     def started(self):
         wait_for(lambda: os.path.exists(self.path("out/src.bin")), 10)
+
+
+def interrupt(p):
+    p.send_signal(signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT)
 
 
 def finish(p, code, *texts, timeout=15):
@@ -81,7 +88,7 @@ def test_receiver_after_failed_sender():
 
 def test_missing_path_fails_before_connecting():
     b = Bench()
-    finish(b.cli("send", b.path("nope")), 1, "No such file", timeout=5)
+    finish(b.cli("send", b.path("nope")), 1, "error:", "nope", timeout=5)
     assert not os.path.exists(b.path("clip"))
 
 
@@ -99,9 +106,17 @@ def test_interrupt_ends_both_sides():
         s = b.cli("send", b.src)
         b.started()
         hit, other = (s, r) if victim == "send" else (r, s)
-        hit.send_signal(signal.SIGINT)
+        interrupt(hit)
         finish(hit, 130, "interrupted")
         finish(other, 1, "reset by peer: interrupted")
+
+
+def test_interrupt_while_waiting_for_peer():
+    b = Bench()
+    r = b.cli("recv", "--dest", b.dst)
+    time.sleep(1.5)
+    interrupt(r)
+    finish(r, 130, "interrupted", timeout=5)
 
 
 def test_killed_sender_times_out():
