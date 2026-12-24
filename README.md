@@ -101,6 +101,37 @@ extraction uses the tar `data` filter to block path traversal). Entries that
 filter rejects, such as absolute symlinks in a Python venv, are left out and
 listed, and `recv` then exits with status 1.
 
+### Connecting programs
+
+`pipe` connects its standard input and output to those of a `pipe` on the other
+side, both ways at once and as the bytes come, like netcat:
+
+```bash
+# one side (start first; waits until the other side connects)
+python -m clipstream pipe --listen | psql mydb
+
+# the other side (gives up after 30 s if nobody listens)
+pg_dump mydb | python -m clipstream pipe
+```
+
+* Each direction ends on its own, so a program can answer after it has seen the end
+  of its input. If standard input is a terminal, `pipe` ends when the other side does;
+  elsewhere, add `</dev/null` if there is nothing to send.
+* If the connection fails, `pipe` exits with status 1, but the program reading from
+  it only sees its input end. Check for that in scripts: `set -o pipefail`.
+* The sender's exit status 0 means that the other `pipe` has the data, not that the
+  program behind it accepted it.
+
+SSH can run through it, if the other machine has an SSH server. There, connect a
+listener to the server, for example with `socat`; it serves one connection. (`socat`
+is not suited to every server: it stops `pipe` as soon as both sides have ended, so
+the end of an answer can be cut off. The other side then fails with an error.)
+
+```bash
+socat -t60 EXEC:"python -m clipstream pipe --listen" TCP:localhost:22  # other machine
+ssh -C -o ProxyCommand="python -m clipstream pipe" user@other-machine
+```
+
 ### Useful flags
 
 | flag | default | meaning |
@@ -110,7 +141,7 @@ listed, and `recv` then exits with status 1.
 | `--idle-timeout S` | 60 | give up when the peer is silent this long |
 | `--no-compress` | off | skip zlib (use for already-compressed data) |
 | `--password PW` | — | encrypt (also `CLIPSTREAM_PASSWORD`, or `--ask-password`) |
-| `--role active\|passive` | sender=active | override who opens the connection |
+| `--role active\|passive` | sender=active | override who opens the connection (`send` and `recv`) |
 | `--debug` | off | log every frame |
 
 ### Library API

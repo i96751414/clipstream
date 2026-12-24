@@ -120,7 +120,7 @@ class Connection:
         self._thread = threading.Thread(target=self._run, name="clipstream", daemon=True)
         self._thread.start()
 
-    def connect(self, timeout: float = 30.0):
+    def connect(self, timeout: Optional[float] = 30.0):
         if self._thread is None:
             self.start()
         with self._cond:
@@ -195,14 +195,16 @@ class Connection:
         self._wake.set()
 
     def wait_sent(self, timeout: Optional[float] = None) -> bool:
-        """After `send_eof`: wait until the peer has acknowledged everything.
-        Returns False on timeout, raises if the connection failed first."""
+        """Wait until our stream has ended, with `send_eof`, and the peer has
+        acknowledged all of it. Returns False on timeout, raises if the
+        connection failed first."""
         with self._cond:
-            if not self._send.closing:
-                raise ConnectionError("wait_sent() needs send_eof() first")
             if not self._wait(lambda: self._send.fin_acked or self._dead(), timeout):
                 return False
-            if not self._send.fin_acked and not self._protocol.closed_cleanly:
+            # A peer may close first if it has everything we sent so far. That is
+            # only all of it if we had ended our stream.
+            if not self._send.fin_acked and not (
+                    self._send.closing and self._protocol.closed_cleanly):
                 raise self._failure("connection closed before all data was acknowledged")
             return True
 
