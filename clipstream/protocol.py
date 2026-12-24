@@ -64,6 +64,7 @@ class Protocol:
         self._peer_tx = 0                # ... and of the newest from the peer
         self._last_heard = 0.0
         self._closed_at: Optional[float] = None
+        self._repeat_gap = 0.0           # longest wait for a repeated frame since
         self._fin_after_eof = False      # every frame with our FIN acks theirs
 
     # -- status ---------------------------------------------------------------
@@ -77,7 +78,9 @@ class Protocol:
         return self._closed_at is not None
 
     def linger_time(self) -> float:
-        return min(max(self._linger, 3 * self.timer.timeout()), 5.0)
+        """How long to keep answering a peer that may have missed our last ACK.
+        It retries at intervals that double, plus up to 30% jitter."""
+        return min(max(self._linger, 3 * self.timer.timeout(), 3 * self._repeat_gap), 5.0)
 
     def finished(self, now: float) -> bool:
         """True once there is nothing left to do for either side."""
@@ -225,7 +228,8 @@ class Protocol:
             self._owe_later = True
         else:
             self._owe_now = True
-        if self.state == State.CLOSED:
+        if self._closed_at is not None:
+            self._repeat_gap = max(self._repeat_gap, now - self._closed_at)
             self._closed_at = now  # peer still closing: keep lingering
 
     def _on_rst(self, f: Frame, now: float):
