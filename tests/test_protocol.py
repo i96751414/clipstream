@@ -5,10 +5,10 @@ import time
 from _util import (FAST, Slot, connect, main, one_way, pair, raises, rand_bytes,
                    synced_pair, wait_for)
 
-from clipstream.clipboard import ClipboardBusy
 from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, F_ZLIB, Frame)
 from clipstream.stream import (LISTEN, Connection, ConnectionError,
-                               ConnectionTimeout, SharedSlot)
+                               ConnectionTimeout)
+from clipstream.transport import ClipboardBusy, SharedSlot
 
 
 # -- loss and timing ---------------------------------------------------------

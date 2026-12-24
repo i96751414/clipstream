@@ -1,22 +1,10 @@
-"""Cross-platform clipboard access and the Transport abstraction.
-
-The reliable-stream engine in ``stream.py`` talks to a :class:`Transport`,
-which is just a single shared text slot with three operations:
-
-* ``read()``  -> current text (or ``None`` if empty / unreadable)
-* ``write(text)``
-* ``token()`` -> a cheap monotonically-changing value when the content may
-  have changed, or ``None`` if the platform can't offer one (then the engine
-  falls back to comparing the text it reads).
+"""Cross-platform clipboard access: the back ends behind a real `Transport`.
 
 On Windows ``token()`` is ``GetClipboardSequenceNumber()``, which lets the
 engine skip the (potentially large) read when nothing changed — the main
 polling-latency win. Linux/macOS back ends shell out to the usual helpers and
-return ``None``.
-
-Clipboards are shared with every other program, so "busy" is normal: back ends
-raise :class:`ClipboardBusy` for failures worth retrying and a plain
-:class:`ClipboardError` for permanent ones.
+return ``None``. See ``transport.py`` for the contract, including which errors
+to raise.
 """
 
 from __future__ import annotations
@@ -27,16 +15,9 @@ import subprocess
 import sys
 from typing import Optional
 
+from .transport import ClipboardBusy, ClipboardError, Transport
 
 HELPER_TIMEOUT = 5.0  # seconds before a stuck clipboard helper is killed
-
-
-class ClipboardError(RuntimeError):
-    """The clipboard can't be used."""
-
-
-class ClipboardBusy(ClipboardError):
-    """The clipboard can't be used right now; try again."""
 
 
 class Backend:
@@ -220,20 +201,6 @@ def get_backend() -> Backend:
     raise ClipboardError(
         "no clipboard helper found; install wl-clipboard, xclip or xsel"
     )
-
-
-# --------------------------------------------------------------------------
-# Transport wrappers used by the stream engine.
-# --------------------------------------------------------------------------
-class Transport:
-    def read(self) -> Optional[str]:
-        raise NotImplementedError
-
-    def write(self, text: str) -> None:
-        raise NotImplementedError
-
-    def token(self) -> Optional[int]:
-        return None
 
 
 class ClipboardTransport(Transport):

@@ -27,8 +27,8 @@ overwrite the user's real clipboard. Use the models in `tests/_util.py`, or
 Dependencies point inwards, from the edges to the core:
 
 ```
-cli ──> transfer ──> stream ──> frame, secure
- └────> clipboard (platform adapters)
+cli ──> transfer ──> stream ──> frame, secure, transport
+ └────> clipboard (platform adapters) ──────────────┘
 ```
 
 | module | its one job |
@@ -36,14 +36,15 @@ cli ──> transfer ──> stream ──> frame, secure
 | `frame` | wire format: bytes <-> clipboard text. No I/O, no state |
 | `secure` | encryption of a frame's bytes |
 | `stream` | the protocol: reliability, flow control, timing, lifecycle |
-| `clipboard` | platform back ends behind `Backend`, and the `Transport` adapter |
+| `transport` | the port: what the core needs from a clipboard, and its errors |
+| `clipboard` | platform back ends behind `Backend`, and the real `Transport` |
 | `transfer` | files and folders as a tar stream over a connection |
 | `cli` | arguments, wiring, messages, exit codes |
 
-`tests/test_architecture.py` enforces this and lists the violations still to be fixed.
-Only ever remove entries from that list.
+`tests/test_architecture.py` enforces this. New modules must be added there; do not add
+exceptions to `KNOWN`.
 
-- The core knows the clipboard only as `read()`, `write()` and `token()`. Anything that
+- The core knows the clipboard only as a `Transport`. Anything that
   differs per platform stays in `clipboard.py`.
 - Add behaviour with a new class behind an existing interface (a `Backend`, a
   `Transport`), not with platform or mode checks in the core.

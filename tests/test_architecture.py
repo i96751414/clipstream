@@ -13,18 +13,17 @@ PACKAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 ALLOWED = {
     "frame": set(),
     "secure": set(),
-    "clipboard": set(),
-    "stream": {"frame", "secure"},
+    "transport": set(),
+    "stream": {"frame", "secure", "transport"},
+    "clipboard": {"transport"},
     "transfer": {"stream"},
     "cli": {"clipboard", "stream", "transfer"},
-    "__init__": {"clipboard", "stream"},
+    "__init__": {"clipboard", "stream", "transport"},
     "__main__": {"cli"},
 }
 
 # Violations still to be fixed. Only ever remove entries.
-KNOWN = {
-    ("stream", "clipboard"),  # Transport and ClipboardBusy belong to the core
-}
+KNOWN: set[tuple[str, str]] = set()
 
 
 def _imports(path):

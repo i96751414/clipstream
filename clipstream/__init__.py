@@ -1,15 +1,14 @@
 """clipstream: a reliable full-duplex byte stream over a shared clipboard."""
 
-from .stream import (
-    Connection, ConnectionError, ConnectionTimeout, InMemoryTransport, SharedSlot,
-)
-from .clipboard import (
-    ClipboardBusy, ClipboardError, ClipboardTransport, get_backend,
+from .clipboard import ClipboardTransport, get_backend
+from .stream import Connection, ConnectionError, ConnectionTimeout
+from .transport import (
+    ClipboardBusy, ClipboardError, InMemoryTransport, SharedSlot, Transport,
 )
 
 __all__ = [
     "Connection", "ConnectionError", "ConnectionTimeout", "InMemoryTransport",
     "SharedSlot", "ClipboardBusy", "ClipboardError", "ClipboardTransport",
-    "get_backend",
+    "Transport", "get_backend",
 ]
 __version__ = "3.0.0"

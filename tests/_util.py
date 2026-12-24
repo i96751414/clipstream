@@ -12,8 +12,8 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from clipstream import stream
-from clipstream.clipboard import Transport
-from clipstream.stream import Connection, SharedSlot
+from clipstream.stream import Connection
+from clipstream.transport import SharedSlot, Transport
 
 stream.RST_LINGER = 0.2
 FAST = dict(poll=0.001, rtx_base=0.03, rtx_cap=0.3, linger=0.2)

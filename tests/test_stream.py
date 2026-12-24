@@ -6,7 +6,8 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from clipstream.stream import Connection, InMemoryTransport, SharedSlot
+from clipstream.stream import Connection
+from clipstream.transport import InMemoryTransport, SharedSlot
 
 
 def _run_pair(password=None, noise=False, size_a=40_000, size_b=25_000,

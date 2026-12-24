@@ -10,8 +10,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from _util import main, pair, raises
 
-from clipstream.stream import Connection, ConnectionError, InMemoryTransport, SharedSlot
+from clipstream.stream import Connection, ConnectionError
 from clipstream.transfer import send_path, recv_path
+from clipstream.transport import InMemoryTransport, SharedSlot
 
 
 def _pair(**kw):

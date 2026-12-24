@@ -29,11 +29,11 @@ import time
 import zlib
 from typing import Optional
 
-from .clipboard import ClipboardBusy, Transport
 from .frame import (
     F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, F_ZLIB,
     Frame, ROLE_ACTIVE, ROLE_PASSIVE, looks_like_frame,
 )
+from .transport import ClipboardBusy, Transport
 
 # connection states
 LISTEN = "LISTEN"            # passive, no peer yet
@@ -778,41 +778,3 @@ class Connection:
                 if f.flags & F_RST:
                     return
                 write = write or f.session >> 32 == self.session >> 32
-
-
-# --------------------------------------------------------------------------
-# In-memory transport for tests: a single shared slot with last-writer-wins
-# semantics, modelling a real clipboard.
-# --------------------------------------------------------------------------
-class SharedSlot:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._text = None
-        self._token = 0
-
-    def read(self):
-        with self._lock:
-            return self._text
-
-    def write(self, text):
-        with self._lock:
-            self._text = text
-            self._token += 1
-
-    def token(self):
-        with self._lock:
-            return self._token
-
-
-class InMemoryTransport(Transport):
-    def __init__(self, slot: SharedSlot):
-        self.slot = slot
-
-    def read(self):
-        return self.slot.read()
-
-    def write(self, text):
-        self.slot.write(text)
-
-    def token(self):
-        return self.slot.token()
