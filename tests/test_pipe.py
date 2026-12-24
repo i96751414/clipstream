@@ -115,7 +115,7 @@ def test_files_that_are_not_ready():
 
 
 def test_what_was_read_from_a_terminal_is_delivered():
-    """... even if the peer's stream ends while we wait for room to send it."""
+    """... if the peer's stream ends while we wait for room to send it."""
     class Pasted(Blocked):
         left = [b"x" * 300_000]
 

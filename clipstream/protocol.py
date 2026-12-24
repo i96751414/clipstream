@@ -18,7 +18,7 @@ from .frame import (
 )
 from .timer import RetransmitTimer
 
-ANSWER_TIMEOUT = 30.0        # forget a SYN whose sender doesn't take our answer
+ANSWER_TIMEOUT = 30.0        # stop repeating a SYN-ACK nobody answers after this
 HOLD_PROBE = 2.0             # probe a full peer after this long without news
 
 
@@ -65,7 +65,6 @@ class Protocol:
         self._peer_tx = 0                # ... and of the newest from the peer
         self._last_heard = 0.0
         self._syn_at = 0.0               # when the newest SYN came
-        self._dead_syn = (0, 0)          # its peer and tx, if we gave up on it
         self._closed_at: Optional[float] = None
         self._repeat_gap = 0.0           # longest wait for a repeated frame since
         self._fin_after_eof = False      # every frame with our FIN acks theirs
@@ -123,10 +122,6 @@ class Protocol:
 
     def check_alive(self, now: float) -> bool:
         """Fail if the peer has been silent for too long -> False if so."""
-        if self.state == State.SYN_RCVD and now - self._syn_at > ANSWER_TIMEOUT:
-            # A leftover of a peer that died: stop writing to the clipboard.
-            self._dead_syn = self.session >> 32, self._peer_tx
-            self._listen_again()
         if (self._idle_timeout and self.state == State.ESTABLISHED
                 and now - self._last_heard > self._idle_timeout):
             self.fail(f"no response from peer for {self._idle_timeout:g}s")
@@ -169,10 +164,6 @@ class Protocol:
         # A stale SYN can sit on the clipboard long after its author gave up. So
         # until the peer proves it is alive by answering our SYN-ACK, any newer
         # SYN replaces the session, and nothing but a SYN can start one.
-        # Unanswered for long, it is ignored; a live peer sends one with a higher tx.
-        peer, tx = self._dead_syn
-        if f.session >> 32 == peer and f.tx <= tx:
-            return
         if self.state in (State.LISTEN, State.SYN_RCVD):
             if self.state == State.LISTEN or not same_peer:
                 self.session = f.session | (secrets.randbelow(0xFFFFFFFF) + 1)
@@ -188,13 +179,10 @@ class Protocol:
 
     def _on_refused(self, f: Frame):
         if self.role == ROLE_PASSIVE:
-            self._listen_again()  # that peer gave up
+            self.state, self.session = State.LISTEN, 0  # that peer gave up
+            self._owe_now = False
         else:
             self.fail(self._rst_text(f), tell_peer=False)
-
-    def _listen_again(self):
-        self.state, self.session = State.LISTEN, 0
-        self._owe_now = False
 
     def _on_syn_ack(self, f: Frame, now: float):
         self.session = f.session
@@ -285,6 +273,10 @@ class Protocol:
     def frame_due(self, now: float, clobbered: bool) -> Due:
         """``clobbered``: foreign text has replaced a frame on the clipboard."""
         if self.error is not None or self.state == State.LISTEN:
+            return Due.NOTHING
+        if self.state == State.SYN_RCVD and now - self._syn_at > ANSWER_TIMEOUT:
+            # Probably left by a peer that died: leave the clipboard alone. But a
+            # late answer still counts, as a live peer may have got our SYN-ACK.
             return Due.NOTHING
         cur = self.send.current
         waiting = (cur is not None or self._owe_later or self._ping_due(now)

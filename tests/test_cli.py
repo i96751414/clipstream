@@ -235,7 +235,8 @@ def shell_pipe(b, script, **popen):
     """Run a POSIX shell script in which $PIPE is `clipstream pipe`."""
     cli = os.path.join(HERE, "_file_clipboard_cli.py")
     env = dict(os.environ, CLIPSTREAM_TEST_CLIP=b.path("clip"),
-               PIPE=f"{sys.executable} {cli} pipe")
+               PIPE=f"{sys.executable} {cli} pipe",
+               PYTHONUNBUFFERED="1")  # stray messages would show at once
     return subprocess.Popen(["sh", "-c", script], env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, **popen)
 
@@ -271,9 +272,38 @@ def test_peer_is_told_even_if_nobody_sees_our_messages():
     wait_for(lambda: os.path.exists(b.path("clip")))
     p.stderr.close()
     p.send_signal(signal.SIGHUP)
-    p.wait(5)
+    assert p.wait(5) == 130
     with open(b.path("clip")) as fh:  # no connection request left behind
         assert Frame.unpack(fh.read()).flags & F_RST
+
+
+def test_repeated_signals_do_not_stop_us_telling_the_peer():
+    """A closed terminal hangs up twice, and its stdin fails."""
+    if WINDOWS:
+        return  # as test_stopped_pipe_tells_the_peer
+    b = Bench()
+    q = b.pipe("--listen", source=subprocess.PIPE)
+    p = b.pipe(source=subprocess.PIPE)
+    for x in (p, q):
+        while b"connected" not in x.stderr.readline():
+            pass
+    for sig in (signal.SIGHUP, signal.SIGHUP, signal.SIGTERM, signal.SIGINT) * 5:
+        p.send_signal(sig)
+        time.sleep(0.002)
+    finish_pipe(p, 130, "interrupted", timeout=5)
+    finish_pipe(q, 1, "reset by peer: interrupted", timeout=5)
+
+
+def test_lost_stderr_does_not_break_a_connection():
+    if WINDOWS:
+        return  # untried there
+    b = Bench()
+    q = b.pipe("--listen", "--debug", source=b"answer")
+    q.stderr.readline()
+    q.stderr.close(); q.stderr = None
+    assert finish_pipe(b.pipe(source=b"data"), 0) == b"answer"
+    out, _ = q.communicate(timeout=5)
+    assert (q.returncode, out) == (0, b"data")
 
 
 def test_unsafe_entries_reported():

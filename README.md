@@ -69,7 +69,7 @@ add about 2 s to each transfer.
 * **Handshake**: three-way SYN / SYN-ACK / ACK; both sides contribute to the
   session id. The passive side reports a connection only after the peer has
   answered it, so frames left on the clipboard by an earlier run can't connect to
-  it. At worst it answers one for 30 s before going back to waiting.
+  it. At worst it answers one for 30 s.
 * **Teardown**: FIN is sequenced like data, so EOF is delivered reliably.
   `send` succeeds only after the receiver has extracted everything. The side
   that sent the last ACK lingers about a second in case it got

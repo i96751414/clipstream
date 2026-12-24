@@ -26,6 +26,7 @@ directions), `RetransmitTimer`, `SegmentPacker` (compression) and `FrameLink`
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 import time
@@ -283,7 +284,9 @@ class Connection:
 
     def _log(self, *a):
         if self.debug and sys.stderr is not None:  # else print uses stdout
-            print(f"[{self._protocol.role} {time.monotonic():.3f}]", *a, file=sys.stderr)
+            with contextlib.suppress(OSError):  # not worth losing the connection
+                print(f"[{self._protocol.role} {time.monotonic():.3f}]", *a,
+                      file=sys.stderr)
 
     # -- engine thread --------------------------------------------------------
     def _run(self):

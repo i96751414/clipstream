@@ -21,6 +21,8 @@ from .transfer import (
 )
 
 CONNECT_TIMEOUT = 30.0
+STOP_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP")
+                if hasattr(signal, name)]  # no SIGHUP on Windows
 
 
 def _password(args) -> bytes | None:
@@ -149,10 +151,12 @@ def main(argv=None):
             meter.done(n)
         conn.shutdown()
     except KeyboardInterrupt:
+        _ignore_signals()
         _say("\n[clipstream] interrupted")
         _abort(conn, "interrupted")
         return 130
     except (RuntimeError, OSError, tarfile.TarError) as e:
+        _ignore_signals()
         _say(f"\n[clipstream] error: {e}")
         _abort(conn, str(e))
         return 1
@@ -168,8 +172,10 @@ def _say(text: str):
     """A message for the user. If nobody can see it we go on: the peer may still
     have to be told something."""
     if sys.stderr is not None:  # else print uses stdout, which may carry data
-        with contextlib.suppress(OSError):
+        try:
             print(text, file=sys.stderr)
+        except OSError:
+            sys.stderr = None  # or flushing it at exit would change our status
 
 
 def _pipe_stdio(conn: Connection):
@@ -201,10 +207,21 @@ class _Stdout:
 def _interrupt_when_told_to_stop():
     """Let the peer know when another program ends us: ssh hangs up on its
     ProxyCommand. Signals set to be ignored, as by nohup, still are."""
-    for name in ("SIGTERM", "SIGHUP"):
-        sig = getattr(signal, name, None)  # no SIGHUP on Windows
-        if sig is not None and signal.getsignal(sig) == signal.SIG_DFL:
-            signal.signal(sig, signal.default_int_handler)
+    def stop(*_):
+        _ignore_signals()
+        raise KeyboardInterrupt
+
+    for sig in STOP_SIGNALS:
+        if signal.getsignal(sig) == signal.SIG_DFL:
+            signal.signal(sig, stop)
+
+
+def _ignore_signals():
+    """Let us finish telling the peer, which takes a few seconds at most: a closed
+    terminal sends more than one signal. (Not SIG_IGN, as clipboard helpers we
+    start would inherit that.)"""
+    for sig in (signal.SIGINT, *STOP_SIGNALS):
+        signal.signal(sig, lambda *_: None)
 
 
 def _abort(conn: Connection | None, reason: str):
