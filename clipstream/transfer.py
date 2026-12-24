@@ -12,7 +12,8 @@ from __future__ import annotations
 import os
 import tarfile
 import time
-from typing import Callable, Optional
+from collections.abc import Callable
+from typing import Optional
 
 from .stream import Connection, ConnectionTimeout
 
@@ -61,7 +62,7 @@ def check_extraction_support():
     if not hasattr(tarfile, "data_filter"):
         raise RuntimeError(
             "this Python can't extract archives safely (no tarfile 'data' filter); "
-            "use 3.12+, or a security release of 3.8-3.11 that has it")
+            "use 3.11.4 or newer")
 
 
 def send_path(conn: Connection, path: str, progress: ProgressCB = None,
@@ -77,7 +78,9 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
         arcname = arcname or os.path.basename(path.rstrip(os.sep))
         writer = _ConnWriter(conn, progress)
         # 'w|' = streaming write; blocksize kept modest so data flows steadily.
-        with tarfile.open(fileobj=writer, mode="w|", bufsize=10240) as tar:
+        # (Streaming modes only need write(); the type stubs ask for a whole file.)
+        with tarfile.open(  # type: ignore[call-overload]
+                fileobj=writer, mode="w|", bufsize=10240) as tar:
             tar.add(path, arcname=arcname, recursive=True)
         conn.send_eof()
         while not conn.wait_sent(timeout=0.25):
@@ -112,7 +115,7 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
 
         os.makedirs(dest, exist_ok=True)
         reader = _ConnReader(conn, progress)
-        with tarfile.open(fileobj=reader, mode="r|") as tar:
+        with tarfile.open(fileobj=reader, mode="r|") as tar:  # type: ignore[call-overload]
             tar.extractall(dest, filter=safe)
         reader.read()  # up to EOF: the sender finished without an error
         try:
@@ -131,10 +134,13 @@ def _reason(e: BaseException) -> str:
 
 
 def human(n: float) -> str:
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if n < 1024 or unit == "TiB":
-            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+    if n < 1024:
+        return f"{int(n)} B"
+    for unit in ("KiB", "MiB", "GiB"):
         n /= 1024
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+    return f"{n / 1024:.1f} TiB"
 
 
 class RateMeter:

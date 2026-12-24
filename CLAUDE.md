@@ -1,0 +1,89 @@
+# clipstream
+
+A reliable byte stream and file transfer over a shared clipboard. Read `README.md`
+for the protocol overview and the docstrings of `stream.py` and `frame.py` for detail.
+
+Priorities, in order: **never corrupt or silently lose data**, then **speed**, then
+features.
+
+## Commands
+
+```bash
+python3 tests/run_all.py                         # everything, ~10 s
+python3 tests/test_protocol.py                   # one file
+python3 benchmarks/run.py --against origin/main  # speed against a commit
+.venv/bin/ruff check . && .venv/bin/mypy         # setup: README, "Development"
+```
+
+Tests use a small runner in `tests/_util.py`, not pytest: a `test_*.py` file ends with
+`main(globals())` and is picked up by `run_all.py`.
+
+**Never run `python -m clipstream`, `wl-copy`, `xclip` and the like without asking.** They
+overwrite the user's real clipboard. Use the models in `tests/_util.py`, or
+`tests/_file_clipboard_cli.py` for the real CLI.
+
+## Architecture
+
+Dependencies point inwards, from the edges to the core:
+
+```
+cli ──> transfer ──> stream ──> frame, secure
+ └────> clipboard (platform adapters)
+```
+
+| module | its one job |
+|---|---|
+| `frame` | wire format: bytes <-> clipboard text. No I/O, no state |
+| `secure` | encryption of a frame's bytes |
+| `stream` | the protocol: reliability, flow control, timing, lifecycle |
+| `clipboard` | platform back ends behind `Backend`, and the `Transport` adapter |
+| `transfer` | files and folders as a tar stream over a connection |
+| `cli` | arguments, wiring, messages, exit codes |
+
+`tests/test_architecture.py` enforces this and lists the violations still to be fixed.
+Only ever remove entries from that list.
+
+- The core knows the clipboard only as `read()`, `write()` and `token()`. Anything that
+  differs per platform stays in `clipboard.py`.
+- Add behaviour with a new class behind an existing interface (a `Backend`, a
+  `Transport`), not with platform or mode checks in the core.
+- `Connection` already does too much. Do not grow it: put new logic in its own small
+  class and have `Connection` use it.
+- Pass collaborators in; create them in `cli`. Tests should not need to patch globals.
+- Apply SOLID to remove a real problem, not in advance. No interface with a single
+  implementation unless it breaks a dependency on I/O, time or a platform.
+- Runtime code is standard library only. Python 3.11.4+.
+
+## Protocol invariants
+
+Use the `protocol-change` skill for any change to `frame.py` or the engine in `stream.py`.
+
+- The clipboard holds one value and each write replaces it, so there is at most one
+  segment in flight per direction. No sliding window.
+- A frame carries everything its sender still needs to say (unacked segment and
+  cumulative ACK), so overwriting an older frame loses nothing.
+- Every write is distinct text (`tx`), or sync tools drop it as unchanged.
+- End of stream is only reported if the peer's FIN arrived in order. Every failure raises.
+- Only the engine thread touches the transport. Clipboard access, compression and
+  encoding happen without the lock held.
+- Clipboard content is untrusted input: authenticate, then check, then use. Limit sizes.
+
+## Performance
+
+A frame costs about 0.5 ms of CPU, but about 300 ms of clipboard round trip at 50 ms per
+operation. So, in this order:
+
+1. Fewer clipboard operations per byte: fuller frames, no needless rewrites or reads.
+2. Less waiting: do work ahead, while the peer is busy.
+3. CPU and copies of large buffers, only where a measurement shows they matter.
+
+Never claim or assume a speedup: use the `perf-check` skill, and quote its numbers.
+Do not make code harder to read for a gain the benchmark cannot show.
+
+## Definition of done
+
+- `run_all.py`, `ruff check` and `mypy` pass. A bug fix comes with a test that failed before.
+- Changes to `stream`, `frame`, `secure`, `clipboard` or `transfer`: benchmarked, no regression.
+- README updated if behaviour, flags, limits or quoted figures changed.
+- Say what was not verified. The Windows back end is only tested against a stand-in API;
+  X11, macOS and real RDP/VM links are untested.

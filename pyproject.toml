@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clipstream"
+description = "Reliable full-duplex byte stream and file transfer over a shared clipboard"
+readme = "README.md"
+requires-python = ">=3.11.4"  # first release with tarfile's 'data' filter
+dependencies = []             # stdlib only, on purpose: see CLAUDE.md
+dynamic = ["version"]
+
+[project.scripts]
+clipstream = "clipstream.cli:main"
+
+[tool.setuptools]
+packages = ["clipstream"]
+
+[tool.setuptools.dynamic]
+version = { attr = "clipstream.__version__" }
+
+# Development tools only: pip install --group dev (pip 25.1+)
+[dependency-groups]
+dev = ["ruff==0.17.8", "mypy==2.5.0"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "PERF"]
+ignore = ["UP045"]  # Optional[X] is used throughout
+
+[tool.ruff.lint.per-file-ignores]
+# Tests set sys.path before importing, and favour compact setup lines.
+"tests/*" = ["E402", "E702", "B023", "B904"]
+
+[tool.mypy]
+files = ["clipstream"]
+python_version = "3.11"
+check_untyped_defs = true

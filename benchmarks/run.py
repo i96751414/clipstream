@@ -1,0 +1,223 @@
+"""Benchmark clipstream on a modelled clipboard; the real one is never touched.
+
+    python3 benchmarks/run.py                       # measure the working tree
+    python3 benchmarks/run.py --against origin/main # ... and compare with a commit
+
+With --against, both versions run in turns and the exit status is 1 if the
+working tree is slower than the thresholds below allow.
+
+The clipboard model is one shared slot where each read or write takes a fixed
+time, as on the platforms we care about. Only the public API is used, so the
+script can also measure older or refactored versions.
+"""
+import argparse
+import glob
+import json
+import os
+import random
+import statistics
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MIB = 1024 * 1024
+OP = 0.05  # seconds per clipboard read or write
+
+# name -> (payload, does the platform have a cheap change counter?)
+TRANSFERS = {
+    "random/token": ("random", True),    # Windows
+    "random/poll": ("random", False),    # Linux, macOS
+    "source/token": ("source", True),
+    "source/poll": ("source", False),
+    "small-files/poll": ("files", False),
+}
+
+# metric -> (unit, is higher better?, tolerated relative change)
+METRICS = {
+    "speed": ("MiB/s", True, 0.05),
+    "writes": ("writes", False, 0.10),
+    "reads": ("reads", False, 0.10),
+    "time": ("ms", False, 0.15),
+}
+
+
+# -- what is measured (runs in a child process) ------------------------------
+class SlowSlot:
+    """One peer's view of the shared clipboard."""
+
+    def __init__(self, shared, tokens):
+        self.shared, self.tokens = shared, tokens
+        self.reads = self.writes = 0
+
+    def read(self):
+        time.sleep(OP)
+        self.reads += 1
+        return self.shared["text"]
+
+    def write(self, text):
+        time.sleep(OP)
+        self.writes += 1
+        with self.shared["lock"]:
+            self.shared["text"] = text
+            self.shared["n"] += 1
+
+    def token(self):
+        return self.shared["n"] if self.tokens else None
+
+
+def make_payload(kind, where):
+    path = os.path.join(where, kind)
+    if kind == "files":
+        os.mkdir(path)
+        rng = random.Random(1)
+        for i in range(500):
+            with open(os.path.join(path, f"{i}.bin"), "wb") as fh:
+                fh.write(rng.randbytes(1024))
+        return path
+    if kind == "random":
+        data = random.Random(1).randbytes(2 * MIB)
+    else:
+        parts = []
+        for name in sorted(glob.glob(os.path.join(os.path.dirname(os.__file__), "*.py"))):
+            with open(name, "rb") as fh:
+                parts.append(fh.read())
+        data = b"".join(parts)[:4 * MIB]
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return path
+
+
+def measure_transfer(name):
+    from clipstream import Connection
+    from clipstream.transfer import recv_path, send_path
+
+    kind, tokens = TRANSFERS[name]
+    shared = {"text": None, "n": 0, "lock": threading.Lock()}
+    ends = SlowSlot(shared, tokens), SlowSlot(shared, tokens)
+    # Same settings as the command line tool.
+    a, b = (Connection(t, active=t is ends[0], poll=0.03) for t in ends)
+    with tempfile.TemporaryDirectory(prefix="clipstream_bench_") as tmp:
+        path = make_payload(kind, tmp)
+        b.start()
+        a.connect()
+        b.connect()
+        before = [(t.reads, t.writes) for t in ends]
+        receiver = threading.Thread(
+            target=recv_path, args=(b, os.path.join(tmp, "out")), daemon=True)
+        t0 = time.perf_counter()
+        receiver.start()
+        size = send_path(a, path)
+        took = time.perf_counter() - t0
+        reads = sum(t.reads - r for t, (r, _) in zip(ends, before, strict=True))
+        writes = sum(t.writes - w for t, (_, w) in zip(ends, before, strict=True))
+        receiver.join(10)
+        a.shutdown()
+        b.shutdown()
+    return {"speed": size / MIB / took, "reads": reads, "writes": writes}
+
+
+def measure_frames():
+    """Best time to encode/decode one full 256 KiB frame."""
+    from clipstream.frame import F_DATA, Frame
+    from clipstream.secure import Cipher
+
+    def best(fn):
+        times = []
+        for _ in range(100):
+            t0 = time.perf_counter()
+            fn()
+            times.append(time.perf_counter() - t0)
+        return {"time": min(times) * 1000}
+
+    out = {}
+    frame = Frame(flags=F_DATA, payload=random.Random(1).randbytes(256 * 1024))
+    for name, cipher in (("plain", None), ("encrypted", Cipher(b"benchmark"))):
+        text = frame.pack(cipher)
+        out[f"pack/{name}"] = best(lambda c=cipher: frame.pack(c))
+        out[f"unpack/{name}"] = best(lambda c=cipher, t=text: Frame.unpack(t, c))
+    return out
+
+
+# -- driver ------------------------------------------------------------------
+def child(source, what):
+    env = dict(os.environ, PYTHONPATH=source, PYTHONDONTWRITEBYTECODE="1")
+    out = subprocess.run([sys.executable, os.path.abspath(__file__), "--child", what],
+                         env=env, stdout=subprocess.PIPE, text=True, timeout=120, check=True)
+    return json.loads(out.stdout)
+
+
+def one_round(source, jobs):
+    """Measure everything once -> {name: {metric: value}}"""
+    results = child(source, "frames")  # CPU bound: runs alone
+    # Transfers mostly sleep, so a few can share the machine.
+    with ThreadPoolExecutor(jobs) as pool:
+        results.update(zip(TRANSFERS, pool.map(lambda n: child(source, n), TRANSFERS),
+                           strict=True))
+    return results
+
+
+def summarise(rounds):
+    # Interference only ever makes CPU work slower, hence the minimum there.
+    return {name: {m: (min if m == "time" else statistics.median)(r[name][m] for r in rounds)
+                   for m in metrics}
+            for name, metrics in rounds[0].items()}
+
+
+def extract(ref, where):
+    archive = os.path.join(where, "base.tar")
+    subprocess.run(["git", "-C", ROOT, "archive", "-o", archive, ref, "clipstream"], check=True)
+    with tarfile.open(archive) as tar:
+        tar.extractall(where, filter="data")
+    return where
+
+
+def report(new, base):
+    """Print the results; -> names of the metrics that got worse."""
+    worse = []
+    for name, metrics in new.items():
+        for m, value in metrics.items():
+            unit, higher_better, limit = METRICS[m]
+            line = f"{name:18} {value:8.2f} {unit:7}"
+            if base:
+                old = base[name][m]
+                change = value / old - 1
+                line += f" base {old:8.2f}  {change:+7.1%}"
+                if (-change if higher_better else change) > limit:
+                    worse.append(f"{name} {unit}")
+                    line += "  WORSE"
+            print(line)
+    return worse
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--against", metavar="REF", help="git commit to compare with")
+    ap.add_argument("--rounds", type=int, default=3, help="repetitions (default 3)")
+    ap.add_argument("--child", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+    if args.child:
+        run = measure_frames if args.child == "frames" else lambda: measure_transfer(args.child)
+        print(json.dumps(run()))
+        return 0
+
+    jobs = max(1, min(len(TRANSFERS), (os.cpu_count() or 1) // 2))
+    new, base = [], []
+    with tempfile.TemporaryDirectory(prefix="clipstream_base_") as tmp:
+        source = extract(args.against, tmp) if args.against else None
+        for _ in range(max(1, args.rounds)):
+            if source:
+                base.append(one_round(source, jobs))
+            new.append(one_round(ROOT, jobs))
+    worse = report(summarise(new), summarise(base) if base else None)
+    if worse:
+        print(f"\nRegression against {args.against}: {', '.join(worse)}")
+    return 1 if worse else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

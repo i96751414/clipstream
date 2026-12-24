@@ -66,8 +66,8 @@ class WindowsBackend(Backend):
         from ctypes import wintypes
 
         self.ctypes = ctypes
-        self.u32 = ctypes.WinDLL("user32", use_last_error=True)
-        self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.u32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+        self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
 
         self.u32.OpenClipboard.argtypes = [wintypes.HWND]
         self.u32.OpenClipboard.restype = wintypes.BOOL

@@ -92,7 +92,7 @@ class Frame:
         return TAG + base64.b64encode(blob).decode("ascii")
 
     @classmethod
-    def unpack(cls, text: str, cipher=None) -> Optional["Frame"]:
+    def unpack(cls, text: str, cipher=None) -> Optional[Frame]:
         if not text or not text.startswith(TAG):
             return None
         try:

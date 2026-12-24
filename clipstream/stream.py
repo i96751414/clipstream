@@ -139,7 +139,7 @@ class Connection:
         self.snd_una = 0                 # first unacked segment
         self.snd_nxt = 0                 # next seq to assign
         self._fin_queued = False
-        self._fin_seq = None
+        self._fin_seq: Optional[int] = None
         self._fin_after_eof = False      # every frame with our FIN acks theirs
         self._peer_hold = False
         self.bytes_acked = 0             # app bytes confirmed by the peer
@@ -156,30 +156,30 @@ class Connection:
         self._retry = False              # our frame was lost: skip the timer
 
         # clipboard bookkeeping (engine thread only)
-        self._slot_text = None           # last text known to be on the clipboard
+        self._slot_text: Optional[str] = None  # last text known to be on the clipboard
         self._seen_token = object()
-        self._io_failing = {}            # operation -> time of first failure
+        self._io_failing: dict[str, float] = {}  # operation -> time of first failure
         self._undecodable = 0
 
         # timing
         self._tx = 0
-        self._sent_at = {}               # tx -> time written, for RTT samples
+        self._sent_at: dict[int, float] = {}  # tx -> time written, for RTT samples
         self._peer_tx = 0
-        self._srtt = None
+        self._srtt: Optional[float] = None
         self._rttvar = 0.0
         self._backoff = 1.0
         self._wrote_at = 0.0
         self._deadline = 0.0
         self._last_heard = 0.0
-        self._closed_at = None
+        self._closed_at: Optional[float] = None
 
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._wake = threading.Event()
-        self._thread = None
-        self._error = None
-        self._rst_reason = None          # set -> engine sends RST and exits
+        self._thread: Optional[threading.Thread] = None
+        self._error: Optional[str] = None
+        self._rst_reason: Optional[str] = None  # set -> engine sends RST and exits
 
     # -- public API ---------------------------------------------------------
     def start(self):
@@ -406,6 +406,7 @@ class Connection:
                 return self._rst_reason is None
             if self.state != CLOSED or self._owe_now:
                 return False
+            assert self._closed_at is not None  # set by _set_closed()
             # We only know the peer got our last ACK if our own FIN carried it.
             return (self._fin_after_eof
                     or time.monotonic() - self._closed_at > self._linger_time())

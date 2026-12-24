@@ -72,8 +72,8 @@ Both ends must run the same protocol version.
 
 ## Install / run
 
-No install needed (stdlib only). Linux needs one of `wl-clipboard`, `xclip`,
-or `xsel`; macOS and Windows work out of the box.
+No install needed (stdlib only), just Python 3.11.4 or newer. Linux needs one
+of `wl-clipboard`, `xclip`, or `xsel`; macOS and Windows work out of the box.
 
 ```bash
 # receiver (start first)
@@ -87,8 +87,7 @@ python -m clipstream send ./a_whole_folder
 Both a file and a directory tree are sent as a streamed tar (no temp copy;
 extraction uses the tar `data` filter to block path traversal). Entries that
 filter rejects, such as absolute symlinks in a Python venv, are left out and
-listed, and `recv` then exits with status 1. The receiver needs a Python that
-has the filter: 3.12+, or a security release of 3.8-3.11.
+listed, and `recv` then exits with status 1.
 
 ### Useful flags
 
@@ -142,6 +141,20 @@ clipboard can read the data.
 ```bash
 python tests/run_all.py        # everything, ~10 s
 python tests/test_protocol.py  # one file
+```
+
+## Development
+
+`CLAUDE.md` holds the architecture rules, protocol invariants and definition of
+done, for people and coding agents alike. Lint and type checks need two
+development tools (the runtime stays dependency-free). On Debian and Ubuntu,
+install `python3-venv` first:
+
+```bash
+python -m venv .venv && .venv/bin/pip install --upgrade pip
+.venv/bin/pip install --group dev
+.venv/bin/ruff check . && .venv/bin/mypy
+python benchmarks/run.py --against origin/main  # is my change slower?
 ```
 
 ## Notes & limits

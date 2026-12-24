@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
+  "permissions": {
+    "allow": [
+      "Bash(python3 tests/run_all.py)",
+      "Bash(python3 tests/test_*.py)",
+      "Bash(python3 benchmarks/run.py)",
+      "Bash(python3 benchmarks/run.py *)",
+      "Bash(.venv/bin/ruff check *)",
+      "Bash(.venv/bin/mypy)",
+      "Bash(.venv/bin/mypy --platform win32)"
+    ],
+    "ask": [
+      "Bash(python -m clipstream *)",
+      "Bash(python3 -m clipstream *)",
+      "Bash(clipstream *)",
+      "Bash(wl-copy *)",
+      "Bash(xclip *)",
+      "Bash(xsel *)",
+      "Bash(pbcopy *)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/lint.py\"",
+            "timeout": 20,
+            "statusMessage": "Linting"
+          }
+        ]
+      }
+    ]
+  }
+}

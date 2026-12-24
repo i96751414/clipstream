@@ -8,7 +8,7 @@ import os
 import sys
 import tarfile
 
-from .clipboard import ClipboardTransport, get_backend
+from .clipboard import Backend, ClipboardTransport, get_backend
 from .stream import Connection, MAX_MTU
 from .transfer import (
     RateMeter, check_extraction_support, recv_path, send_path,
@@ -24,10 +24,9 @@ def _password(args) -> bytes | None:
     return env.encode("utf-8") if env else None
 
 
-def _make_conn(args, active: bool) -> Connection:
-    transport = ClipboardTransport(get_backend())
+def _make_conn(args, backend: Backend, active: bool) -> Connection:
     return Connection(
-        transport,
+        ClipboardTransport(backend),
         active=active,
         password=_password(args),
         mtu=args.mtu * 1024,
@@ -99,8 +98,9 @@ def main(argv=None):
             os.stat(args.path)
         else:
             check_extraction_support()
-        conn = _make_conn(args, active=active)
-        print(f"[clipstream] backend={conn.transport.backend.name} "
+        backend = get_backend()
+        conn = _make_conn(args, backend, active=active)
+        print(f"[clipstream] backend={backend.name} "
               f"role={'active' if active else 'passive'} "
               f"— waiting for peer...", file=sys.stderr)
         conn.connect()
