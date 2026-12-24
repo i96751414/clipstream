@@ -15,7 +15,7 @@ import warnings
 
 from .clipboard import Backend, ClipboardTransport, get_backend
 from .pipe import pipe
-from .stream import Connection, MAX_MTU
+from .stream import Connection, ConnectionTimeout, MAX_MTU
 from .transfer import (
     RateMeter, check_extraction_support, recv_path, send_path,
 )
@@ -118,12 +118,12 @@ def main(argv=None):
     sending, piping = args.cmd == "send", args.cmd == "pipe"
     if piping:
         active = not args.listen
-        _interrupt_when_told_to_stop()
     else:
         active = args.role == "active" if args.role else sending
     conn = None
     skipped: list[str] = []
     try:
+        _tell_the_peer_when_stopped(STOP_SIGNALS if piping else [])
         # Fail on local problems before involving the peer.
         if sending:
             os.stat(args.path)
@@ -137,7 +137,10 @@ def main(argv=None):
         _say(f"[clipstream] backend={backend.name} "
              f"role={'active' if active else 'passive'}, waiting for peer...")
         if piping:
-            conn.connect(None if args.listen else CONNECT_TIMEOUT)
+            if args.listen:
+                _wait_for_peer(conn)
+            else:
+                conn.connect(CONNECT_TIMEOUT)
             _say("[clipstream] connected")
             _pipe_stdio(conn)
         else:
@@ -178,6 +181,18 @@ def _say(text: str):
             sys.stderr = None  # or flushing it at exit would change our status
 
 
+def _wait_for_peer(conn: Connection):
+    """Wait as long as it takes, but say so if there seems to be a problem."""
+    said = "handshake timed out"  # nobody there yet, as expected
+    while True:
+        try:
+            return conn.connect(CONNECT_TIMEOUT)
+        except ConnectionTimeout as e:
+            if str(e) != said:
+                said = str(e)
+                _say(f"[clipstream] still waiting: {said}")
+
+
 def _pipe_stdio(conn: Connection):
     source = open(sys.stdin.fileno(), "rb", buffering=0, closefd=False)
     pipe(conn, source, _Stdout(), until_peer_ends=source.isatty())
@@ -204,15 +219,15 @@ class _Stdout:
         self._file.close()
 
 
-def _interrupt_when_told_to_stop():
-    """Let the peer know when another program ends us: ssh hangs up on its
-    ProxyCommand. Signals set to be ignored, as by nohup, still are."""
+def _tell_the_peer_when_stopped(signals: list):
+    """Treat ``signals`` like Ctrl+C, so that the peer hears of it: ssh hangs up on
+    its ProxyCommand. Those set to be ignored, as by nohup, still are."""
     def stop(*_):
         _ignore_signals()
         raise KeyboardInterrupt
 
-    for sig in STOP_SIGNALS:
-        if signal.getsignal(sig) == signal.SIG_DFL:
+    for sig in (signal.SIGINT, *signals):
+        if signal.getsignal(sig) in (signal.SIG_DFL, signal.default_int_handler):
             signal.signal(sig, stop)
 
 

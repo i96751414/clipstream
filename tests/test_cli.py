@@ -287,7 +287,7 @@ def test_repeated_signals_do_not_stop_us_telling_the_peer():
     for x in (p, q):
         while b"connected" not in x.stderr.readline():
             pass
-    for sig in (signal.SIGHUP, signal.SIGHUP, signal.SIGTERM, signal.SIGINT) * 5:
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGHUP, signal.SIGTERM) * 5:
         p.send_signal(sig)
         time.sleep(0.002)
     finish_pipe(p, 130, "interrupted", timeout=5)
@@ -297,13 +297,52 @@ def test_repeated_signals_do_not_stop_us_telling_the_peer():
 def test_lost_stderr_does_not_break_a_connection():
     if WINDOWS:
         return  # untried there
+    for when in (b"waiting", b"connected"):
+        b = Bench()
+        q = b.pipe("--listen", "--debug", source=b"answer")
+        p = b.pipe(source=subprocess.PIPE)
+        while when not in q.stderr.readline():
+            pass
+        q.stderr.close(); q.stderr = None
+        p.stdin.write(b"data")
+        assert finish_pipe(p, 0) == b"answer"
+        out, _ = q.communicate(timeout=5)
+        assert (q.returncode, out) == (0, b"data"), when
+
+
+def test_nohup_is_respected():
+    if WINDOWS:
+        return  # no SIGHUP there
     b = Bench()
-    q = b.pipe("--listen", "--debug", source=b"answer")
+    q = shell_pipe(b, "trap '' HUP; exec $PIPE --listen </dev/null")
     q.stderr.readline()
-    q.stderr.close(); q.stderr = None
-    assert finish_pipe(b.pipe(source=b"data"), 0) == b"answer"
-    out, _ = q.communicate(timeout=5)
-    assert (q.returncode, out) == (0, b"data")
+    q.send_signal(signal.SIGHUP)
+    finish_pipe(b.pipe(source=b"data"), 0)
+    assert finish_pipe(q, 0) == b"data"
+
+
+def test_pipe_on_a_terminal_ends_with_the_peer():
+    if WINDOWS:
+        return  # no pseudo-terminals in its standard library
+    b = Bench()
+    ours, theirs = os.openpty()
+    q = b.pipe("--listen", source=theirs)
+    finish_pipe(b.pipe(source=b"data"), 0)
+    assert finish_pipe(q, 0, timeout=5) == b"data"
+    os.close(ours); os.close(theirs)
+
+
+def test_listener_hints_at_a_wrong_password():
+    b = Bench()
+    q = b.pipe("--listen", "--password", "a", source=b"", connect=1)
+    q.stderr.readline()
+    finish_pipe(b.pipe("--password", "b", source=b"", connect=0.5), 1, "timed out")
+    hint = []
+    threading.Thread(target=lambda: hint.append(q.stderr.readline()), daemon=True).start()
+    wait_for(lambda: hint, 5)
+    assert b"different password" in hint[0], hint
+    finish_pipe(b.pipe("--password", "a", source=b""), 0)  # it goes on listening
+    finish_pipe(q, 0)
 
 
 def test_unsafe_entries_reported():

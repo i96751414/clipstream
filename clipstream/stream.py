@@ -26,7 +26,6 @@ directions), `RetransmitTimer`, `SegmentPacker` (compression) and `FrameLink`
 
 from __future__ import annotations
 
-import contextlib
 import sys
 import threading
 import time
@@ -61,7 +60,8 @@ class Connection:
     max_outstanding  send buffer size, in MTUs (at least two full segments)
     recv_buffer   unread bytes after which the peer is told to pause
     idle_timeout  give up when the peer is silent this long (None = never).
-                  An idle connection is probed several times within it.
+                  An idle connection is probed several times within it. With None,
+                  a peer lost while connecting may go unnoticed until you send.
     io_timeout    give up when the clipboard stays unusable this long
     linger        min. time to keep answering the peer after a clean close
     """
@@ -121,7 +121,7 @@ class Connection:
         self._thread = threading.Thread(target=self._run, name="clipstream", daemon=True)
         self._thread.start()
 
-    def connect(self, timeout: Optional[float] = 30.0):
+    def connect(self, timeout: float = 30.0):
         if self._thread is None:
             self.start()
         with self._cond:
@@ -283,10 +283,12 @@ class Connection:
         return ConnectionError(self._protocol.error or default)
 
     def _log(self, *a):
-        if self.debug and sys.stderr is not None:  # else print uses stdout
-            with contextlib.suppress(OSError):  # not worth losing the connection
-                print(f"[{self._protocol.role} {time.monotonic():.3f}]", *a,
-                      file=sys.stderr)
+        err = sys.stderr
+        if self.debug and err is not None:  # else print uses stdout
+            try:
+                print(f"[{self._protocol.role} {time.monotonic():.3f}]", *a, file=err)
+            except OSError:  # not worth losing the connection, or failing at exit
+                sys.stderr = None
 
     # -- engine thread --------------------------------------------------------
     def _run(self):
