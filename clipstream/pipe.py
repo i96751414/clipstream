@@ -33,14 +33,14 @@ def pipe(conn: Connection, source: Source, sink: Sink, until_peer_ends: bool = F
     end, such as a terminal. On any failure the peer is told, so it can't take what
     it got for everything."""
     failed: list[Exception] = []
+    sending = threading.Lock()
 
     def forward():
         try:
             while data := _read(source):
-                conn.send(data)
+                with sending:
+                    conn.send(data)
             conn.send_eof()
-        except ConnectionError:
-            pass  # the main loop gets the same error
         except Exception as e:
             failed.append(e)
             conn.abort(str(e) or type(e).__name__)
@@ -52,8 +52,14 @@ def pipe(conn: Connection, source: Source, sink: Sink, until_peer_ends: bool = F
             _write(sink, data)
         sink.close()
         if until_peer_ends:
+            # Let it finish what it has read; from now on it may not send. Short
+            # waits, as on Windows nothing interrupts a long one.
+            while not sending.acquire(timeout=0.25):
+                pass
             conn.send_eof()
         conn.wait_sent()
+        if failed:
+            raise failed[0]
     except ConnectionError:
         if failed:
             raise failed[0] from None

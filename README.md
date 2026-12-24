@@ -68,7 +68,8 @@ add about 2 s to each transfer.
   distinct text so sync tools don't skip them as "unchanged".
 * **Handshake**: three-way SYN / SYN-ACK / ACK; both sides contribute to the
   session id. The passive side reports a connection only after the peer has
-  answered it, so frames left on the clipboard by an earlier run are harmless.
+  answered it, so frames left on the clipboard by an earlier run can't connect to
+  it. At worst it answers one for 30 s before going back to waiting.
 * **Teardown**: FIN is sequenced like data, so EOF is delivered reliably.
   `send` succeeds only after the receiver has extracted everything. The side
   that sent the last ACK lingers about a second in case it got
@@ -119,8 +120,10 @@ pg_dump mydb | python -m clipstream pipe
   elsewhere, add `</dev/null` if there is nothing to send.
 * If the connection fails, `pipe` exits with status 1, but the program reading from
   it only sees its input end. Check for that in scripts: `set -o pipefail`.
-* The sender's exit status 0 means that the other `pipe` has the data, not that the
-  program behind it accepted it.
+* Exit status 0 means that the other `pipe` has the data, not that it could write it
+  or that the program behind it accepted it. Only both sides' status tells.
+* If the program feeding `pipe` fails, the other side just sees the data end.
+* `--ask-password` needs a terminal. Elsewhere, set `CLIPSTREAM_PASSWORD`.
 
 SSH can run through it, if the other machine has an SSH server. There, connect a
 listener to the server, for example with `socat`; it serves one connection. (`socat`

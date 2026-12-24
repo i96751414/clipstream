@@ -2,7 +2,7 @@
 from _util import FAST, Slot, main
 
 from clipstream.buffers import ReceiveBuffer, SendBuffer
-from clipstream.frame import F_ACK, F_DATA, F_FIN, F_HOLD, F_RST, F_SYN
+from clipstream.frame import F_ACK, F_DATA, F_FIN, F_HOLD, F_RST, F_SYN, Frame
 from clipstream.protocol import Due, Protocol, State
 from clipstream.stream import Connection
 from clipstream.timer import RetransmitTimer
@@ -38,6 +38,35 @@ def _connected(timeout=1.0):
     _tell(a, b, 1.2)
     assert a.state == b.state == State.ESTABLISHED and a.session == b.session
     return a, b
+
+
+def test_listener_gives_up_on_a_request_nobody_stands_behind():
+    b = _protocol(False, 1.0)
+
+    def syn(tx, now, peer=7):
+        b.on_frame(Frame(flags=F_SYN, session=peer << 32, tx=tx), None, now)
+
+    def writes(start, end):
+        n = 0
+        for now in range(start, end):
+            assert b.check_alive(now)
+            due = b.frame_due(now, False)
+            if due != Due.NOTHING:
+                b.frame_written(b.build_frame(due, now), True, now)
+                n += 1
+        return n
+
+    syn(1, 0)
+    assert writes(0, 20) > 3           # its SYN-ACK may get lost
+    syn(2, 20)                         # a repeated request proves life
+    assert writes(20, 49) > 1 and b.state == State.SYN_RCVD
+    assert writes(49, 300) <= 1 and b.state == State.LISTEN
+    syn(2, 300); syn(1, 301)           # the same frames, seen again
+    assert writes(301, 400) == 0 and b.state == State.LISTEN
+    for tx, peer in ((3, 7), (1, 8)):  # the peer was only slow; another peer
+        syn(tx, 400, peer)
+        assert b.state == State.SYN_RCVD and writes(400, 500) > 3
+        assert b.state == State.LISTEN
 
 
 def test_data_and_clean_close():

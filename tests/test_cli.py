@@ -231,6 +231,51 @@ def test_stopped_pipe_tells_the_peer():
         finish_pipe(q, 1, "reset by peer: interrupted", timeout=5)
 
 
+def shell_pipe(b, script, **popen):
+    """Run a POSIX shell script in which $PIPE is `clipstream pipe`."""
+    cli = os.path.join(HERE, "_file_clipboard_cli.py")
+    env = dict(os.environ, CLIPSTREAM_TEST_CLIP=b.path("clip"),
+               PIPE=f"{sys.executable} {cli} pipe")
+    return subprocess.Popen(["sh", "-c", script], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, **popen)
+
+
+def test_pipe_never_takes_the_password_from_the_data():
+    if WINDOWS:
+        return  # asks the console, whatever stdin is
+    b = Bench()
+    p = shell_pipe(b, "seq 1 9999 | $PIPE --ask-password", start_new_session=True)
+    finish_pipe(p, 1, "password", "CLIPSTREAM_PASSWORD", timeout=5)
+    assert not os.path.exists(b.path("clip"))
+
+
+def test_pipe_with_closed_standard_files():
+    if WINDOWS:
+        return  # no shell to close them with
+    for closed in ("<&-", ">&-"):
+        b = Bench()
+        finish_pipe(shell_pipe(b, f"$PIPE {closed}"), 1, "error:", "standard", timeout=5)
+        assert not os.path.exists(b.path("clip"))  # before involving the peer
+    b = Bench()
+    q = shell_pipe(b, "$PIPE --listen --debug 2>&- </dev/null")
+    finish_pipe(b.pipe(source=b"data"), 0)
+    assert finish_pipe(q, 0) == b"data"  # and no messages among it
+
+
+def test_peer_is_told_even_if_nobody_sees_our_messages():
+    if WINDOWS:
+        return  # as test_stopped_pipe_tells_the_peer
+    b = Bench()
+    p = b.pipe(source=subprocess.PIPE)
+    p.stderr.readline()
+    wait_for(lambda: os.path.exists(b.path("clip")))
+    p.stderr.close()
+    p.send_signal(signal.SIGHUP)
+    p.wait(5)
+    with open(b.path("clip")) as fh:  # no connection request left behind
+        assert Frame.unpack(fh.read()).flags & F_RST
+
+
 def test_unsafe_entries_reported():
     b = Bench()
     os.mkdir(b.path("tree"))

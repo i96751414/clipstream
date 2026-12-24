@@ -282,7 +282,7 @@ class Connection:
         return ConnectionError(self._protocol.error or default)
 
     def _log(self, *a):
-        if self.debug:
+        if self.debug and sys.stderr is not None:  # else print uses stdout
             print(f"[{self._protocol.role} {time.monotonic():.3f}]", *a, file=sys.stderr)
 
     # -- engine thread --------------------------------------------------------

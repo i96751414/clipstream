@@ -4,7 +4,7 @@ import os
 import threading
 import time
 
-from _util import main, pair, raises
+from _util import main, pair, raises, wait_for
 
 from clipstream.pipe import pipe
 from clipstream.stream import ConnectionError
@@ -106,11 +106,31 @@ def test_peers_end_ends_a_source_that_never_does():
 
 
 def test_files_that_are_not_ready():
-    a, b = pair()
-    out = Hesitant()
-    peer = start(b, io.BytesIO(), out)
-    pipe(a, Hesitant(b"hello world"), Out())
-    assert peer() is None and out.getvalue() == b"hello world"
+    for source, out in ((Hesitant(b"hello world"), Out()),
+                        (io.BytesIO(b"hello world"), Hesitant())):
+        a, b = pair()
+        peer = start(b, io.BytesIO(), out)
+        pipe(a, source, Out())
+        assert peer() is None and out.getvalue() == b"hello world"
+
+
+def test_what_was_read_from_a_terminal_is_delivered():
+    """... even if the peer's stream ends while we wait for room to send it."""
+    class Pasted(Blocked):
+        left = [b"x" * 300_000]
+
+        def read(self, size):
+            return self.left.pop() if self.left else super().read(size)
+
+    a, b = pair(mtu=4096, recv_buffer=20_000)
+    done = start(a, Pasted(), Out(), until_peer_ends=True)
+    wait_for(lambda: a.bytes_acked)
+    b.send_eof()
+    time.sleep(0.3)
+    got = b""
+    while data := b.recv(timeout=5):
+        got += data
+    assert done() is None and len(got) == 300_000, len(got)
 
 
 def test_local_failure_is_raised_and_reaches_the_peer():

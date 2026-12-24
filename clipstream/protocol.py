@@ -18,6 +18,7 @@ from .frame import (
 )
 from .timer import RetransmitTimer
 
+ANSWER_TIMEOUT = 30.0        # forget a SYN whose sender doesn't take our answer
 HOLD_PROBE = 2.0             # probe a full peer after this long without news
 
 
@@ -63,6 +64,8 @@ class Protocol:
         self._tx = 0                     # number of the last frame we built
         self._peer_tx = 0                # ... and of the newest from the peer
         self._last_heard = 0.0
+        self._syn_at = 0.0               # when the newest SYN came
+        self._dead_syn = (0, 0)          # its peer and tx, if we gave up on it
         self._closed_at: Optional[float] = None
         self._repeat_gap = 0.0           # longest wait for a repeated frame since
         self._fin_after_eof = False      # every frame with our FIN acks theirs
@@ -120,6 +123,10 @@ class Protocol:
 
     def check_alive(self, now: float) -> bool:
         """Fail if the peer has been silent for too long -> False if so."""
+        if self.state == State.SYN_RCVD and now - self._syn_at > ANSWER_TIMEOUT:
+            # A leftover of a peer that died: stop writing to the clipboard.
+            self._dead_syn = self.session >> 32, self._peer_tx
+            self._listen_again()
         if (self._idle_timeout and self.state == State.ESTABLISHED
                 and now - self._last_heard > self._idle_timeout):
             self.fail(f"no response from peer for {self._idle_timeout:g}s")
@@ -145,7 +152,7 @@ class Protocol:
             return
         same_peer = f.session >> 32 == self.session >> 32
         if self.role == ROLE_PASSIVE and f.flags & F_SYN and not f.flags & F_ACK:
-            self._on_syn(f, same_peer)
+            self._on_syn(f, same_peer, now)
         elif self.state == State.LISTEN:
             pass  # only a SYN can start a connection
         elif (self.state in (State.SYN_SENT, State.SYN_RCVD)
@@ -158,10 +165,14 @@ class Protocol:
             self._on_peer_frame(f, data, now)
         # else: another connection, or an old frame resurfacing
 
-    def _on_syn(self, f: Frame, same_peer: bool):
+    def _on_syn(self, f: Frame, same_peer: bool, now: float):
         # A stale SYN can sit on the clipboard long after its author gave up. So
         # until the peer proves it is alive by answering our SYN-ACK, any newer
         # SYN replaces the session, and nothing but a SYN can start one.
+        # Unanswered for long, it is ignored; a live peer sends one with a higher tx.
+        peer, tx = self._dead_syn
+        if f.session >> 32 == peer and f.tx <= tx:
+            return
         if self.state in (State.LISTEN, State.SYN_RCVD):
             if self.state == State.LISTEN or not same_peer:
                 self.session = f.session | (secrets.randbelow(0xFFFFFFFF) + 1)
@@ -170,16 +181,20 @@ class Protocol:
                 self._peer_tx = 0
             if f.tx > self._peer_tx:
                 self._peer_tx = f.tx
+                self._syn_at = now
                 self._owe_now = True
         elif self.state == State.ESTABLISHED and not same_peer:
             self.fail("peer restarted with a new connection", tell_peer=False)
 
     def _on_refused(self, f: Frame):
         if self.role == ROLE_PASSIVE:
-            self.state, self.session = State.LISTEN, 0  # that peer gave up
-            self._owe_now = False
+            self._listen_again()  # that peer gave up
         else:
             self.fail(self._rst_text(f), tell_peer=False)
+
+    def _listen_again(self):
+        self.state, self.session = State.LISTEN, 0
+        self._owe_now = False
 
     def _on_syn_ack(self, f: Frame, now: float):
         self.session = f.session

@@ -11,6 +11,7 @@ import socket
 import stat
 import sys
 import tarfile
+import warnings
 
 from .clipboard import Backend, ClipboardTransport, get_backend
 from .pipe import pipe
@@ -25,6 +26,15 @@ CONNECT_TIMEOUT = 30.0
 def _password(args) -> bytes | None:
     if args.password is not None:
         return args.password.encode("utf-8")
+    if args.ask_password and args.cmd == "pipe":
+        # Without a terminal, getpass would warn and take it from the data.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                return getpass.getpass("Shared password: ").encode("utf-8")
+            except getpass.GetPassWarning:
+                raise RuntimeError("no terminal to ask for the password; "
+                                   "set CLIPSTREAM_PASSWORD instead") from None
     if args.ask_password:
         return getpass.getpass("Shared password: ").encode("utf-8")
     env = os.environ.get("CLIPSTREAM_PASSWORD")
@@ -115,21 +125,22 @@ def main(argv=None):
         # Fail on local problems before involving the peer.
         if sending:
             os.stat(args.path)
-        elif not piping:
+        elif piping:
+            if sys.stdin is None or sys.stdout is None:
+                raise RuntimeError("standard input and output must be open")
+        else:
             check_extraction_support()
         backend = get_backend()
         conn = _make_conn(args, backend, active=active)
-        print(f"[clipstream] backend={backend.name} "
-              f"role={'active' if active else 'passive'}, "
-              f"waiting for peer...", file=sys.stderr)
+        _say(f"[clipstream] backend={backend.name} "
+             f"role={'active' if active else 'passive'}, waiting for peer...")
         if piping:
             conn.connect(None if args.listen else CONNECT_TIMEOUT)
-            print("[clipstream] connected", file=sys.stderr)
+            _say("[clipstream] connected")
             _pipe_stdio(conn)
         else:
             conn.connect(CONNECT_TIMEOUT)
-            print(f"[clipstream] connected; {'sending' if sending else 'receiving'}",
-                  file=sys.stderr)
+            _say(f"[clipstream] connected; {'sending' if sending else 'receiving'}")
             meter = RateMeter("sent" if sending else "recv")
             if sending:
                 n = send_path(conn, args.path, progress=meter)
@@ -138,20 +149,27 @@ def main(argv=None):
             meter.done(n)
         conn.shutdown()
     except KeyboardInterrupt:
-        print("\n[clipstream] interrupted", file=sys.stderr)
+        _say("\n[clipstream] interrupted")
         _abort(conn, "interrupted")
         return 130
     except (RuntimeError, OSError, tarfile.TarError) as e:
-        print(f"\n[clipstream] error: {e}", file=sys.stderr)
+        _say(f"\n[clipstream] error: {e}")
         _abort(conn, str(e))
         return 1
     if skipped:
-        print(f"[clipstream] warning: {len(skipped)} unsafe entries were NOT "
-              f"extracted:", file=sys.stderr)
+        _say(f"[clipstream] warning: {len(skipped)} unsafe entries were NOT extracted:")
         for why in skipped:
-            print(f"  {why}", file=sys.stderr)
+            _say(f"  {why}")
         return 1
     return 0
+
+
+def _say(text: str):
+    """A message for the user. If nobody can see it we go on: the peer may still
+    have to be told something."""
+    if sys.stderr is not None:  # else print uses stdout, which may carry data
+        with contextlib.suppress(OSError):
+            print(text, file=sys.stderr)
 
 
 def _pipe_stdio(conn: Connection):
