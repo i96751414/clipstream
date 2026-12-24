@@ -23,7 +23,8 @@ ALLOWED = {
                "transport"},
     "clipboard": {"transport"},
     "transfer": {"stream"},
-    "cli": {"clipboard", "stream", "transfer"},
+    "pipe": {"stream"},
+    "cli": {"clipboard", "pipe", "stream", "transfer"},
     "__init__": {"clipboard", "stream", "transport"},
     "__main__": {"cli"},
 }

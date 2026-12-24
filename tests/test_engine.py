@@ -2,7 +2,7 @@
 from _util import FAST, Slot, main
 
 from clipstream.buffers import ReceiveBuffer, SendBuffer
-from clipstream.frame import F_ACK, F_DATA, F_FIN, F_HOLD, F_RST, F_SYN
+from clipstream.frame import F_ACK, F_DATA, F_FIN, F_HOLD, F_RST, F_SYN, Frame
 from clipstream.protocol import Due, Protocol, State
 from clipstream.stream import Connection
 from clipstream.timer import RetransmitTimer
@@ -38,6 +38,52 @@ def _connected(timeout=1.0):
     _tell(a, b, 1.2)
     assert a.state == b.state == State.ESTABLISHED and a.session == b.session
     return a, b
+
+
+def test_listener_stops_answering_a_request_nobody_stands_behind():
+    b = _protocol(False, 1.0)
+
+    def syn(tx, now, peer=7):
+        b.on_frame(Frame(flags=F_SYN, session=peer << 32, tx=tx), None, now)
+
+    def writes(start, end, clobbered=False):
+        n = 0
+        for now in range(start, end):
+            assert b.check_alive(now)
+            due = b.frame_due(now, clobbered)
+            if due != Due.NOTHING:
+                b.frame_written(b.build_frame(due, now), True, now)
+                n += 1
+        return n
+
+    syn(1, 0)
+    assert writes(0, 20) > 3           # its SYN-ACK may get lost
+    syn(2, 20)                         # a repeated request proves life
+    assert writes(20, 49) > 1
+    assert writes(51, 300) == 0
+    syn(2, 300); syn(1, 301)           # the same frames, seen again
+    assert writes(301, 400) == 0 and writes(400, 410, clobbered=True) == 0
+    for tx, peer in ((3, 7), (1, 8)):  # the peer was only slow; another peer
+        syn(tx, 500, peer)
+        assert writes(500, 501) == 1 and writes(501, 531) > 1 and writes(531, 600) == 0
+
+
+def test_late_answer_still_connects():
+    """The peer got our SYN-ACK, so it repeats no SYN, but its answers got lost."""
+    a, b = _protocol(True, 1.0), _protocol(False, 1.0)
+    _tell(a, b, 1.0)
+    _tell(b, a, 1.1)
+    assert a.state == State.ESTABLISHED and b.state == State.SYN_RCVD
+    _queue(a, b"early", 1.2)
+    for now in range(2, 200):          # neither side hears the other
+        for p in (a, b):
+            assert p.error is None
+            due = p.frame_due(now, False)
+            if due != Due.NOTHING and now < 50:
+                p.frame_written(p.build_frame(due, now), True, now)
+            b.check_alive(now)
+    _tell(a, b, 200, a.frame_due(200, False))
+    assert b.state == State.ESTABLISHED and b.recv.take(None) == b"early"
 
 
 def test_data_and_clean_close():

@@ -27,8 +27,8 @@ overwrite the user's real clipboard. Use the models in `tests/_util.py`, or
 Dependencies point inwards, from the edges to the core:
 
 ```
-cli ──> transfer ──> stream ──> frame, secure, transport
- └────> clipboard (platform adapters) ──────────────┘
+cli ──> transfer, pipe ──> stream ──> frame, secure, transport
+ └────> clipboard (platform adapters) ────────────────────┘
 ```
 
 | module | its one job |
@@ -44,6 +44,7 @@ cli ──> transfer ──> stream ──> frame, secure, transport
 | `transport` | the port: what the core needs from a clipboard, and its errors |
 | `clipboard` | platform back ends behind `Backend`, and the real `Transport` |
 | `transfer` | files and folders as a tar stream over a connection |
+| `pipe` | raw bytes between a connection and two files, such as stdin and stdout |
 | `cli` | arguments, wiring, messages, exit codes |
 
 `tests/test_architecture.py` enforces this. New modules must be added there; do not add

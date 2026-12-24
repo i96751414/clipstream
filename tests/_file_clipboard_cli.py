@@ -41,6 +41,6 @@ class FileBackend(Backend):
 wait = os.environ.get("CLIPSTREAM_TEST_CONNECT")
 if wait:
     real = Connection.connect
-    Connection.connect = lambda self: real(self, float(wait))
+    Connection.connect = lambda self, timeout: real(self, float(wait))
 cli.get_backend = FileBackend
 sys.exit(cli.main())

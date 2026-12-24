@@ -1,9 +1,11 @@
 """Two real CLI processes sharing a (file-backed) clipboard."""
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from _util import main, rand_bytes, wait_for
@@ -22,15 +24,27 @@ class Bench:
     def path(self, name):
         return os.path.join(self.dir, name)
 
-    def cli(self, *args, connect=None):
+    def cli(self, *args, connect=None, **popen):
         env = dict(os.environ, CLIPSTREAM_TEST_CLIP=self.path("clip"))
         if connect:
             env["CLIPSTREAM_TEST_CONNECT"] = str(connect)
         return subprocess.Popen(
             [sys.executable, os.path.join(HERE, "_file_clipboard_cli.py"), *args],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            # On Windows, only a process group of its own can be interrupted.
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0)
+            env=env, **{
+                "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True,
+                # On Windows, only a process group of its own can be interrupted.
+                "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0,
+                **popen})
+
+    def pipe(self, *args, source=b"", **popen):
+        """`clipstream pipe`, reading ``source``: bytes, or subprocess.PIPE."""
+        if isinstance(source, bytes):
+            fh = tempfile.TemporaryFile()
+            fh.write(source)
+            fh.seek(0)
+            source = fh
+        return self.cli("pipe", *args, stdin=source, stderr=subprocess.PIPE, text=False,
+                        **popen)
 
     def make(self, size):
         with open(self.src, "wb") as fh:
@@ -128,6 +142,207 @@ def test_killed_sender_times_out():
     s.kill()
     s.communicate()
     finish(r, 1, "no response from peer")
+
+
+def finish_pipe(p, code, *texts, timeout=15):
+    """-> its stdout"""
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        raise AssertionError(f"hung; stderr: {p.communicate()[1]}")
+    assert p.returncode == code, (p.returncode, err)
+    for t in texts:
+        assert t in err.decode(), err
+    return out
+
+
+def test_pipe_both_ways_at_once():
+    b = Bench()
+    x, y = rand_bytes(700_000) + b"\r\n\x1a", b"\n" + rand_bytes(300_000)  # binary-safe?
+    q = b.pipe("--listen", source=y)
+    p = b.pipe(source=x)
+    got = []
+    t = threading.Thread(target=lambda: got.append(finish_pipe(q, 0)))
+    t.start()  # both outputs need draining
+    assert finish_pipe(p, 0, "connected") == y
+    t.join()
+    assert got == [x]
+
+
+def test_pipe_passes_bytes_on_at_once():
+    b = Bench()
+    q = b.pipe("--listen", source=subprocess.PIPE, bufsize=0)
+    p = b.pipe(source=subprocess.PIPE, bufsize=0)
+    for i in range(3):
+        p.stdin.write(b"ping%d" % i)
+        assert q.stdout.read(5) == b"ping%d" % i
+        q.stdin.write(b"pong%d" % i)
+        assert p.stdout.read(5) == b"pong%d" % i
+    p.stdin.close(); p.stdin = None
+    assert q.stdout.read() == b""  # the end of one direction leaves the other open
+    q.stdin.write(b"bye")
+    q.stdin.close(); q.stdin = None
+    assert finish_pipe(p, 0) == b"bye"
+    finish_pipe(q, 0)
+
+
+def test_pipe_ends_the_output_of_a_socket():
+    """socat and inetd use one socket for both directions."""
+    if WINDOWS:
+        return  # sockets can't be a process's stdin there
+    b = Bench()
+    ours, theirs = socket.socketpair()
+    with ours:
+        with theirs:
+            q = b.pipe("--listen", source=theirs, stdout=theirs)
+        p = b.pipe(source=b"question")
+        ours.settimeout(10)
+        with ours.makefile("rb") as fh:
+            assert fh.read() == b"question"
+        ours.sendall(b"answer")
+        ours.shutdown(socket.SHUT_WR)
+        assert finish_pipe(p, 0) == b"answer"
+        finish_pipe(q, 0)
+
+
+def test_pipe_reports_a_closed_output():
+    b = Bench()
+    q = b.pipe("--listen", source=subprocess.PIPE)
+    q.stdout.close()
+    p = b.pipe(source=b"x" * 1000)
+    finish_pipe(p, 1, "reset by peer")
+    _, err = q.stderr.read(), q.wait(5)
+    assert q.returncode == 1, err
+
+
+def test_stopped_pipe_tells_the_peer():
+    if WINDOWS:
+        return  # nothing to catch: a process is ended without notice
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        b = Bench()
+        q = b.pipe("--listen", source=subprocess.PIPE)
+        p = b.pipe(source=subprocess.PIPE)
+        for x in (p, q):
+            while b"connected" not in x.stderr.readline():
+                pass
+        p.send_signal(sig)
+        finish_pipe(p, 130, "interrupted", timeout=5)
+        finish_pipe(q, 1, "reset by peer: interrupted", timeout=5)
+
+
+def shell_pipe(b, script, **popen):
+    """Run a POSIX shell script in which $PIPE is `clipstream pipe`."""
+    cli = os.path.join(HERE, "_file_clipboard_cli.py")
+    env = dict(os.environ, CLIPSTREAM_TEST_CLIP=b.path("clip"),
+               PIPE=f"{sys.executable} {cli} pipe",
+               PYTHONUNBUFFERED="1")  # stray messages would show at once
+    return subprocess.Popen(["sh", "-c", script], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, **popen)
+
+
+def test_pipe_never_takes_the_password_from_the_data():
+    if WINDOWS:
+        return  # asks the console, whatever stdin is
+    b = Bench()
+    p = shell_pipe(b, "seq 1 9999 | $PIPE --ask-password", start_new_session=True)
+    finish_pipe(p, 1, "password", "CLIPSTREAM_PASSWORD", timeout=5)
+    assert not os.path.exists(b.path("clip"))
+
+
+def test_pipe_with_closed_standard_files():
+    if WINDOWS:
+        return  # no shell to close them with
+    for closed in ("<&-", ">&-"):
+        b = Bench()
+        finish_pipe(shell_pipe(b, f"$PIPE {closed}"), 1, "error:", "standard", timeout=5)
+        assert not os.path.exists(b.path("clip"))  # before involving the peer
+    b = Bench()
+    q = shell_pipe(b, "$PIPE --listen --debug 2>&- </dev/null")
+    finish_pipe(b.pipe(source=b"data"), 0)
+    assert finish_pipe(q, 0) == b"data"  # and no messages among it
+
+
+def test_peer_is_told_even_if_nobody_sees_our_messages():
+    if WINDOWS:
+        return  # as test_stopped_pipe_tells_the_peer
+    b = Bench()
+    p = b.pipe(source=subprocess.PIPE)
+    p.stderr.readline()
+    wait_for(lambda: os.path.exists(b.path("clip")))
+    p.stderr.close()
+    p.send_signal(signal.SIGHUP)
+    assert p.wait(5) == 130
+    with open(b.path("clip")) as fh:  # no connection request left behind
+        assert Frame.unpack(fh.read()).flags & F_RST
+
+
+def test_repeated_signals_do_not_stop_us_telling_the_peer():
+    """A closed terminal hangs up twice, and its stdin fails."""
+    if WINDOWS:
+        return  # as test_stopped_pipe_tells_the_peer
+    b = Bench()
+    q = b.pipe("--listen", source=subprocess.PIPE)
+    p = b.pipe(source=subprocess.PIPE)
+    for x in (p, q):
+        while b"connected" not in x.stderr.readline():
+            pass
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGHUP, signal.SIGTERM) * 5:
+        p.send_signal(sig)
+        time.sleep(0.002)
+    finish_pipe(p, 130, "interrupted", timeout=5)
+    finish_pipe(q, 1, "reset by peer: interrupted", timeout=5)
+
+
+def test_lost_stderr_does_not_break_a_connection():
+    if WINDOWS:
+        return  # untried there
+    for when in (b"waiting", b"connected"):
+        b = Bench()
+        q = b.pipe("--listen", "--debug", source=b"answer")
+        p = b.pipe(source=subprocess.PIPE)
+        while when not in q.stderr.readline():
+            pass
+        q.stderr.close(); q.stderr = None
+        p.stdin.write(b"data")
+        assert finish_pipe(p, 0) == b"answer"
+        out, _ = q.communicate(timeout=5)
+        assert (q.returncode, out) == (0, b"data"), when
+
+
+def test_nohup_is_respected():
+    if WINDOWS:
+        return  # no SIGHUP there
+    b = Bench()
+    q = shell_pipe(b, "trap '' HUP; exec $PIPE --listen </dev/null")
+    q.stderr.readline()
+    q.send_signal(signal.SIGHUP)
+    finish_pipe(b.pipe(source=b"data"), 0)
+    assert finish_pipe(q, 0) == b"data"
+
+
+def test_pipe_on_a_terminal_ends_with_the_peer():
+    if WINDOWS:
+        return  # no pseudo-terminals in its standard library
+    b = Bench()
+    ours, theirs = os.openpty()
+    q = b.pipe("--listen", source=theirs)
+    finish_pipe(b.pipe(source=b"data"), 0)
+    assert finish_pipe(q, 0, timeout=5) == b"data"
+    os.close(ours); os.close(theirs)
+
+
+def test_listener_hints_at_a_wrong_password():
+    b = Bench()
+    q = b.pipe("--listen", "--password", "a", source=b"", connect=1)
+    q.stderr.readline()
+    finish_pipe(b.pipe("--password", "b", source=b"", connect=0.5), 1, "timed out")
+    hint = []
+    threading.Thread(target=lambda: hint.append(q.stderr.readline()), daemon=True).start()
+    wait_for(lambda: hint, 5)
+    assert b"different password" in hint[0], hint
+    finish_pipe(b.pipe("--password", "a", source=b""), 0)  # it goes on listening
+    finish_pipe(q, 0)
 
 
 def test_unsafe_entries_reported():

@@ -18,6 +18,7 @@ from .frame import (
 )
 from .timer import RetransmitTimer
 
+ANSWER_TIMEOUT = 30.0        # stop repeating a SYN-ACK nobody answers after this
 HOLD_PROBE = 2.0             # probe a full peer after this long without news
 
 
@@ -63,6 +64,7 @@ class Protocol:
         self._tx = 0                     # number of the last frame we built
         self._peer_tx = 0                # ... and of the newest from the peer
         self._last_heard = 0.0
+        self._syn_at = 0.0               # when the newest SYN came
         self._closed_at: Optional[float] = None
         self._repeat_gap = 0.0           # longest wait for a repeated frame since
         self._fin_after_eof = False      # every frame with our FIN acks theirs
@@ -145,7 +147,7 @@ class Protocol:
             return
         same_peer = f.session >> 32 == self.session >> 32
         if self.role == ROLE_PASSIVE and f.flags & F_SYN and not f.flags & F_ACK:
-            self._on_syn(f, same_peer)
+            self._on_syn(f, same_peer, now)
         elif self.state == State.LISTEN:
             pass  # only a SYN can start a connection
         elif (self.state in (State.SYN_SENT, State.SYN_RCVD)
@@ -158,7 +160,7 @@ class Protocol:
             self._on_peer_frame(f, data, now)
         # else: another connection, or an old frame resurfacing
 
-    def _on_syn(self, f: Frame, same_peer: bool):
+    def _on_syn(self, f: Frame, same_peer: bool, now: float):
         # A stale SYN can sit on the clipboard long after its author gave up. So
         # until the peer proves it is alive by answering our SYN-ACK, any newer
         # SYN replaces the session, and nothing but a SYN can start one.
@@ -170,6 +172,7 @@ class Protocol:
                 self._peer_tx = 0
             if f.tx > self._peer_tx:
                 self._peer_tx = f.tx
+                self._syn_at = now
                 self._owe_now = True
         elif self.state == State.ESTABLISHED and not same_peer:
             self.fail("peer restarted with a new connection", tell_peer=False)
@@ -270,6 +273,10 @@ class Protocol:
     def frame_due(self, now: float, clobbered: bool) -> Due:
         """``clobbered``: foreign text has replaced a frame on the clipboard."""
         if self.error is not None or self.state == State.LISTEN:
+            return Due.NOTHING
+        if self.state == State.SYN_RCVD and now - self._syn_at > ANSWER_TIMEOUT:
+            # Probably left by a peer that died: leave the clipboard alone. But a
+            # late answer still counts, as a live peer may have got our SYN-ACK.
             return Due.NOTHING
         cur = self.send.current
         waiting = (cur is not None or self._owe_later or self._ping_due(now)
