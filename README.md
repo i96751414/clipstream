@@ -110,17 +110,19 @@ listed, and `recv` then exits with status 1.
 ```python
 from clipstream import Connection, ClipboardTransport, get_backend
 
-conn = Connection(ClipboardTransport(get_backend()), active=True, mtu=256*1024)
-conn.connect()
-conn.send(b"hello")            # socket-like, thread-safe, reliable, ordered
-data = conn.recv()             # b'' at EOF
-conn.close(); conn.shutdown()  # close() raises if delivery isn't confirmed
+with Connection(ClipboardTransport(get_backend()), active=True) as conn:
+    conn.connect()       # the other side uses active=False
+    conn.send(b"hello")  # socket-like, thread-safe, reliable, ordered
+    data = conn.recv()   # b"" at EOF
 ```
 
+Leaving the block closes the connection, and raises if delivery isn't confirmed.
+An exception inside it aborts the connection instead, so the peer can't take a
+partial stream for a complete one. Without `with`, call `close()` and then
+`shutdown()`, or `abort()` on failure.
+
 Timeouts raise `ConnectionTimeout` (the connection stays usable); a lost or
-aborted connection raises `ConnectionError`, never a fake EOF. Used as a context
-manager, an exception inside the block aborts the connection instead of closing
-it, so the peer can't take a partial stream for a complete one.
+aborted connection raises `ConnectionError`, never a fake EOF.
 
 ## Security
 
