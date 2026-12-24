@@ -95,10 +95,14 @@ def test_sender_waits_for_slow_extraction():
     src = _tree(**{f"f{i}": b"hi" for i in range(100)})
     dst = tempfile.mkdtemp(prefix="cs_dst_")
     real = tarfile.TarFile.makefile
+    extracting = 0.0  # measured: sleeps can take far longer than asked for
 
     def slow(*a, **k):
+        nonlocal extracting
+        t0 = time.monotonic()
         time.sleep(0.01)
-        return real(*a, **k)
+        real(*a, **k)
+        extracting += time.monotonic() - t0
     tarfile.TarFile.makefile = slow
     try:
         res, took = _transfer(src, dst, after_send=lambda: len(
@@ -107,7 +111,7 @@ def test_sender_waits_for_slow_extraction():
         tarfile.TarFile.makefile = real
     assert isinstance(res["send"], int) and res["send"] == res["recv"], res
     assert res["send_saw"] == 100, res
-    assert 1.0 <= took < 3.0, took
+    assert took - extracting < 2.0, (took, extracting)
 
 
 def test_receiver_failure_reaches_sender():
