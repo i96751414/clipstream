@@ -30,13 +30,16 @@ The levers that *do* help, and which clipstream pulls, are therefore:
    a peer notice "nothing changed" without reading the (large) clipboard, so
    the poll loop is cheap. Linux/macOS fall back to content polling.
 
-Modelled throughput with 256 KiB frames, 4 MiB of data and 30 ms polling
-(one shared slot where every clipboard read or write takes a fixed time):
+Modelled throughput with 256 KiB frames and 30 ms polling (one shared slot where
+every clipboard read or write takes a fixed time):
 
 | data | 50 ms per op | 100 ms per op |
 |---|---:|---:|
 | incompressible | ~0.9 MiB/s | ~0.5 MiB/s |
-| source code | ~1.9 MiB/s | |
+| source code | ~3.5 MiB/s | ~1.8 MiB/s |
+
+`python benchmarks/run.py --op 50` (or `100`) repeats the measurement. It excludes
+connecting and closing, which add about 2 s to each transfer.
 
 ## Protocol
 

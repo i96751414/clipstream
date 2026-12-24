@@ -26,7 +26,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MIB = 1024 * 1024
-OP = 0.05  # seconds per clipboard read or write
 
 # name -> (payload, does the platform have a cheap change counter?)
 TRANSFERS = {
@@ -50,17 +49,17 @@ METRICS = {
 class SlowSlot:
     """One peer's view of the shared clipboard."""
 
-    def __init__(self, shared, tokens):
-        self.shared, self.tokens = shared, tokens
+    def __init__(self, shared, tokens, op):
+        self.shared, self.tokens, self.op = shared, tokens, op
         self.reads = self.writes = 0
 
     def read(self):
-        time.sleep(OP)
+        time.sleep(self.op)
         self.reads += 1
         return self.shared["text"]
 
     def write(self, text):
-        time.sleep(OP)
+        time.sleep(self.op)
         self.writes += 1
         with self.shared["lock"]:
             self.shared["text"] = text
@@ -92,13 +91,13 @@ def make_payload(kind, where):
     return path
 
 
-def measure_transfer(name):
+def measure_transfer(name, op):
     from clipstream import Connection
     from clipstream.transfer import recv_path, send_path
 
     kind, tokens = TRANSFERS[name]
     shared = {"text": None, "n": 0, "lock": threading.Lock()}
-    ends = SlowSlot(shared, tokens), SlowSlot(shared, tokens)
+    ends = SlowSlot(shared, tokens, op), SlowSlot(shared, tokens, op)
     # Same settings as the command line tool.
     a, b = (Connection(t, active=t is ends[0], poll=0.03) for t in ends)
     with tempfile.TemporaryDirectory(prefix="clipstream_bench_") as tmp:
@@ -144,19 +143,20 @@ def measure_frames():
 
 
 # -- driver ------------------------------------------------------------------
-def child(source, what):
+def child(source, what, op):
     env = dict(os.environ, PYTHONPATH=source, PYTHONDONTWRITEBYTECODE="1")
-    out = subprocess.run([sys.executable, os.path.abspath(__file__), "--child", what],
+    out = subprocess.run([sys.executable, os.path.abspath(__file__),
+                          "--child", what, "--op", str(op)],
                          env=env, stdout=subprocess.PIPE, text=True, timeout=120, check=True)
     return json.loads(out.stdout)
 
 
-def one_round(source, jobs):
+def one_round(source, jobs, op):
     """Measure everything once -> {name: {metric: value}}"""
-    results = child(source, "frames")  # CPU bound: runs alone
+    results = child(source, "frames", op)  # CPU bound: runs alone
     # Transfers mostly sleep, so a few can share the machine.
     with ThreadPoolExecutor(jobs) as pool:
-        results.update(zip(TRANSFERS, pool.map(lambda n: child(source, n), TRANSFERS),
+        results.update(zip(TRANSFERS, pool.map(lambda n: child(source, n, op), TRANSFERS),
                            strict=True))
     return results
 
@@ -198,11 +198,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--against", metavar="REF", help="git commit to compare with")
     ap.add_argument("--rounds", type=int, default=3, help="repetitions (default 3)")
+    ap.add_argument("--op", type=float, default=50, metavar="MS",
+                    help="time per clipboard read or write (default 50)")
     ap.add_argument("--child", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.child:
-        run = measure_frames if args.child == "frames" else lambda: measure_transfer(args.child)
-        print(json.dumps(run()))
+        print(json.dumps(measure_frames() if args.child == "frames"
+                         else measure_transfer(args.child, args.op / 1000)))
         return 0
 
     jobs = max(1, min(len(TRANSFERS), (os.cpu_count() or 1) // 2))
@@ -211,8 +213,8 @@ def main():
         source = extract(args.against, tmp) if args.against else None
         for _ in range(max(1, args.rounds)):
             if source:
-                base.append(one_round(source, jobs))
-            new.append(one_round(ROOT, jobs))
+                base.append(one_round(source, jobs, args.op))
+            new.append(one_round(ROOT, jobs, args.op))
     worse = report(summarise(new), summarise(base) if base else None)
     if worse:
         print(f"\nRegression against {args.against}: {', '.join(worse)}")
