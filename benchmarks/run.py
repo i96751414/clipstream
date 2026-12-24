@@ -69,7 +69,7 @@ class SlowSlot:
         return self.shared["n"] if self.tokens else None
 
 
-def make_payload(kind, where):
+def make_payload(kind, where, scale):
     path = os.path.join(where, kind)
     if kind == "files":
         os.mkdir(path)
@@ -79,19 +79,20 @@ def make_payload(kind, where):
                 fh.write(rng.randbytes(1024))
         return path
     if kind == "random":
-        data = random.Random(1).randbytes(2 * MIB)
+        data = random.Random(1).randbytes(2 * MIB * scale)
     else:
         parts = []
         for name in sorted(glob.glob(os.path.join(os.path.dirname(os.__file__), "*.py"))):
             with open(name, "rb") as fh:
                 parts.append(fh.read())
-        data = b"".join(parts)[:4 * MIB]
+        data, size = b"".join(parts), 4 * MIB * scale
+        data = (data * (size // len(data) + 1))[:size]
     with open(path, "wb") as fh:
         fh.write(data)
     return path
 
 
-def measure_transfer(name, op):
+def measure_transfer(name, op, mtu, scale):
     from clipstream import Connection
     from clipstream.transfer import recv_path, send_path
 
@@ -99,9 +100,9 @@ def measure_transfer(name, op):
     shared = {"text": None, "n": 0, "lock": threading.Lock()}
     ends = SlowSlot(shared, tokens, op), SlowSlot(shared, tokens, op)
     # Same settings as the command line tool.
-    a, b = (Connection(t, active=t is ends[0], poll=0.03) for t in ends)
+    a, b = (Connection(t, active=t is ends[0], poll=0.03, mtu=mtu * 1024) for t in ends)
     with tempfile.TemporaryDirectory(prefix="clipstream_bench_") as tmp:
-        path = make_payload(kind, tmp)
+        path = make_payload(kind, tmp, scale)
         b.start()
         a.connect()
         b.connect()
@@ -120,8 +121,8 @@ def measure_transfer(name, op):
     return {"speed": size / MIB / took, "reads": reads, "writes": writes}
 
 
-def measure_frames():
-    """Best time to encode/decode one full 256 KiB frame."""
+def measure_frames(mtu):
+    """Best time to encode/decode one full frame."""
     from clipstream.frame import F_DATA, Frame
     from clipstream.secure import Cipher
 
@@ -134,7 +135,7 @@ def measure_frames():
         return {"time": min(times) * 1000}
 
     out = {}
-    frame = Frame(flags=F_DATA, payload=random.Random(1).randbytes(256 * 1024))
+    frame = Frame(flags=F_DATA, payload=random.Random(1).randbytes(mtu * 1024))
     for name, cipher in (("plain", None), ("encrypted", Cipher(b"benchmark"))):
         text = frame.pack(cipher)
         out[f"pack/{name}"] = best(lambda c=cipher: frame.pack(c))
@@ -143,20 +144,21 @@ def measure_frames():
 
 
 # -- driver ------------------------------------------------------------------
-def child(source, what, op):
+def child(source, what, args):
     env = dict(os.environ, PYTHONPATH=source, PYTHONDONTWRITEBYTECODE="1")
     out = subprocess.run([sys.executable, os.path.abspath(__file__),
-                          "--child", what, "--op", str(op)],
+                          "--child", what, "--op", str(args.op),
+                          "--mtu", str(args.mtu), "--scale", str(args.scale)],
                          env=env, stdout=subprocess.PIPE, text=True, timeout=120, check=True)
     return json.loads(out.stdout)
 
 
-def one_round(source, jobs, op):
+def one_round(source, jobs, args):
     """Measure everything once -> {name: {metric: value}}"""
-    results = child(source, "frames", op)  # CPU bound: runs alone
+    results = child(source, "frames", args)  # CPU bound: runs alone
     # Transfers mostly sleep, so a few can share the machine.
     with ThreadPoolExecutor(jobs) as pool:
-        results.update(zip(TRANSFERS, pool.map(lambda n: child(source, n, op), TRANSFERS),
+        results.update(zip(TRANSFERS, pool.map(lambda n: child(source, n, args), TRANSFERS),
                            strict=True))
     return results
 
@@ -200,11 +202,17 @@ def main():
     ap.add_argument("--rounds", type=int, default=3, help="repetitions (default 3)")
     ap.add_argument("--op", type=float, default=50, metavar="MS",
                     help="time per clipboard read or write (default 50)")
+    ap.add_argument("--mtu", type=int, default=256, metavar="KIB",
+                    help="frame size (default 256)")
+    ap.add_argument("--scale", type=int, default=1, metavar="N",
+                    help="send N times as much random and source data; needed to "
+                         "fill enough large frames (default 1)")
     ap.add_argument("--child", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.child:
-        print(json.dumps(measure_frames() if args.child == "frames"
-                         else measure_transfer(args.child, args.op / 1000)))
+        print(json.dumps(measure_frames(args.mtu) if args.child == "frames"
+                         else measure_transfer(args.child, args.op / 1000, args.mtu,
+                                                args.scale)))
         return 0
 
     jobs = max(1, min(len(TRANSFERS), (os.cpu_count() or 1) // 2))
@@ -213,8 +221,8 @@ def main():
         source = extract(args.against, tmp) if args.against else None
         for _ in range(max(1, args.rounds)):
             if source:
-                base.append(one_round(source, jobs, args.op))
-            new.append(one_round(ROOT, jobs, args.op))
+                base.append(one_round(source, jobs, args))
+            new.append(one_round(ROOT, jobs, args))
     worse = report(summarise(new), summarise(base) if base else None)
     if worse:
         print(f"\nRegression against {args.against}: {', '.join(worse)}")

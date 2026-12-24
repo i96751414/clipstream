@@ -30,16 +30,24 @@ The levers that *do* help, and which clipstream pulls, are therefore:
    a peer notice "nothing changed" without reading the (large) clipboard, so
    the poll loop is cheap. Linux/macOS fall back to content polling.
 
-Modelled throughput with 256 KiB frames and 30 ms polling (one shared slot where
-every clipboard read or write takes a fixed time):
+Modelled throughput with 30 ms polling (one shared slot where every clipboard
+read or write takes a fixed time):
 
-| data | 50 ms per op | 100 ms per op |
-|---|---:|---:|
-| incompressible | ~0.9 MiB/s | ~0.5 MiB/s |
-| source code | ~3.5 MiB/s | ~1.8 MiB/s |
+| data | frame size | 50 ms per op | 100 ms per op |
+|---|---|---:|---:|
+| incompressible | 256 KiB (default) | ~1.0 MiB/s | ~0.6 MiB/s |
+| | 1024 KiB (`--mtu 1024`) | ~3.6 MiB/s | ~2.1 MiB/s |
+| source code | 256 KiB (default) | ~4.0 MiB/s | ~2.2 MiB/s |
+| | 1024 KiB (`--mtu 1024`) | ~12 MiB/s | ~6.8 MiB/s |
 
-`python benchmarks/run.py --op 50` (or `100`) repeats the measurement. It excludes
-connecting and closing, which add about 2 s to each transfer.
+The model charges the same time for any frame size. A real clipboard takes longer
+for a larger one, and may refuse it, so expect less than this from `--mtu 1024`
+and try it on your link first.
+
+Measured by `python benchmarks/run.py --scale 4`, with `--mtu 1024` and `--op 100`
+for the other rows and columns, on 8 MiB of random data and 16 MiB of source code.
+Smaller transfers are somewhat slower. Connecting and closing are not included; they
+add about 2 s to each transfer.
 
 ## Protocol
 
