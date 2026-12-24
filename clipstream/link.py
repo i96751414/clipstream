@@ -9,7 +9,7 @@ from collections.abc import Callable
 from typing import Optional
 
 from .frame import Frame, looks_like_frame
-from .transport import ClipboardBusy, Transport
+from .transport import Transport, TransportBusy
 
 
 class FrameLink:
@@ -76,7 +76,7 @@ class FrameLink:
         tolerated until it has been unusable for ``io_timeout``."""
         try:
             value = getattr(self.transport, name)(*args)
-        except ClipboardBusy as e:
+        except TransportBusy as e:
             now = time.monotonic()
             self._log("BUSY", name, e)
             if now - self._failing.setdefault(name, now) > self._io_timeout:

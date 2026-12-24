@@ -4,11 +4,12 @@ from .clipboard import ClipboardTransport, get_backend
 from .stream import Connection, ConnectionError, ConnectionTimeout
 from .transport import (
     ClipboardBusy, ClipboardError, InMemoryTransport, SharedSlot, Transport,
+    TransportBusy, TransportError,
 )
 
 __all__ = [
     "Connection", "ConnectionError", "ConnectionTimeout", "InMemoryTransport",
     "SharedSlot", "ClipboardBusy", "ClipboardError", "ClipboardTransport",
-    "Transport", "get_backend",
+    "Transport", "TransportBusy", "TransportError", "get_backend",
 ]
 __version__ = "3.0.0"

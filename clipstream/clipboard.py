@@ -15,7 +15,7 @@ import subprocess
 import sys
 from typing import Optional
 
-from .transport import ClipboardBusy, ClipboardError, Transport
+from .transport import Transport, TransportBusy, TransportError
 
 HELPER_TIMEOUT = 5.0  # seconds before a stuck clipboard helper is killed
 
@@ -103,19 +103,19 @@ class WindowsBackend(Backend):
         size = self.ctypes.sizeof(buf)
         h = self.k32.GlobalAlloc(self.GMEM_MOVEABLE, size)
         if not h:
-            raise ClipboardError("GlobalAlloc failed")
+            raise TransportError("GlobalAlloc failed")
         try:
             dst = self.k32.GlobalLock(h)
             if not dst:
-                raise ClipboardError("GlobalLock failed")
+                raise TransportError("GlobalLock failed")
             self.ctypes.memmove(dst, buf, size)
             self.k32.GlobalUnlock(h)
             if not self._open():
-                raise ClipboardBusy("cannot open clipboard for writing")
+                raise TransportBusy("cannot open clipboard for writing")
             try:
                 self.u32.EmptyClipboard()
                 if not self.u32.SetClipboardData(self.CF_UNICODETEXT, h):
-                    raise ClipboardBusy("SetClipboardData failed")
+                    raise TransportBusy("SetClipboardData failed")
                 h = None  # the system owns the memory now
             finally:
                 self.u32.CloseClipboard()
@@ -138,9 +138,9 @@ class _CommandBackend(Backend):
         try:
             return subprocess.run(cmd, check=False, timeout=HELPER_TIMEOUT, **kw)
         except FileNotFoundError:
-            raise ClipboardError(f"{cmd[0]} not found") from None
+            raise TransportError(f"{cmd[0]} not found") from None
         except subprocess.TimeoutExpired:
-            raise ClipboardBusy(f"{cmd[0]} did not respond") from None
+            raise TransportBusy(f"{cmd[0]} did not respond") from None
 
     def read(self) -> Optional[str]:
         out = self._run(self.paste_cmd, stdin=subprocess.DEVNULL,
@@ -155,7 +155,7 @@ class _CommandBackend(Backend):
         p = self._run(self.copy_cmd, input=text.encode("utf-8"),
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if p.returncode != 0:
-            raise ClipboardBusy(f"{self.copy_cmd[0]} exited {p.returncode}")
+            raise TransportBusy(f"{self.copy_cmd[0]} exited {p.returncode}")
 
 
 class MacBackend(_CommandBackend):
@@ -198,7 +198,7 @@ def get_backend() -> Backend:
         return XselBackend()
     if shutil.which("wl-copy"):
         return WaylandBackend()
-    raise ClipboardError(
+    raise TransportError(
         "no clipboard helper found; install wl-clipboard, xclip or xsel"
     )
 

@@ -10,7 +10,7 @@ if sys.platform == "win32":  # the only one a test can send there
     signal.signal(signal.SIGBREAK, signal.default_int_handler)
 
 import clipstream.cli as cli
-from clipstream.clipboard import Backend, ClipboardBusy
+from clipstream.clipboard import Backend, TransportBusy
 from clipstream.stream import Connection
 
 PATH = os.environ["CLIPSTREAM_TEST_CLIP"]
@@ -26,7 +26,7 @@ class FileBackend(Backend):
         except FileNotFoundError:
             return None
         except PermissionError as e:  # Windows, while the peer replaces it
-            raise ClipboardBusy(str(e)) from None
+            raise TransportBusy(str(e)) from None
 
     def write(self, text):
         tmp = f"{PATH}.{os.getpid()}"
@@ -35,7 +35,7 @@ class FileBackend(Backend):
         try:
             os.replace(tmp, PATH)
         except PermissionError as e:  # Windows, while the peer reads it
-            raise ClipboardBusy(str(e)) from None
+            raise TransportBusy(str(e)) from None
 
 
 wait = os.environ.get("CLIPSTREAM_TEST_CONNECT")

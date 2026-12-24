@@ -9,7 +9,7 @@ from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, F_ZLIB, Frame)
 from clipstream.protocol import State
 from clipstream.segment import SegmentPacker
 from clipstream.stream import Connection, ConnectionError, ConnectionTimeout
-from clipstream.transport import ClipboardBusy, SharedSlot
+from clipstream.transport import SharedSlot, TransportBusy
 
 
 # -- loss and timing ---------------------------------------------------------
@@ -200,7 +200,7 @@ def test_transient_clipboard_failures():
 
         def write(self, text):
             if self._busy():
-                raise ClipboardBusy("locked by another program")
+                raise TransportBusy("locked by another program")
             super().write(text)
 
     s = SharedSlot()
@@ -233,7 +233,7 @@ def test_failed_read_is_retried_at_once():
 def test_permanently_busy_clipboard_is_reported():
     class Busy(Slot):
         def write(self, text):
-            raise ClipboardBusy("locked by another program")
+            raise TransportBusy("locked by another program")
 
     a = Connection(Busy(SharedSlot()), active=True, io_timeout=0.2, **FAST)
     e = raises(ConnectionError, a.connect, 5)

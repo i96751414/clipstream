@@ -1,6 +1,6 @@
-"""What the protocol engine needs from a clipboard: the :class:`Transport` port.
+"""What the protocol engine needs from its medium: the :class:`Transport` port.
 
-A transport is a single shared text slot with three operations:
+A transport is a single shared text slot, such as a clipboard, with three operations:
 
 * ``read()``  -> current text (or ``None`` if empty / unreadable)
 * ``write(text)``
@@ -8,9 +8,9 @@ A transport is a single shared text slot with three operations:
   have changed, or ``None`` if the platform can't offer one (then the engine
   falls back to comparing the text it reads).
 
-Clipboards are shared with every other program, so "busy" is normal: transports
-raise :class:`ClipboardBusy` for failures worth retrying and a plain
-:class:`ClipboardError` for permanent ones.
+A clipboard is shared with every other program, so "busy" is normal: transports
+raise :class:`TransportBusy` for failures worth retrying and a plain
+:class:`TransportError` for permanent ones.
 """
 
 from __future__ import annotations
@@ -19,12 +19,17 @@ import threading
 from typing import Optional
 
 
-class ClipboardError(RuntimeError):
-    """The clipboard can't be used."""
+class TransportError(RuntimeError):
+    """The transport can't be used."""
 
 
-class ClipboardBusy(ClipboardError):
-    """The clipboard can't be used right now; try again."""
+class TransportBusy(TransportError):
+    """The transport can't be used right now; try again."""
+
+
+# The names from when the clipboard was the only transport.
+ClipboardError = TransportError
+ClipboardBusy = TransportBusy
 
 
 class Transport:

@@ -7,6 +7,7 @@ import time
 
 from _util import main, raises
 
+import clipstream
 from clipstream import clipboard as cb
 
 
@@ -25,11 +26,11 @@ def test_command_results():
     assert _backend(paste="print('hi', end='')").read() == "hi"
     assert _backend(paste="sys.exit(1)").read() is None  # empty / not text
     _backend(copy="assert sys.stdin.read() == 'data'").write("data")
-    raises(cb.ClipboardBusy, _backend(copy="sys.exit(3)").write, "x")
+    raises(cb.TransportBusy, _backend(copy="sys.exit(3)").write, "x")
     missing = _Fake()
     missing.copy_cmd = missing.paste_cmd = ["/nonexistent-helper"]
     for call in (missing.read, lambda: missing.write("x")):
-        assert not isinstance(raises(cb.ClipboardError, call), cb.ClipboardBusy)
+        assert not isinstance(raises(cb.TransportError, call), cb.TransportBusy)
 
 
 def test_stuck_helper_is_killed():
@@ -37,8 +38,8 @@ def test_stuck_helper_is_killed():
     try:
         b = _backend(copy="time.sleep(30)", paste="time.sleep(30)")
         t0 = time.monotonic()
-        raises(cb.ClipboardBusy, b.read)
-        raises(cb.ClipboardBusy, b.write, "x")
+        raises(cb.TransportBusy, b.read)
+        raises(cb.TransportBusy, b.write, "x")
         assert time.monotonic() - t0 < 5
     finally:
         cb.HELPER_TIMEOUT = old
@@ -112,12 +113,18 @@ def test_windows_backend_logic():
     for flag in ("busy", "reject"):
         setattr(w, flag, True)
         before = len(w.mem)
-        raises(cb.ClipboardBusy, b.write, "x")
+        raises(cb.TransportBusy, b.write, "x")
         assert len(w.mem) == before, "leaked global memory"
         assert w.opened == 0, "clipboard left open"
         setattr(w, flag, False)
     w.busy = True
     assert b.read() is None
+
+
+def test_old_error_names():
+    # Transports and callers written against them must keep working.
+    assert clipstream.ClipboardError is clipstream.TransportError
+    assert clipstream.ClipboardBusy is clipstream.TransportBusy
 
 
 if __name__ == "__main__":
