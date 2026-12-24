@@ -40,6 +40,7 @@ from .timer import RetransmitTimer
 from .transport import Transport
 
 RST_LINGER = 1.0             # keep defending our RST against overwrites
+MAX_WAIT = 0.25              # Windows holds back Ctrl+C until a lock wait returns
 
 
 class ConnectionError(RuntimeError):
@@ -263,7 +264,13 @@ class Connection:
 
     # -- helpers (lock held) --------------------------------------------------
     def _wait(self, pred, timeout: Optional[float]) -> bool:
-        return bool(self._cond.wait_for(pred, timeout))
+        end = None if timeout is None else time.monotonic() + timeout
+        while True:
+            left = MAX_WAIT if end is None else min(end - time.monotonic(), MAX_WAIT)
+            if self._cond.wait_for(pred, max(left, 0.0)):
+                return True
+            if end is not None and time.monotonic() >= end:
+                return False
 
     def _dead(self) -> bool:
         return (self._protocol.error is not None or self._protocol.state == State.CLOSED
