@@ -100,7 +100,7 @@ def check_transfer(data):
 
 
 def check_bootstrap(data=b"data"):
-    """Paste clipstream into a file, and receive with that."""
+    """Paste the text of `bootstrap` into a file, and receive with that."""
     with tempfile.TemporaryDirectory(prefix="clipstream_real_") as tmp:
         clip, src = os.path.join(tmp, "clip.py"), os.path.join(tmp, "data.bin")
         subprocess.run([*CLI, "bootstrap"], cwd=ROOT, check=True, timeout=30)

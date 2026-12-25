@@ -30,7 +30,7 @@ Dependencies point inwards, from the edges to the core:
 ```
 cli ──> transfer, pipe ──> stream ──> frame, secure, transport
  ├────> clipboard (platform adapters) ────────────────────┘
- └────> console, bootstrap
+ └────> console, bootstrap, transport (its errors)
 ```
 
 | module | its one job |
@@ -47,7 +47,7 @@ cli ──> transfer, pipe ──> stream ──> frame, secure, transport
 | `clipboard` | platform back ends behind `Backend`, and the real `Transport` |
 | `transfer` | files and folders as a tar stream over a connection |
 | `pipe` | raw bytes between a connection and two files, such as stdin and stdout |
-| `bootstrap` | the package as a single Python file, to paste on another machine |
+| `bootstrap` | copies of the package: a script to paste on another machine, and a folder to run |
 | `console` | showing log records on stderr |
 | `cli` | arguments, wiring, messages, exit codes |
 

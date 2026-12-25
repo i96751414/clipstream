@@ -1,9 +1,10 @@
-"""`clipstream bootstrap`: the file it makes, pasted somewhere without clipstream."""
+"""`clipstream bootstrap`: the text it makes, pasted somewhere without clipstream."""
 import ast
 import io
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,35 +22,160 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 class Pasted:
-    """The file, alone in a folder. Its temporary files go to ``self.tmp``."""
+    """The text in a file, alone in a folder."""
 
     def __init__(self, text, name="clip.py", newline="\n"):
-        self.dir, self.tmp = tempfile.mkdtemp(), tempfile.mkdtemp()
-        self.path = os.path.join(self.dir, name)
-        with open(self.path, "w", newline=newline, encoding="ascii") as fh:
+        self.dir, self.name = tempfile.mkdtemp(), name
+        with open(self.path(name), "w", newline=newline, encoding="ascii") as fh:
             fh.write(text)
 
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def files(self):
+        return set(os.listdir(self.dir)) - {self.name}
+
+    def python(self, *args, **more_env):
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | more_env
+        return subprocess.run([sys.executable, *args], cwd=self.dir, env=env,
+                              capture_output=True, text=True, timeout=30)
+
     def run(self, *args):
-        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-        env.update(TMPDIR=self.tmp, TEMP=self.tmp, TMP=self.tmp)
-        p = subprocess.run([sys.executable, self.path, *args], cwd=self.dir, env=env,
-                           capture_output=True, text=True, timeout=30)
-        assert os.listdir(self.tmp) == [], "left temporary files"
-        return p
+        return self.python(self.name, *args)
 
 
-def test_pasted_file_is_the_whole_tool():
+def failed(p, why):
+    return p.returncode == 1 and why in p.stderr and "Traceback" not in p.stderr
+
+
+def check_is_the_whole_tool(python, text):
+    """``python`` runs a copy with the given arguments; ``text`` is what it was made of."""
+    p = python("--help")
+    assert p.returncode == 0 and "{send,recv,pipe,bootstrap,install}" in p.stdout, p
+    assert failed(python("send", "nope"), "nope")  # passes on the exit status
+    p = python("bootstrap", "--print")
+    assert (p.returncode, p.stdout) == (0, text), p.stderr  # can make another
+
+
+def test_script_is_the_whole_tool():
     text = bootstrap.script()
-    # Also with the line ends of Windows, and under the names of modules it needs.
+    # Also with the line ends of Windows, and under the names of modules it needs, or
+    # that Python has on some platforms only.
     for name, newline in (("clip.py", "\n"), ("clipstream.py", "\r\n"),
-                          ("copy.py", "\n"), ("tempfile.py", "\n")):
+                          ("copy.py", "\n"), ("zipfile.py", "\n"),
+                          ("msvcrt.py", "\n"), ("fcntl.py", "\n")):
         f = Pasted(text, name, newline)
-        p = f.run("--help")
-        assert p.returncode == 0 and "{send,recv,pipe,bootstrap}" in p.stdout, p
-        p = f.run("send", "nope")
-        assert p.returncode == 1 and "nope" in p.stderr, p  # passes on the exit status
-        p = f.run("bootstrap", "--print")
-        assert (p.returncode, p.stdout) == (0, text), p.stderr  # can make another
+        check_is_the_whole_tool(f.run, text)
+        assert f.files() == set()  # it writes nothing
+
+
+def test_script_shows_where_an_error_is():
+    f = Pasted(bootstrap.script())
+    p = f.python("-c", "import runpy, sys; sys.argv = ['clip.py', '--help']\n"
+                       "try: runpy.run_path('clip.py')\n"
+                       "except SystemExit: pass\n"
+                       "from clipstream import frame; frame.Frame.unpack(5)")
+    where = os.path.join("clip.py", "clipstream", "frame.py")
+    assert where in p.stderr and "in unpack" in p.stderr, p
+
+
+def test_script_uses_its_own_package():
+    text = bootstrap.script()
+    other = tempfile.mkdtemp()
+    os.mkdir(os.path.join(other, "clipstream"))
+    with open(os.path.join(other, "clipstream", "__init__.py"), "w") as fh:
+        fh.write("raise SystemExit('another version')")
+    f = Pasted(text)
+    assert "another" in f.python("-c", "import clipstream", PYTHONPATH=other).stderr
+    p = f.python(f.name, "bootstrap", "--print", PYTHONPATH=other)
+    assert (p.returncode, p.stdout) == (0, text), p
+
+
+def test_modules_of_a_python_in_the_same_folder_are_found():
+    """The embeddable Python for Windows has its own modules in one folder."""
+    f = Pasted(bootstrap.script())
+    with open(f.path("only_here.py"), "w") as fh:
+        fh.write("print('found')")
+    p = f.python("-c", "import os, runpy, sys; sys.argv = ['clip.py', '--help']\n"
+                       "sys.executable = os.path.abspath('python')\n"
+                       "try: runpy.run_path('clip.py')\n"
+                       "except SystemExit: pass\n"
+                       "import only_here; print(sys.path.index('') == len(sys.path) - 1)")
+    assert p.stdout.endswith("found\nTrue\n"), p
+
+
+def test_install():
+    text = bootstrap.script()
+    f = Pasted(text)
+    folder = os.path.join("new", "my tool")
+    p = f.run("install", folder)
+    assert p.returncode == 0 and f'python "{folder}"' in p.stderr, p
+    check_is_the_whole_tool(lambda *args: f.python(folder, *args), text)
+    assert f.python(folder, "install", "third").returncode == 0
+    check_is_the_whole_tool(lambda *args: f.python("third", *args), text)
+
+
+def test_install_never_touches_what_exists():
+    f = Pasted(bootstrap.script())
+    os.mkdir(f.path("mine"))
+    with open(f.path("mine/file"), "w") as fh:
+        fh.write("precious")
+    for path in ("mine", "mine/file", f.name):
+        assert failed(f.run("install", path), "error:"), path
+    with open(f.path("mine/file")) as fh:
+        assert fh.read() == "precious"
+    assert os.listdir(f.path("mine")) == ["file"]
+
+
+def test_failed_install_leaves_nothing():
+    folder = os.path.join(tempfile.mkdtemp(), "new")
+    write, written = bootstrap._write, []
+
+    def full(path, content):
+        if len(written) == 5:
+            raise OSError("disk full")
+        written.append(path)
+        write(path, content)
+
+    with mock.patch.object(bootstrap, "_write", full):
+        raises(OSError, bootstrap.install, folder)
+    assert len(written) == 5 and not os.path.exists(folder)
+
+
+def test_folder_can_only_run_once_complete():
+    written = []
+    with mock.patch.object(bootstrap, "_write", lambda path, _: written.append(path)):
+        bootstrap.install(os.path.join(tempfile.mkdtemp(), "new"))
+    assert os.path.basename(written[-1]) == "__main__.py" and len(written) > 10
+
+
+def test_stopped_install_leaves_nothing():
+    if sys.platform == "win32":
+        return  # nothing to catch: a process is ended without notice
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        folder = os.path.join(tempfile.mkdtemp(), "new")
+        code = ("import sys, time; from clipstream import bootstrap, cli\n"
+                "bootstrap._write = lambda *_: (print('writing', flush=True), time.sleep(20))\n"
+                "sys.exit(cli.main(['install', sys.argv[1]]))")
+        p = subprocess.Popen([sys.executable, "-c", code, folder], cwd=ROOT, text=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.stdout.readline()
+        assert os.path.exists(folder)
+        p.send_signal(sig)
+        _, err = p.communicate(timeout=10)
+        assert p.returncode == 130 and "interrupted" in err, err
+        assert not os.path.exists(folder)
+
+
+def test_failed_print_is_reported_once():
+    if not os.path.exists("/dev/full"):
+        return  # Linux only
+    f = Pasted(bootstrap.script())
+    with open("/dev/full", "w") as full:
+        p = subprocess.run([sys.executable, f.path(f.name), "bootstrap", "--print"],
+                           stdout=full, stderr=subprocess.PIPE, text=True, timeout=30)
+    assert p.returncode == 1 and len(p.stderr.splitlines()) == 1, p
+    assert "error: " in p.stderr
 
 
 def test_copies_the_package_that_runs():
@@ -71,18 +197,17 @@ def test_copies_the_package_that_runs():
     assert made[2] != made[1]
 
 
-def test_incomplete_file_never_runs():
+def test_incomplete_script_never_runs():
     text = bootstrap.script()
     for end in (1, 2, 3, 4, 5, 100, 20_000):
         p = Pasted(text[:-1][:-end]).run("--help")
         assert p.returncode == 1 and "SyntaxError" in p.stderr, (end, p)
 
 
-def test_damaged_file_never_runs():
+def test_damaged_script_never_runs():
     text = bootstrap.script()
     for lost in (1, 4, 77):  # 77: a whole line. 1 is not even valid base64.
-        p = Pasted(text[:-1000] + text[-1000 + lost:]).run("--help")
-        assert p.returncode == 1 and "damaged" in p.stderr, p
+        assert failed(Pasted(text[:-1000] + text[-1000 + lost:]).run("--help"), "damaged")
 
 
 def test_old_python_is_told_so():
@@ -102,8 +227,12 @@ def test_text_is_easy_to_paste():
     assert len(text) < 100_000  # the limit of the Windows Cloud Clipboard
 
 
-def test_copies_can_be_compared():
-    with zipfile.ZipFile(io.BytesIO(bootstrap._package())) as z:
+def test_text_does_not_depend_on_when_and_where():
+    """Apart from the version of zlib."""
+    made = []
+    with mock.patch.object(bootstrap.zlib, "compress", lambda data, _: made.append(data) or b""):
+        bootstrap.script()
+    with zipfile.ZipFile(io.BytesIO(made[0])) as z:
         assert {(i.date_time, i.create_system) for i in z.infolist()} == \
             {((1980, 1, 1, 0, 0, 0), 3)}
 

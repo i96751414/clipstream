@@ -41,7 +41,7 @@ clipstream send ./a_file_or_folder    # on the other
 
 Installing is optional: `python -m clipstream` does the same from a copy of this repository. If
 the other machine can't reach GitHub, run `clipstream bootstrap` and
-[paste clipstream into a file there](docs/usage.md#getting-it-onto-a-machine-without-a-network).
+[paste what it copies into a file there](docs/usage.md#getting-it-onto-a-machine-without-a-network).
 
 > [!IMPORTANT]
 > clipstream takes over the clipboard while it runs, on both machines. Don't copy anything until

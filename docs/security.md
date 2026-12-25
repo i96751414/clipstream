@@ -45,8 +45,8 @@ be the sender: look at what you received before you run it.
 
 `clipstream bootstrap` puts a program on the clipboard, and you run what you paste. The checksum in it
 only detects damage: whoever can change the clipboard can change both. If you don't trust everything
-that can write to it, compare the file by other means with what `clipstream bootstrap --print`
-writes on the machine it came from, or get clipstream another way.
+that can write to it, compare the script by other means with what `clipstream bootstrap --print`
+writes on the machine it came from (the line ends may differ), or get clipstream another way.
 
 ## Policy
 

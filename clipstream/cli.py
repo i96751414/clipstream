@@ -131,19 +131,24 @@ def _parser() -> argparse.ArgumentParser:
                          "option; start this side first")
     _add_common(pp)
 
-    pb = sub.add_parser("bootstrap", help="copy clipstream itself, as a single file to "
+    pb = sub.add_parser("bootstrap", help="copy clipstream itself, as a script to "
                                           "paste on the other machine")
     pb.add_argument("--print", action="store_true",
-                    help="write the file to stdout, and leave the clipboard alone")
+                    help="write the script to stdout, and leave the clipboard alone")
     pb.set_defaults(debug=False)
+
+    pi = sub.add_parser("install", help="write clipstream itself to a new folder, to run as "
+                                        "`python FOLDER`")
+    pi.add_argument("folder", help="the folder to make; must not exist yet")
+    pi.set_defaults(debug=False)
     return ap
 
 
 def main(argv=None):
     args = _parser().parse_args(argv)
     _show_messages(args.debug)
-    if args.cmd == "bootstrap":
-        return _bootstrap(to_stdout=args.print)
+    if args.cmd in ("bootstrap", "install"):
+        return _make_copy(args)
 
     sending, piping = args.cmd == "send", args.cmd == "pipe"
     if piping:
@@ -201,28 +206,37 @@ def main(argv=None):
     return 0
 
 
-def _bootstrap(to_stdout: bool) -> int:
+def _make_copy(args) -> int:
+    """The commands that need no peer."""
     try:
-        text = bootstrap.script()
-        if to_stdout:
+        if args.cmd == "install":
+            _tell_the_peer_when_stopped()  # here: clean up when stopped
+            bootstrap.install(args.folder)
+            log.info("installed; to use it, run: python \"%s\" --help", args.folder)
+        elif args.print:
             if sys.stdout is None:
                 raise RuntimeError("standard output must be open")
-            sys.stdout.write(text)
-            sys.stdout.flush()
-            return 0
-        _copy(get_backend(), text)
+            try:
+                sys.stdout.write(bootstrap.script())
+                sys.stdout.flush()
+            except OSError:
+                sys.stdout = None  # or Python tries again when it exits, and complains
+                raise
+        else:
+            text = bootstrap.script()
+            _to_clipboard(get_backend(), text)
+            log.info("copied %d KB of text; on the other machine, paste it into a new file, "
+                     "such as clip.py, and run: python clip.py --help", len(text) // 1000)
     except KeyboardInterrupt:
         log.error("interrupted")
         return 130
     except (RuntimeError, OSError) as e:
         log.error("error: %s", e)
         return 1
-    log.info("copied %d KB of text; on the other machine, paste it into a new file, "
-             "such as clip.py, and run: python clip.py --help", len(text) // 1000)
     return 0
 
 
-def _copy(backend: Backend, text: str):
+def _to_clipboard(backend: Backend, text: str):
     give_up = time.monotonic() + BUSY_TIMEOUT
     while True:
         try:

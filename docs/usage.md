@@ -21,9 +21,9 @@ Both ends must run the same protocol version, so use the same version of clipstr
 
 ### Getting it onto a machine without a network
 
-clipstream is small enough to go through the clipboard by hand, as a single Python file:
+clipstream is small enough to go through the clipboard by hand:
 
-1. Run `clipstream bootstrap`. It copies about 50 KB of text.
+1. Run `clipstream bootstrap`. It copies a Python script, about 45 KB of text.
 2. On the other machine, paste that into a new file in a text editor. Any name will do, for example
    `clip.py`.
 3. Run it with Python. It takes the same arguments as `clipstream`:
@@ -32,15 +32,23 @@ clipstream is small enough to go through the clipboard by hand, as a single Pyth
 python clip.py recv --dest ./incoming
 ```
 
-Paste before you start a transfer, which replaces what is on the clipboard. A copy that is damaged
-or cut short refuses to run. If the text doesn't arrive at all, the link has a lower size limit, and
-transfers will need a [smaller `--mtu`](troubleshooting.md#it-connects-but-no-data-arrives) too.
+Paste before you start a transfer, which replaces what is on the clipboard. If its data
+is damaged or cut short, the script refuses to run. If the text doesn't arrive at all, the link has a
+lower size limit, and transfers will need a
+[smaller `--mtu`](troubleshooting.md#it-connects-but-no-data-arrives) too.
 
-The file is made from the clipstream you run, so both sides have the same version. It installs
-nothing: each time it runs, it unpacks itself into a temporary folder, and removes that at the end
-unless it is killed.
+The script is made from the clipstream you run, so both sides have the same version. It runs from
+memory and writes nothing to disk. To keep clipstream there as ordinary files, which also start a
+little faster, let it write them to a new folder. Python can run that:
 
-`clipstream bootstrap --print > clip.py` writes the file directly, without the clipboard.
+```bash
+python clip.py install ./tools/clipstream
+python ./tools/clipstream recv --dest ./incoming
+```
+
+It never changes a folder that exists. For a newer version, delete the old one first.
+
+`clipstream bootstrap --print > clip.py` writes the script directly, without the clipboard.
 Not in Windows PowerShell 5, whose `>` writes UTF-16, which Python can't run: use `cmd` there.
 
 ## Sending files and folders
@@ -66,7 +74,8 @@ Messages go to standard error. The progress of a transfer is only shown on a ter
 
 ## Options
 
-These work with `send`, `recv` and [`pipe`](pipe.md), unless noted:
+These work with `send`, `recv` and [`pipe`](pipe.md), unless noted. `bootstrap` only takes
+`--print`, and `install` none:
 
 | option | default | meaning |
 |---|---|---|
@@ -81,7 +90,7 @@ These work with `send`, `recv` and [`pipe`](pipe.md), unless noted:
 | `--dest DIR` | `.` | where to put what arrives (`recv` only) |
 | `--role active\|passive` | sender=active | override who opens the connection (`send` and `recv`) |
 | `--listen` | off | wait for the other side (`pipe` only) |
-| `--print` | off | write to standard output instead of the clipboard (`bootstrap` only, which takes no other option) |
+| `--print` | off | write to standard output instead of the clipboard (`bootstrap` only) |
 
 The environment variable `CLIPSTREAM_PASSWORD` also sets the password.
 
@@ -89,7 +98,7 @@ The environment variable `CLIPSTREAM_PASSWORD` also sets the password.
 
 | status | meaning |
 |---|---|
-| 0 | the data has been delivered; for `bootstrap`, copied |
+| 0 | the data has been delivered; for `bootstrap` and `install`, the copy was made |
 | 1 | an error, or `recv` left out unsafe entries |
 | 2 | wrong options |
 | 130 | interrupted, by Ctrl+C or a signal |
