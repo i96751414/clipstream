@@ -1,4 +1,5 @@
 import gc
+import io
 import os
 import random
 import sys
@@ -9,7 +10,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from _util import main, pair, raises
+from _util import main, pair, raises, wait_for
 
 from clipstream.stream import Connection, ConnectionError
 from clipstream.transfer import send_path, recv_path
@@ -211,6 +212,142 @@ def test_symlink_to_send_is_followed():
             assert fh.read() == data, name
     assert not os.path.islink(os.path.join(dst, "folder"))
     assert os.readlink(os.path.join(dst, "folder", "inside")) == "f"
+
+
+def test_failed_transfer_keeps_the_old_file():
+    src = _tree(a=b"new a", b=os.urandom(500_000))
+    dst = tempfile.mkdtemp(prefix="cs_dst_")
+    out = os.path.join(dst, os.path.basename(src))
+    os.mkdir(out)
+    for name in "ab":
+        with open(os.path.join(out, name), "wb") as fh:
+            fh.write(b"old")
+    a, b = pair()
+
+    def feed():                        # all of a, half of b, and then an error
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w|") as tar:
+            for name in "ab":
+                tar.add(os.path.join(src, name), f"{os.path.basename(src)}/{name}")
+        a.send(packed.getvalue()[:250_000])
+        try:
+            wait_for(lambda: a.bytes_acked == 250_000 and len(os.listdir(out)) == 3)
+        finally:
+            a.abort("disk read error")
+
+    t = threading.Thread(target=feed, daemon=True)
+    t.start()
+    raises(ConnectionError, recv_path, b, dst)
+    t.join(10)
+    assert sorted(os.listdir(out)) == ["a", "b"]
+    for name, data in (("a", b"new a"), ("b", b"old")):
+        with open(os.path.join(out, name), "rb") as fh:
+            assert fh.read() == data, name
+
+
+def test_unusable_target_is_noticed_at_once():
+    src = _tree(a=os.urandom(3_000_000))
+    for what in ("directory", "read-only file"):
+        dst = tempfile.mkdtemp(prefix="cs_dst_")
+        target = os.path.join(dst, "a")
+        if what == "directory":
+            os.mkdir(target)
+        else:
+            with open(target, "wb") as fh:
+                fh.write(b"precious")
+            os.chmod(target, 0o444)
+            if os.access(target, os.W_OK):
+                continue  # root may write anything
+        got = []
+        res, _ = _transfer(os.path.join(src, "a"), dst, progress=got.append)
+        assert isinstance(res["recv"], OSError), (what, res)
+        assert isinstance(res["send"], ConnectionError), (what, res)
+        assert got[-1] < 100_000, (what, got[-1])
+        assert os.listdir(dst) == ["a"]
+        if what != "directory":
+            with open(target, "rb") as fh:
+                assert fh.read() == b"precious"
+
+
+def test_file_is_private_until_complete():
+    if os.name == "nt":
+        return
+    src, dst, seen = _tree(a=b"secret"), tempfile.mkdtemp(prefix="cs_dst_"), []
+    os.chmod(os.path.join(src, "a"), 0o640)
+    real = os.replace
+
+    def replace(part, target):
+        seen.append(os.stat(part).st_mode & 0o777)
+        real(part, target)
+    os.replace = replace
+    try:
+        _transfer(os.path.join(src, "a"), dst)
+    finally:
+        os.replace = real
+    assert seen == [0o600], seen
+    assert os.stat(os.path.join(dst, "a")).st_mode & 0o777 == 0o640
+
+
+def test_file_that_cannot_be_replaced_is_overwritten():
+    src, dst = _tree(a=b"new"), tempfile.mkdtemp(prefix="cs_dst_")
+    target = os.path.join(dst, "a")
+    with open(target, "wb") as fh:
+        fh.write(b"something old")
+    real = os.replace
+
+    def replace(part, target):
+        raise PermissionError(13, "open in another program")
+    os.replace = replace
+    try:
+        res, _ = _transfer(os.path.join(src, "a"), dst)
+    finally:
+        os.replace = real
+    assert isinstance(res["send"], int) and isinstance(res["recv"], int), res
+    assert os.listdir(dst) == ["a"]
+    with open(target, "rb") as fh:
+        assert fh.read() == b"new"
+
+
+def test_named_pipe_is_written_to():
+    if not hasattr(os, "mkfifo"):
+        return
+    src, dst = _tree(a=b"data"), tempfile.mkdtemp(prefix="cs_dst_")
+    target = os.path.join(dst, "a")
+    os.mkfifo(target)
+    got, opened, real = [], [], os.open
+
+    def reader():                   # like `cat`, done at the first end of file
+        with open(target, "rb") as fh:
+            got.append(fh.read())
+
+    def spy(path, *args, **kw):
+        opened.append(path)
+        return real(path, *args, **kw)
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    os.open = spy
+    try:
+        res, _ = _transfer(os.path.join(src, "a"), dst)
+    finally:
+        os.open = real
+    assert isinstance(res["send"], int) and isinstance(res["recv"], int), res
+    t.join(5)
+    assert got == [b"data"]
+    assert target not in opened     # opening it to try would end the reader
+
+
+def test_existing_link_is_written_through():
+    src, dst = _tree(a=b"new"), tempfile.mkdtemp(prefix="cs_dst_")
+    link = os.path.join(dst, "a")
+    try:
+        os.symlink("real", link)
+    except OSError:
+        return  # Windows without the right to create them
+    res, _ = _transfer(os.path.join(src, "a"), dst)
+    assert isinstance(res["send"], int) and isinstance(res["recv"], int), res
+    assert os.readlink(link) == "real"
+    with open(os.path.join(dst, "real"), "rb") as fh:
+        assert fh.read() == b"new"
 
 
 def test_unsafe_entries():
