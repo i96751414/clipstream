@@ -4,22 +4,24 @@ Used by the engine thread only, without the connection's lock held."""
 
 from __future__ import annotations
 
+import logging
 import time
-from collections.abc import Callable
 from typing import Optional
 
-from .frame import Frame, looks_like_frame
+from .frame import Frame, ROLE_ACTIVE, looks_like_frame
 from .transport import Transport, TransportBusy
+
+log = logging.getLogger("clipstream")
 
 
 class FrameLink:
     def __init__(self, transport: Transport, role: int, cipher,
-                 io_timeout: float, log: Callable[..., None]):
+                 io_timeout: float):
         self.transport = transport
         self._role = role
+        self._name = "active" if role == ROLE_ACTIVE else "passive"  # in the log
         self._cipher = cipher
         self._io_timeout = io_timeout
-        self._log = log
         self._slot_text: Optional[str] = None  # last text known to be on the clipboard
         self._seen_token: object = object()
         self._failing: dict[str, float] = {}   # operation -> time of first failure
@@ -48,7 +50,7 @@ class FrameLink:
             return None
         if f.src == self._role:
             return None
-        self._log("READ ", f)
+        log.debug("%s READ  %s", self._name, f)
         return f
 
     def write(self, f: Frame) -> bool:
@@ -63,7 +65,7 @@ class FrameLink:
         ok, tok = self._io("token")
         if ok:
             self._seen_token = tok
-        self._log("WROTE", f)
+        log.debug("%s WROTE %s", self._name, f)
         return True
 
     def take_clobbered(self) -> bool:
@@ -78,7 +80,7 @@ class FrameLink:
             value = getattr(self.transport, name)(*args)
         except TransportBusy as e:
             now = time.monotonic()
-            self._log("BUSY", name, e)
+            log.debug("%s BUSY  %s: %s", self._name, name, e)
             if now - self._failing.setdefault(name, now) > self._io_timeout:
                 raise
             return False, None

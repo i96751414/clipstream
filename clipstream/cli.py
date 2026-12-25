@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import getpass
+import logging
 import os
 import signal
 import socket
@@ -14,11 +15,14 @@ import tarfile
 import warnings
 
 from .clipboard import Backend, ClipboardTransport, get_backend
+from .console import ConsoleHandler
 from .pipe import pipe
 from .stream import Connection, ConnectionTimeout, MAX_MTU
 from .transfer import (
     RateMeter, check_extraction_support, recv_path, send_path,
 )
+
+log = logging.getLogger("clipstream")
 
 CONNECT_TIMEOUT = 30.0
 STOP_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP")
@@ -52,7 +56,6 @@ def _make_conn(args, backend: Backend, active: bool) -> Connection:
         compress=not args.no_compress,
         poll=args.poll,
         idle_timeout=args.idle_timeout,
-        debug=args.debug,
     )
 
 
@@ -84,7 +87,8 @@ def _add_common(p):
                    help="encrypt with this password (or set CLIPSTREAM_PASSWORD)")
     p.add_argument("--ask-password", action="store_true",
                    help="prompt for the encryption password")
-    p.add_argument("--debug", action="store_true", help="verbose frame logging")
+    p.add_argument("--debug", action="store_true",
+                   help="log every frame, and the time of each message")
 
 
 def main(argv=None):
@@ -114,6 +118,7 @@ def main(argv=None):
     _add_common(pp)
 
     args = ap.parse_args(argv)
+    _show_messages(args.debug)
 
     sending, piping = args.cmd == "send", args.cmd == "pipe"
     if piping:
@@ -134,18 +139,18 @@ def main(argv=None):
             check_extraction_support()
         backend = get_backend()
         conn = _make_conn(args, backend, active=active)
-        _say(f"[clipstream] backend={backend.name} "
-             f"role={'active' if active else 'passive'}, waiting for peer...")
+        log.info("backend=%s role=%s, waiting for peer...", backend.name,
+                 "active" if active else "passive")
         if piping:
             if args.listen:
                 _wait_for_peer(conn)
             else:
                 conn.connect(CONNECT_TIMEOUT)
-            _say("[clipstream] connected")
+            log.info("connected")
             _pipe_stdio(conn)
         else:
             conn.connect(CONNECT_TIMEOUT)
-            _say(f"[clipstream] connected; {'sending' if sending else 'receiving'}")
+            log.info("connected; %s", "sending" if sending else "receiving")
             meter = RateMeter("sent" if sending else "recv")
             if sending:
                 n = send_path(conn, args.path, progress=meter)
@@ -155,30 +160,28 @@ def main(argv=None):
         conn.shutdown()
     except KeyboardInterrupt:
         _ignore_signals()
-        _say("\n[clipstream] interrupted")
+        log.error("interrupted")
         _abort(conn, "interrupted")
         return 130
     except (RuntimeError, OSError, tarfile.TarError) as e:
         _ignore_signals()
-        _say(f"\n[clipstream] error: {e}")
+        log.error("error: %s", e)
         _abort(conn, str(e))
         return 1
     if skipped:
-        _say(f"[clipstream] warning: {len(skipped)} unsafe entries were NOT extracted:")
+        log.warning("warning: %d unsafe entries were NOT extracted:", len(skipped))
         for why in skipped:
-            _say(f"  {why}")
+            log.warning("  %s", why)
         return 1
     return 0
 
 
-def _say(text: str):
-    """A message for the user. If nobody can see it we go on: the peer may still
-    have to be told something."""
-    if sys.stderr is not None:  # else print uses stdout, which may carry data
-        try:
-            print(text, file=sys.stderr)
-        except OSError:
-            sys.stderr = None  # or flushing it at exit would change our status
+def _show_messages(debug: bool):
+    handler = ConsoleHandler()
+    when = " %(asctime)s.%(msecs)03d" if debug else ""
+    handler.setFormatter(logging.Formatter(f"[clipstream{when}] %(message)s", "%H:%M:%S"))
+    log.handlers = [handler]
+    log.setLevel(logging.DEBUG if debug else logging.INFO)
 
 
 def _wait_for_peer(conn: Connection):
@@ -190,7 +193,7 @@ def _wait_for_peer(conn: Connection):
         except ConnectionTimeout as e:
             if str(e) != said:
                 said = str(e)
-                _say(f"[clipstream] still waiting: {said}")
+                log.warning("still waiting: %s", said)
 
 
 def _pipe_stdio(conn: Connection):

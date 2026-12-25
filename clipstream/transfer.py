@@ -9,6 +9,7 @@ traversal from a crafted archive.
 
 from __future__ import annotations
 
+import logging
 import os
 import tarfile
 import time
@@ -16,6 +17,8 @@ from collections.abc import Callable
 from typing import Optional
 
 from .stream import Connection, ConnectionTimeout
+
+log = logging.getLogger("clipstream")
 
 ProgressCB = Optional[Callable[[int], None]]
 
@@ -144,7 +147,8 @@ def human(n: float) -> str:
 
 
 class RateMeter:
-    """Simple throughput reporter for the CLI progress callback."""
+    """A progress callback that logs the throughput. Records made on the way have a
+    ``progress`` attribute, so that a handler can redraw or drop them."""
 
     def __init__(self, label: str, every: float = 0.5):
         self.label = label
@@ -159,9 +163,9 @@ class RateMeter:
         self.last = now
         dt = now - self.start
         rate = n / dt if dt > 0 else 0
-        print(f"\r{self.label}: {human(n)}  ({human(rate)}/s)", end="", flush=True)
+        log.info("%s: %s  (%s/s)", self.label, human(n), human(rate),
+                 extra={"progress": True})
 
     def done(self, n: int):
         dt = max(1e-9, time.monotonic() - self.start)
-        print(f"\r{self.label}: {human(n)} in {dt:.1f}s "
-              f"({human(n / dt)}/s)            ", flush=True)
+        log.info("%s: %s in %.1fs (%s/s)", self.label, human(n), dt, human(n / dt))

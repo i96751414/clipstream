@@ -22,11 +22,12 @@ the lock held, so API calls and their timeouts never wait on a slow clipboard.
 rest: `Protocol` (the state machine), `SendBuffer` and `ReceiveBuffer` (the two
 directions), `RetransmitTimer`, `SegmentPacker` (compression) and `FrameLink`
 (clipboard access).
+
+Every frame read or written is logged to the ``clipstream`` logger, at level DEBUG.
 """
 
 from __future__ import annotations
 
-import sys
 import threading
 import time
 from typing import Optional
@@ -81,7 +82,6 @@ class Connection:
         idle_timeout: Optional[float] = 60.0,
         io_timeout: float = 15.0,
         linger: float = 1.0,
-        debug: bool = False,
     ):
         if not MIN_MTU <= mtu <= MAX_MTU:
             raise ValueError(f"mtu must be between {MIN_MTU} and {MAX_MTU} bytes")
@@ -93,7 +93,6 @@ class Connection:
             cipher = Cipher(password)
 
         self.poll = poll
-        self.debug = debug
         self._packer = SegmentPacker(mtu, compress)
         raw_max = self._packer.raw_max
         self._send = SendBuffer(mtu, raw_max, max_delay=poll,
@@ -102,8 +101,7 @@ class Connection:
         self._protocol = Protocol(active, self._send, self._recv,
                                   RetransmitTimer(rtx_base, rtx_cap, poll),
                                   idle_timeout, linger)
-        self._link = FrameLink(transport, self._protocol.role, cipher, io_timeout,
-                               self._log)
+        self._link = FrameLink(transport, self._protocol.role, cipher, io_timeout)
 
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -281,14 +279,6 @@ class Connection:
 
     def _failure(self, default: str = "connection closed") -> ConnectionError:
         return ConnectionError(self._protocol.error or default)
-
-    def _log(self, *a):
-        err = sys.stderr
-        if self.debug and err is not None:  # else print uses stdout
-            try:
-                print(f"[{self._protocol.role} {time.monotonic():.3f}]", *a, file=err)
-            except OSError:  # not worth losing the connection, or failing at exit
-                sys.stderr = None
 
     # -- engine thread --------------------------------------------------------
     def _run(self):

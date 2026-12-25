@@ -145,7 +145,9 @@ ssh -C -o ProxyCommand="python -m clipstream pipe" user@other-machine
 | `--no-compress` | off | skip zlib (use for already-compressed data) |
 | `--password PW` | — | encrypt (also `CLIPSTREAM_PASSWORD`, or `--ask-password`) |
 | `--role active\|passive` | sender=active | override who opens the connection (`send` and `recv`) |
-| `--debug` | off | log every frame |
+| `--debug` | off | log every frame, and the time of each message |
+
+Messages go to standard error. The progress of a transfer is only shown on a terminal.
 
 ### Library API
 
@@ -165,6 +167,9 @@ partial stream for a complete one. Without `with`, call `close()` and then
 
 Timeouts raise `ConnectionTimeout` (the connection stays usable); a lost or
 aborted connection raises `ConnectionError`, never a fake EOF.
+
+The library prints nothing. Every frame is logged to the `clipstream` logger of Python's
+`logging`, at level `DEBUG`.
 
 ## Security
 

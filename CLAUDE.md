@@ -28,7 +28,8 @@ Dependencies point inwards, from the edges to the core:
 
 ```
 cli ──> transfer, pipe ──> stream ──> frame, secure, transport
- └────> clipboard (platform adapters) ────────────────────┘
+ ├────> clipboard (platform adapters) ────────────────────┘
+ └────> console
 ```
 
 | module | its one job |
@@ -45,6 +46,7 @@ cli ──> transfer, pipe ──> stream ──> frame, secure, transport
 | `clipboard` | platform back ends behind `Backend`, and the real `Transport` |
 | `transfer` | files and folders as a tar stream over a connection |
 | `pipe` | raw bytes between a connection and two files, such as stdin and stdout |
+| `console` | showing log records on stderr |
 | `cli` | arguments, wiring, messages, exit codes |
 
 `tests/test_architecture.py` enforces this. New modules must be added there; do not add
@@ -56,6 +58,8 @@ exceptions to `KNOWN`.
   `Transport`), not with platform or mode checks in the core.
 - Keep `Connection` to threads, locks and the public API. Protocol decisions go in
   `protocol.py`, which stays free of I/O and takes the time as an argument.
+- Messages go to the `clipstream` logger, never through `print`. Only `cli` attaches a
+  handler, and only `console` touches `sys.stderr`.
 - Pass collaborators in; create them in `cli`. Tests should not need to patch globals.
 - Apply SOLID to remove a real problem, not in advance. No interface with a single
   implementation unless it breaks a dependency on I/O, time or a platform.

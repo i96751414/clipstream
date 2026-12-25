@@ -24,7 +24,8 @@ ALLOWED = {
     "clipboard": {"transport"},
     "transfer": {"stream"},
     "pipe": {"stream"},
-    "cli": {"clipboard", "pipe", "stream", "transfer"},
+    "console": set(),
+    "cli": {"clipboard", "console", "pipe", "stream", "transfer"},
     "__init__": {"clipboard", "stream", "transport"},
     "__main__": {"cli"},
 }

@@ -1,3 +1,6 @@
+import contextlib
+import io
+import logging
 import os
 import random
 import sys
@@ -80,6 +83,23 @@ def test_with_noise():
 def test_encrypted():
     _run_pair(password=b"hunter2", noise=True, size_a=10_000, size_b=8_000,
               mtu=700, seed=3)
+
+
+def test_frames_are_logged_and_nothing_is_printed():
+    log, seen, out = logging.getLogger("clipstream"), [], io.StringIO()
+    handler = logging.Handler(logging.DEBUG)
+    handler.emit = lambda record: seen.append(record.getMessage())
+    log.addHandler(handler)
+    log.setLevel(logging.DEBUG)
+    try:
+        with contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
+            _run_pair(size_a=1000, size_b=1000)
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(logging.NOTSET)
+    assert {" ".join(s.split()[:2]) for s in seen} >= {
+        "active READ", "active WROTE", "passive READ", "passive WROTE"}, seen
+    assert out.getvalue() == ""
 
 
 if __name__ == "__main__":
