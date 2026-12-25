@@ -265,6 +265,27 @@ def test_ack_waits_only_for_an_app_that_answers_at_once():
     assert not b.reply_wait(now + 1)                 # nothing to wait for
 
 
+def test_ack_of_the_last_segment_waits_for_our_own_end():
+    a, b = _connected()
+    for i in range(3):                    # b's app only listens
+        _queue(a, b"x", 1.0 + i)
+        _tell(a, b, 2.0 + i)
+        _tell(b, a, 2.1 + i)
+    assert not b.reply_wait(4.0)
+    a.send.closing = True
+    a.send.add(memoryview(b"y"), 5.0)
+    raw = a.next_raw(False, 5.0)
+    a.add_segment(len(raw), raw, F_DATA)
+    assert _tell(a, b, 5.0).flags & F_FIN
+    assert 0 < b.reply_wait(5.0) < 0.011 and not b.reply_wait(5.02)
+    b.send.closing = True
+    assert not b.reply_wait(5.005)
+    b.add_segment(0, b.next_raw(False, 5.005), 0)
+    f = _tell(b, a, 5.005)
+    assert f.flags & F_FIN and f.ack == a.send.next_seq
+    assert a.state == State.CLOSED
+
+
 class RdpEnd:
     """One end of a modelled RDP session, in virtual time. A text gets here as soon as it
     is written, plus ``delay``, but is only fetched when read, which takes 80 ms. If it is

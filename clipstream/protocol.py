@@ -278,7 +278,8 @@ class Protocol:
                     took = self._queued_at - self._accepted_at
                     self._replies = self._replies + 1 if 0 <= took <= REPLY_WAIT else 0
                 self._accepted_at = now
-                self._ack_by = now + REPLY_WAIT if self._replies >= 2 else 0.0
+                likely = self._replies >= 2 or self.recv.eof    # the app may close as well
+                self._ack_by = now + REPLY_WAIT if likely else 0.0
             elif f.seq < self.recv.next_seq:
                 self._on_duplicate(now)
 
@@ -336,9 +337,10 @@ class Protocol:
     def reply_wait(self, now: float) -> float:
         """How long to hold back the ACK of the segment just received, as the app may
         answer it at once and one frame can carry both. The same goes for the end of the
-        handshake, as most apps that connect have something to send.
+        handshake, as most apps that connect have something to send, and after the end
+        of the peer's stream, as the app may then close too.
 
-        A segment's only if the app did so the last two times, and completely: if a part
+        Otherwise only if the app did so the last two times, and completely: if a part
         comes later, as when a shell echoes a command before its output, it does better
         if the ACK goes first. Then all of the answer fits in the next frame. With the
         first part in this one, the rest would have to wait for a round trip. (Twice,
