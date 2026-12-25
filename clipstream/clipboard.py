@@ -60,6 +60,8 @@ class WindowsBackend(Backend):
         self.u32.EmptyClipboard.restype = wintypes.BOOL
         self.u32.GetClipboardData.argtypes = [wintypes.UINT]
         self.u32.GetClipboardData.restype = wintypes.HANDLE
+        self.u32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+        self.u32.IsClipboardFormatAvailable.restype = wintypes.BOOL
         self.u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
         self.u32.SetClipboardData.restype = wintypes.HANDLE
         self.u32.CreateWindowExW.argtypes = [
@@ -93,6 +95,8 @@ class WindowsBackend(Backend):
         if not self._open():
             return None
         try:
+            if not self.u32.IsClipboardFormatAvailable(self.CF_UNICODETEXT):
+                return ""
             handle = self.u32.GetClipboardData(self.CF_UNICODETEXT)
             if not handle:
                 return None
@@ -157,6 +161,8 @@ class WindowsBackend(Backend):
 class _CommandBackend(Backend):
     copy_cmd: list = []
     paste_cmd: list = []
+    list_cmd: list = []   # shows the available formats, if paste_cmd may fail for lack
+                          # of text
 
     def _run(self, cmd, **kw):
         try:
@@ -170,8 +176,17 @@ class _CommandBackend(Backend):
         out = self._run(self.paste_cmd, stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         if out.returncode != 0:
-            return None
+            return "" if self._no_text() else None
         return out.stdout.decode("utf-8", "replace")
+
+    def _no_text(self) -> bool:
+        """True if there is something, but no text. False if we can't tell."""
+        if not self.list_cmd:
+            return False
+        out = self._run(self.list_cmd, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return (out.returncode == 0 and b"TARGETS" in out.stdout  # always in the list
+                and b"STRING" not in out.stdout)
 
     def write(self, text: str) -> None:
         # The X11/Wayland helpers fork a daemon that keeps serving the
@@ -199,6 +214,7 @@ class XclipBackend(_CommandBackend):
     name = "xclip"
     copy_cmd = ["xclip", "-selection", "clipboard"]
     paste_cmd = ["xclip", "-selection", "clipboard", "-o"]
+    list_cmd = ["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"]
 
 
 class XselBackend(_CommandBackend):
