@@ -65,8 +65,8 @@ add about 2 s to each transfer.
   *piggybacking*: every frame carries the sender's unacked segment **and** a
   cumulative ACK of the other direction, so a frame never loses information by
   overwriting an earlier one. An ACK waits up to 10 ms for the app's answer, if it
-  tends to give one, so that both fit in one frame. Duplicates are re-acked, never
-  re-delivered.
+  tends to give one or the peer has ended its stream, so that both fit in one frame.
+  Duplicates are re-acked, never re-delivered.
 * **Loss & collisions**: an unacked segment is retransmitted after a timeout
   derived from the measured round trip, with exponential backoff + jitter so
   two waiting peers don't keep colliding. Every transmission is numbered: that
