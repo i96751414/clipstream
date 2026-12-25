@@ -191,6 +191,24 @@ def test_last_fin_is_repeated_while_the_peer_lingers():
     lose_acks(a, b, 1.8, wait=0.3, count=4)
 
 
+def test_third_leg_of_the_handshake_waits_for_the_first_data():
+    a, b = _protocol(True, 1.0), _protocol(False, 1.0)
+    _tell(a, b, 1.0)
+    _tell(b, a, 1.1)
+    assert 0 < a.reply_wait(1.1) < 0.011 and not a.reply_wait(1.12)
+    a.send.add(memoryview(b"x"), 1.105)
+    assert not a.reply_wait(1.105)
+    raw = a.next_raw(False, 1.105)
+    a.add_segment(len(raw), raw, F_DATA)
+    assert _tell(a, b, 1.105).payload == b"x"
+    assert b.state == State.ESTABLISHED and bytes(b.recv.unread) == b"x"
+    assert b.reply_wait(1.105) > 0             # b's ACK may wait as usual
+    _tell(b, a, 1.12)
+    _queue(b, b"y", 1.0)
+    _tell(b, a, 1.2)
+    assert a.reply_wait(1.2) > 0                    # and so may a's
+
+
 def test_ack_waits_only_for_an_app_that_answers_at_once():
     a, b = _connected()
     now = 2.0
