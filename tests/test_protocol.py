@@ -543,6 +543,23 @@ def test_answer_shares_a_frame_with_the_ack():
     a.shutdown(); b.shutdown()
 
 
+def test_first_data_shares_a_frame_with_the_handshake():
+    for _ in range(3):     # the scheduler may be late once
+        s = SharedSlot()
+        ta, opts = Slot(s, 0.02), {**FAST, "rtx_base": 1.0, "rtx_cap": 1.0}
+        a = Connection(ta, active=True, **opts)
+        b = Connection(Slot(s, 0.02), active=False, **opts)
+        b.start()
+        a.connect(timeout=10)
+        a.send(b"hello")
+        assert b.recv_exact(5, timeout=5) == b"hello"
+        writes = ta.writes
+        a.shutdown(); b.shutdown()
+        if writes == 2:    # SYN, and the ACK with the data
+            return
+    raise AssertionError(f"{writes} writes")
+
+
 def test_corrupt_segment_fails_both_sides():
     a, b = pair()
     a._packer.pack = lambda raw: (len(raw), b"not zlib", F_DATA | F_ZLIB)

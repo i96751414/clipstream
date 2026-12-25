@@ -337,8 +337,8 @@ class Connection:
             self._cond.notify_all()
 
     def _await_reply(self):
-        """Give the app a moment to answer what it got, to save a frame for the ACK. All
-        of that moment, as an answer may be written in several pieces."""
+        """Give the app a moment to answer what it got, or to start after connecting, to
+        save a frame for the ACK. All of that moment, as it may write several pieces."""
         with self._lock:
             wait = self._protocol.reply_wait(time.monotonic())
         if wait:

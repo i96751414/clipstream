@@ -73,7 +73,9 @@ add about 2 s to each transfer.
   keeps round-trip samples exact, exposes old frames, and makes retransmissions
   distinct text so sync tools don't skip them as "unchanged".
 * **Handshake**: three-way SYN / SYN-ACK / ACK; both sides contribute to the
-  session id. The passive side reports a connection only after the peer has
+  session id. The last ACK also waits up to 10 ms, to carry the first data. Two frames
+  in quick succession can stall an RDP clipboard for seconds.
+  The passive side reports a connection only after the peer has
   answered it, so frames left on the clipboard by an earlier run can't connect to
   it. At worst it answers one for 30 s.
 * **Teardown**: FIN is sequenced like data, so EOF is delivered reliably.

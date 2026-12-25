@@ -89,6 +89,7 @@ class Protocol:
         self._queued_at = 0.0            # when the app last added data to send
         self._replies = 2                # segments in a row that the app answered
                                          # completely within REPLY_WAIT
+        self._ack_by = 0.0               # until then, an ACK may wait for app data
 
     # -- status ---------------------------------------------------------------
     @property
@@ -229,6 +230,7 @@ class Protocol:
         self.state = State.ESTABLISHED
         self._heard(f, now)
         self._owe_now = True  # third leg of the handshake
+        self._ack_by = now + REPLY_WAIT  # can go with the first data
         self.timer.frame_answered(f.echo, now)
 
     def _on_peer_frame(self, f: Frame, data: Optional[bytes], now: float):
@@ -262,6 +264,7 @@ class Protocol:
                     took = self._queued_at - self._accepted_at
                     self._replies = self._replies + 1 if 0 <= took <= REPLY_WAIT else 0
                 self._accepted_at = now
+                self._ack_by = now + REPLY_WAIT if self._replies >= 2 else 0.0
             elif f.seq < self.recv.next_seq:
                 self._on_duplicate(now)
 
@@ -308,19 +311,20 @@ class Protocol:
     # -- outbound -------------------------------------------------------------
     def reply_wait(self, now: float) -> float:
         """How long to hold back the ACK of the segment just received, as the app may
-        answer it at once and one frame can carry both.
+        answer it at once and one frame can carry both. The same goes for the end of the
+        handshake, as most apps that connect have something to send.
 
-        Only if it did so the last two times, and completely: if a part comes later, as
-        when a shell echoes a command before its output, it does better if the ACK goes
-        first. Then all of the answer fits in the next frame. With the first part in
-        this one, the rest would have to wait for a round trip. (Twice, because of the
-        one that gets such an answer: it replies to every other frame, the last part.)"""
+        A segment's only if the app did so the last two times, and completely: if a part
+        comes later, as when a shell echoes a command before its output, it does better
+        if the ACK goes first. Then all of the answer fits in the next frame. With the
+        first part in this one, the rest would have to wait for a round trip. (Twice,
+        because of the one that gets such an answer: it replies to every other frame, the
+        last part.)"""
         s = self.send
-        if (self._replies < 2 or self._accepted_at is None
-                or self.state != State.ESTABLISHED or self.error is not None
+        if (self.state != State.ESTABLISHED or self.error is not None
                 or s.closing or s.peer_hold or s.current is not None or s.has_unsent):
             return 0.0
-        return max(0.0, self._accepted_at + REPLY_WAIT - now)
+        return max(0.0, self._ack_by - now)
 
     def next_raw(self, ahead: bool, now: float) -> Optional[bytes]:
         """See `SendBuffer.next_raw`."""
