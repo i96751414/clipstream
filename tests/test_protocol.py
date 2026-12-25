@@ -498,6 +498,32 @@ def test_small_writes_are_coalesced():
     a.abort(); b.abort()
 
 
+def test_answer_shares_a_frame_with_the_ack():
+    s = SharedSlot()
+    ta, tb = Slot(s, 0.02), Slot(s, 0.02)
+    a, b = connect(ta, tb, rtx_base=1.0, rtx_cap=1.0, poll=0.03)
+
+    def answer():
+        while data := b.recv():
+            for part in (data[:1], data[1:]):    # in pieces, as programs do
+                b.send(part)
+        b.close()
+    t = threading.Thread(target=answer, daemon=True)
+    t.start()
+    a.send(b"hello")
+    assert a.recv_exact(5, timeout=5) == b"hello"
+    before = ta.writes + tb.writes
+    for _ in range(10):
+        a.send(b"hello")
+        assert a.recv_exact(5, timeout=5) == b"hello"
+    # Two each: the request and the answer, both with an ACK. Some may be unlucky.
+    assert ta.writes + tb.writes - before < 28, ta.writes + tb.writes - before
+    a.close()
+    t.join(5)
+    assert not t.is_alive()
+    a.shutdown(); b.shutdown()
+
+
 def test_corrupt_segment_fails_both_sides():
     a, b = pair()
     a._packer.pack = lambda raw: (len(raw), b"not zlib", F_DATA | F_ZLIB)

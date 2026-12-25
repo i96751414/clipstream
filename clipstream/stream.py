@@ -147,7 +147,9 @@ class Connection:
                     raise self._failure()
                 if self._send.closing:
                     raise ConnectionError("send side already closed")
-                off += self._send.add(mv[off:], time.monotonic())
+                now = time.monotonic()
+                off += self._send.add(mv[off:], now)
+                self._protocol.data_queued(now)
 
     def recv(self, n: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
         """Return up to ``n`` bytes (all available if ``n`` is None). Returns
@@ -305,6 +307,7 @@ class Connection:
 
     def _step(self):
         self._receive()
+        self._await_reply()
         self._fill_window(ahead=False)
         self._transmit()
         # While the peer is busy with this segment, get the next one ready.
@@ -323,6 +326,14 @@ class Connection:
             else:
                 self._protocol.on_frame(f, data, time.monotonic())
             self._cond.notify_all()
+
+    def _await_reply(self):
+        """Give the app a moment to answer what it got, to save a frame for the ACK. All
+        of that moment, as an answer may be written in several pieces."""
+        with self._lock:
+            wait = self._protocol.reply_wait(time.monotonic())
+        if wait:
+            self._stop.wait(wait)
 
     def _fill_window(self, ahead: bool):
         """Put the next segment in flight if the window is open; with ``ahead``,

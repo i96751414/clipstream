@@ -177,6 +177,60 @@ def test_last_fin_is_repeated_while_the_peer_lingers():
     lose_acks(a, b, 1.8, wait=0.3, count=4)
 
 
+def test_ack_waits_only_for_an_app_that_answers_at_once():
+    a, b = _connected()
+    now = 2.0
+
+    def request(*answers):
+        """b's app adds one byte at each of ``answers``, in s after the request. -> did
+        the ACK wait, and what did it carry"""
+        nonlocal now
+        now += 1.0
+        _queue(a, b"?", now - 2)
+        _tell(a, b, now)
+        wait = b.reply_wait(now)
+        f = None
+        for t in [*answers, None]:
+            if f is None and (t is None or t > wait):
+                raw = b.next_raw(False, now + wait)
+                if raw:
+                    b.add_segment(len(raw), raw, F_DATA)
+                f = _tell(b, a, now + wait)
+                assert f.ack == a.send.next_seq
+            if t is not None:
+                b.send.add(memoryview(b"!"), now + t)
+                b.data_queued(now + t)
+        while b.send.current or b.send.has_unsent:   # get the rest across
+            now += 0.1
+            raw = b.next_raw(False, now)
+            if raw:
+                b.add_segment(len(raw), raw, F_DATA)
+                _tell(b, a, now)
+            _tell(a, b, now + 0.01)
+        return wait > 0, f.payload
+
+    assert request(0.001, 0.005) == (True, b"!!")    # in one frame, small as it is
+    assert request() == (True, b"")
+    assert request() == (False, b"")                 # it only listens: no more delay
+    for _ in range(3):                               # answers every other frame
+        assert request(0.005) == (False, b"")
+        assert request() == (False, b"")
+    assert request(0.005) == (False, b"")
+    assert request(0.005) == (False, b"")
+    assert request(0.005) == (True, b"!")            # seen to answer
+    assert request(0.001, 0.05) == (True, b"!")
+    assert request(0.001, 0.05) == (False, b"")      # in two parts: the ACK goes first
+    assert request(0.001) == (False, b"")
+    assert request(0.001) == (False, b"")
+    assert request(0.001) == (True, b"!")
+
+    _queue(a, b"?", now - 1)
+    _tell(a, b, now + 1)
+    assert b.reply_wait(now + 1) > 0
+    b.send.add(memoryview(b"!"), now + 1)
+    assert not b.reply_wait(now + 1)                 # nothing to wait for
+
+
 def test_unanswered_frame_is_repeated_with_backoff():
     a, b = _connected()
     _queue(a, b"x")
