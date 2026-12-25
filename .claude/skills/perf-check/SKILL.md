@@ -36,4 +36,4 @@ modelled clipboard (50 ms per operation).
 - If the benchmark has no scenario for the case, add one to `TRANSFERS` first.
 - What the model leaves out: process start-up of `wl-copy`/`xclip`, sync delay between two
   clipboards, other programs using the clipboard. Do not claim gains there from it.
-- If figures quoted in `README.md` changed, update them.
+- If figures quoted in `docs/performance.md` and `README.md` changed, update them.

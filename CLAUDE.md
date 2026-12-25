@@ -1,7 +1,8 @@
 # clipstream
 
-A reliable byte stream and file transfer over a shared clipboard. Read `README.md`
-for the protocol overview and the docstrings of `stream.py` and `frame.py` for detail.
+A reliable byte stream and file transfer over a shared clipboard. Read
+`docs/protocol.md` for the protocol overview and the docstrings of `stream.py` and
+`frame.py` for detail.
 
 Priorities, in order: **never corrupt or silently lose data**, then **speed**, then
 features.
@@ -12,7 +13,7 @@ features.
 python3 tests/run_all.py                         # everything, ~10 s
 python3 tests/test_protocol.py                   # one file
 python3 benchmarks/run.py --against origin/main  # speed against a commit
-.venv/bin/ruff check . && .venv/bin/mypy         # setup: README, "Development"
+.venv/bin/ruff check . && .venv/bin/mypy         # setup: docs/development.md
 ```
 
 Tests use a small runner in `tests/_util.py`, not pytest: a `test_*.py` file ends with
@@ -96,7 +97,8 @@ Do not make code harder to read for a gain the benchmark cannot show.
 
 - `run_all.py`, `ruff check` and `mypy` pass. A bug fix comes with a test that failed before.
 - Changes to anything but `cli`: benchmarked, no regression.
-- README updated if behaviour, flags, limits or quoted figures changed.
+- `README.md` and `docs/` updated if behaviour, flags, limits or quoted figures changed.
+  Speed figures are in both the README and `docs/performance.md`.
 - Say what was not verified. CI runs `tests/real_clipboard.py` on macOS and Windows, on
   one machine. X11 and RDP were only checked by hand, between `xrdp` and FreeRDP; Windows'
   RDP clipboard and VNC, Citrix and VM links are untested.

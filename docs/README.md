@@ -1,0 +1,17 @@
+# clipstream documentation
+
+**Using it**
+
+- [Usage](usage.md): sending and receiving, all options, exit codes
+- [Connecting programs](pipe.md): `pipe`, its rules for scripts, and SSH
+- [Troubleshooting](troubleshooting.md): size limits, clipboard managers, what the errors mean
+- [Performance](performance.md): measurements, and choosing `--mtu`
+- [Security](security.md): encryption, and what an untrusted peer can do
+
+**Building on it**
+
+- [Library](library.md): the `Connection` API and your own transports
+- [Protocol](protocol.md): how to build a reliable stream on a single slot
+- [Development](development.md): tests, benchmarks, architecture
+
+`assets/social-preview.png` is the picture for GitHub's *Settings > General > Social preview*.

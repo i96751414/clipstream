@@ -1,0 +1,77 @@
+# Library
+
+```python
+from clipstream import Connection, ClipboardTransport, get_backend
+
+with Connection(ClipboardTransport(get_backend()), active=True) as conn:
+    conn.connect()       # the other side uses active=False
+    conn.send(b"hello")  # socket-like, thread-safe, reliable, ordered
+    data = conn.recv()   # b"" at the end of the stream
+```
+
+Leaving the block closes the connection, and raises if delivery isn't confirmed. An exception inside
+it aborts the connection instead, so the peer can't take a partial stream for a complete one.
+
+## `Connection`
+
+| method | what it does |
+|---|---|
+| `connect(timeout=30)` | wait for the handshake |
+| `send(data, timeout=None)` | queue data, blocking while the send buffer is full |
+| `recv(n=None, timeout=None)` | up to `n` bytes, or all there are; `b""` only at the end of the stream |
+| `recv_exact(n, timeout=None)` | exactly `n` bytes, or fewer if the stream ends first |
+| `send_eof()` | end our stream, without waiting |
+| `wait_sent(timeout=None)` | wait until the peer has acknowledged all of it; `False` on timeout |
+| `close(timeout=None)` | both of these: end our stream and confirm delivery. Receiving still works |
+| `shutdown(timeout=5)` | stop. After `close()`, first wait for the peer to close too |
+| `abort(reason)` | drop the connection and tell the peer why |
+| `bytes_acked` | how much the peer has confirmed |
+
+Without `with`, call `close()` and then `shutdown()`, or `abort()` on failure.
+
+`Connection(..., password=b"...")` encrypts. The other arguments, such as `mtu` (here in bytes),
+`poll` and `idle_timeout`, are described in the docstring in [`stream.py`](../clipstream/stream.py).
+
+## Errors
+
+- `ConnectionTimeout`: the time was up. The connection stays usable.
+- `ConnectionError`: the connection was lost or aborted. You never get a fake end of the stream
+  instead.
+- `TransportError`: there is no usable clipboard, from `get_backend()`.
+
+`ConnectionTimeout` is a `ConnectionError`. Mind that the latter is clipstream's own, not Python's
+built-in exception of that name: import it from `clipstream`.
+
+## Logging
+
+The library prints nothing. Every frame is logged to the `clipstream` logger of Python's `logging`,
+at level `DEBUG`.
+
+## Without a clipboard
+
+A `Transport` is anything that holds one text at a time. `InMemoryTransport` is one for tests:
+
+```python
+import threading
+from clipstream import Connection, InMemoryTransport, SharedSlot
+
+slot = SharedSlot()
+
+def serve():
+    with Connection(InMemoryTransport(slot), active=False) as conn:
+        conn.connect()
+        while data := conn.recv():
+            conn.send(data.upper())
+
+server = threading.Thread(target=serve)
+server.start()
+with Connection(InMemoryTransport(slot), active=True) as conn:
+    conn.connect()
+    conn.send(b"hello")
+    print(conn.recv_exact(5))  # b'HELLO'
+server.join()
+```
+
+For your own, subclass `Transport` and implement `read()`, `write(text)` and, if there is a cheap way
+to tell that the content has changed, `token()`. The docstring of
+[`transport.py`](../clipstream/transport.py) says what each has to return, and which errors to raise.

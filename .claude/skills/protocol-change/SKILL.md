@@ -29,4 +29,4 @@ resurface. Work through this in order.
 6. **Look for flakiness**: run `python3 tests/test_protocol.py` five times. A test that
    fails once is a bug until explained. Never fix it by only raising a timeout.
 7. **Run the `perf-check` skill.** More writes or reads per transfer is a regression.
-8. **Update** the layout in the `frame.py` docstring, and "Protocol" in `README.md`.
+8. **Update** the layout in the `frame.py` docstring, and `docs/protocol.md`.

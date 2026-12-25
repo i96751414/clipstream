@@ -1,0 +1,141 @@
+# Protocol
+
+The clipboard holds **exactly one value**, and every write **replaces** it. Unlike a real link, there
+is never more than one frame in flight. Anyone may overwrite it at any time, sync tools may skip a
+value, and nobody tells the writer. This page describes how to get a reliable, full-duplex stream out
+of that.
+
+## One transfer
+
+<p align="center">
+  <img src="assets/frames.svg" alt="Two terminals with a clipboard between them. One sends a folder, the other receives it, and every frame replaces the previous one on the clipboard." width="100%">
+</p>
+
+The timing and frames come from a real run, with a file in place of the clipboard and 50 ms for each
+read or write. A shorter one looks like this:
+
+```mermaid
+sequenceDiagram
+    participant S as sender (active)
+    participant R as receiver (passive)
+    S->>R: SYN
+    R->>S: SYN + ACK
+    S->>R: DATA 0 (completes the handshake)
+    R->>S: ACK 1
+    S->>R: DATA 1 + FIN
+    R->>S: ACK 2 + FIN
+    S->>R: ACK 1
+```
+
+Each arrow is one frame, written to the clipboard by one side and read from it by the other. It
+replaces the frame before it. Segments are numbered from 0, and an ACK names the *next* one expected.
+
+## The ideas
+
+**Stop and wait.** Each direction has at most one unacknowledged segment: a window of 1, which the
+single slot forces.
+
+**Piggybacking.** Every frame carries all its sender still has to say: its unacknowledged segment
+**and** a cumulative ACK of the other direction. So a newer frame always contains what matters of the
+one it overwrites, and overwriting loses nothing. This also gives full duplex. An ACK waits up to
+10 ms for the app's answer, if it tends to give one or the peer has ended its stream, so that both fit
+in one frame. Duplicates are acknowledged again, never delivered again.
+
+**Retransmission.** An unacknowledged segment is sent again after a timeout derived from the measured
+round trip, with exponential backoff and jitter, so that two waiting peers don't keep colliding.
+
+**Numbered transmissions.** Every frame a peer writes has a new number. That keeps round-trip samples
+exact, exposes old frames, and makes retransmissions distinct text, so that sync tools don't skip them
+as unchanged.
+
+**Flow control.** A receiver with 8 MiB of unread data asks the sender to pause.
+
+## Wire format
+
+`frame.py` packs a binary header, the payload and a checksum, encrypts them if there is a
+[password](security.md), and writes them as base64 after the tag `CS3:`. The tag lets a peer cheaply
+reject foreign content, such as someone's Ctrl+C, without decoding it.
+
+| field | bytes | meaning |
+|---|---:|---|
+| `magic` | 4 | `CST3` |
+| `version` | 1 | protocol version |
+| `flags` | 1 | see below |
+| `src` | 1 | role of the sender: 0 = active, 1 = passive. So a peer never mistakes its own frame for the other's |
+| `session` | 8 | connection id: one half chosen by each side |
+| `seq` | 4 | number of the segment carried here |
+| `ack` | 4 | the next segment expected from the peer |
+| `tx` | 4 | transmission counter, unique per frame a peer writes |
+| `echo` | 4 | `tx` of the newest frame received from the peer |
+| `length` | 4 | length of the payload |
+| `payload` | `length` | the segment, compressed if `ZLIB` is set |
+| `crc` | 4 | CRC-32 of everything above |
+
+All numbers are big-endian.
+
+| flag | meaning |
+|---|---|
+| `SYN` | handshake |
+| `ACK` | `ack` is meaningful; set on all but the first SYN |
+| `DATA` | carries a segment |
+| `FIN` | this segment is the last of the stream |
+| `RST` | abort; the payload may hold the reason |
+| `ZLIB` | the payload is compressed |
+| `PING` | please answer with any frame |
+| `HOLD` | the receive buffer is full: send no new data |
+
+Both ends must run the same protocol version.
+
+## Connecting
+
+```mermaid
+stateDiagram-v2
+    [*] --> SYN_SENT: active
+    [*] --> LISTEN: passive
+    LISTEN --> SYN_RCVD: SYN
+    SYN_SENT --> ESTABLISHED: SYN + ACK
+    SYN_RCVD --> ESTABLISHED: any answer to our SYN + ACK
+    ESTABLISHED --> CLOSED: both streams delivered
+    CLOSED --> [*]
+```
+
+Both sides contribute to the session id. The passive side reports a connection only after the peer has
+answered it, so frames left on the clipboard by an earlier run can't connect to it. At worst it answers
+one for 30 s. The last ACK of the handshake also waits up to 10 ms, to carry the first data.
+
+## Closing
+
+FIN is numbered like data, so the end of a stream is delivered as reliably as the rest. The side that
+sent the last ACK lingers about a second in case it got lost, or up to 5 s if the other keeps retrying.
+
+`send` succeeds only after the receiver has extracted everything.
+
+## When things go wrong
+
+| what happens | what clipstream does |
+|---|---|
+| foreign content replaces a frame | writes it again at once. If that goes on and the peer is silent, it pauses before each rewrite, up to `--rewrite-pause` |
+| the clipboard is busy | retries for 15 s before giving up |
+| an error, or Ctrl+C | tells the other side, with the reason (RST) |
+| the peer vanishes | gives up after `--idle-timeout`. Idle connections are probed, so that they aren't mistaken for dead ones |
+| someone else asks to connect | asks the peer whether it is still there, and only gives up if it stays silent for about 20 s, or longer on a slow link: it has probably restarted |
+
+### Quick successions
+
+Over RDP, reading the clipboard can hang for seconds if the text changes again before it has arrived. If
+data written within a round trip of another frame takes far longer than usual to be read (over 3 s and
+four round trips), that has probably happened, unless the last three such frames arrived in time. From
+then on, they are kept half a round trip apart, and more if that wasn't enough. So a connection over which
+requests are answered usually stalls only once or twice; with both sides sending at will, it can still
+happen now and then.
+
+## In the code
+
+| | |
+|---|---|
+| [`frame.py`](../clipstream/frame.py) | the wire format |
+| [`protocol.py`](../clipstream/protocol.py) | the state machine: what a frame means, what to write next |
+| [`timer.py`](../clipstream/timer.py) | when to retransmit |
+| [`stream.py`](../clipstream/stream.py) | `Connection`, which runs it all in a thread |
+
+[Performance](performance.md) covers what the single slot means for the speed.

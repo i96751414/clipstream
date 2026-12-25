@@ -1,0 +1,51 @@
+# Performance
+
+The clipboard holds exactly one value, and every write replaces it. So there is never more than one
+frame on its way, and a sliding window is impossible:
+
+> throughput ≈ data per frame / round trip
+
+clipstream can't shorten the round trip of your clipboard, so it does the rest:
+
+1. **Big frames.** Fewer round trips. `--mtu` defaults to 256 KiB.
+2. **Compression.** More useful bytes per frame, with zlib, and only kept where it shrinks the data.
+   The MTU limits the *compressed* size: a segment takes in data until its frame is full (at most
+   4 MiB of input), and is prepared while the previous one awaits its acknowledgement.
+3. **Cheap polling.** Windows and macOS have a change counter (`GetClipboardSequenceNumber()`,
+   `NSPasteboard.changeCount`). It lets a peer notice that nothing has changed without reading the
+   clipboard, so it can look every 5 ms, or as often as Windows' timers allow, which may be every
+   15 ms. On Linux it has to read the content, and does so every 30 ms.
+
+## Measurements
+
+These are for Linux and **modelled**: one shared slot where every clipboard read or write takes a
+fixed time.
+
+| data | frame size | 50 ms per op | 100 ms per op |
+|---|---|---:|---:|
+| incompressible | 256 KiB (default) | ~1.1 MiB/s | ~0.6 MiB/s |
+| | 1024 KiB (`--mtu 1024`) | ~3.2 MiB/s | ~2.2 MiB/s |
+| source code | 256 KiB (default) | ~3.8 MiB/s | ~2.1 MiB/s |
+| | 1024 KiB (`--mtu 1024`) | ~12 MiB/s | ~6.2 MiB/s |
+
+With polling every 5 ms, as on Windows and macOS, it is about 10% more on average. How the polling of
+both ends falls into step makes single figures up to 20% higher or lower.
+
+They were measured by `python benchmarks/run.py --scale 4`, with `--mtu 1024` and `--op 100` for the
+other rows and columns, on 8 MiB of random data and 16 MiB of source code. Smaller transfers are
+somewhat slower. Connecting and closing are not included; they add about 2 s to each transfer.
+
+## Choosing `--mtu`
+
+The model charges the same time for any frame size. A real clipboard takes longer for a larger one,
+and may refuse it, so expect less than this from a large `--mtu` and try it on your link first.
+
+The text on the clipboard is a third larger than the MTU. If your link has a limit:
+
+| the link takes | use at most |
+|---|---|
+| 1 MiB of text, as RDP between `xrdp` and FreeRDP | `--mtu 700` |
+| about 100 KB, as Windows Cloud Clipboard | `--mtu 70` |
+
+If the data is compressed already, such as videos or zip files, `--no-compress` saves the CPU time
+of trying.
