@@ -99,6 +99,23 @@ def check_transfer(data):
     print(f"sent {len(data)} bytes in {took:.1f} s, with connecting and closing")
 
 
+def check_bootstrap(data=b"data"):
+    """Paste clipstream into a file, and receive with that."""
+    with tempfile.TemporaryDirectory(prefix="clipstream_real_") as tmp:
+        clip, src = os.path.join(tmp, "clip.py"), os.path.join(tmp, "data.bin")
+        subprocess.run([*CLI, "bootstrap"], cwd=ROOT, check=True, timeout=30)
+        with open(clip, "w", encoding="utf-8") as fh:
+            fh.write(get_backend().read())
+        with open(src, "wb") as fh:
+            fh.write(data)
+        with tempfile.TemporaryFile() as log, running(log) as start:
+            start(sys.executable, clip, "recv", "--dest", os.path.join(tmp, "out"))
+            start(*CLI, "send", src)
+        with open(os.path.join(tmp, "out", "data.bin"), "rb") as fh:
+            assert fh.read() == data
+    print("received with a pasted copy of clipstream")
+
+
 def check_pipe(count=30):
     """Lines there and back, one at a time."""
     echo = [sys.executable, "-u", "-c",
@@ -128,4 +145,5 @@ if __name__ == "__main__":
     check_transfer(b"small")
     check_transfer(random.Random(1).randbytes(8 * 1024 * 1024))
     check_pipe()
+    check_bootstrap()
     print("ok")

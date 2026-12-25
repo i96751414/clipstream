@@ -21,20 +21,27 @@ Both ends must run the same protocol version, so use the same version of clipstr
 
 ### Getting it onto a machine without a network
 
-clipstream is small enough to go through the clipboard by hand. In a clone of the repository, turn
-it into about 40 KB of text:
+clipstream is small enough to go through the clipboard by hand, as a single Python file:
+
+1. Run `clipstream bootstrap`. It copies about 50 KB of text.
+2. On the other machine, paste that into a new file in a text editor. Any name will do, for example
+   `clip.py`.
+3. Run it with Python. It takes the same arguments as `clipstream`:
 
 ```bash
-git archive --format=tar.gz HEAD clipstream | base64 > clipstream.b64
+python clip.py recv --dest ./incoming
 ```
 
-Copy the contents of that file, paste them into a text editor on the other machine, and save them
-as `clipstream.b64` there too. Then unpack it in the same folder:
+Paste before you start a transfer, which replaces what is on the clipboard. A copy that is damaged
+or cut short refuses to run. If the text doesn't arrive at all, the link has a lower size limit, and
+transfers will need a [smaller `--mtu`](troubleshooting.md#it-connects-but-no-data-arrives) too.
 
-```bash
-python -c "import base64, io, tarfile; tarfile.open(fileobj=io.BytesIO(base64.b64decode(open('clipstream.b64').read()))).extractall(filter='data')"
-python -m clipstream --help
-```
+The file is made from the clipstream you run, so both sides have the same version. It installs
+nothing: each time it runs, it unpacks itself into a temporary folder, and removes that at the end
+unless it is killed.
+
+`clipstream bootstrap --print > clip.py` writes the file directly, without the clipboard.
+Not in Windows PowerShell 5, whose `>` writes UTF-16, which Python can't run: use `cmd` there.
 
 ## Sending files and folders
 
@@ -74,6 +81,7 @@ These work with `send`, `recv` and [`pipe`](pipe.md), unless noted:
 | `--dest DIR` | `.` | where to put what arrives (`recv` only) |
 | `--role active\|passive` | sender=active | override who opens the connection (`send` and `recv`) |
 | `--listen` | off | wait for the other side (`pipe` only) |
+| `--print` | off | write to standard output instead of the clipboard (`bootstrap` only, which takes no other option) |
 
 The environment variable `CLIPSTREAM_PASSWORD` also sets the password.
 
@@ -81,7 +89,7 @@ The environment variable `CLIPSTREAM_PASSWORD` also sets the password.
 
 | status | meaning |
 |---|---|
-| 0 | the data has been delivered |
+| 0 | the data has been delivered; for `bootstrap`, copied |
 | 1 | an error, or `recv` left out unsafe entries |
 | 2 | wrong options |
 | 130 | interrupted, by Ctrl+C or a signal |

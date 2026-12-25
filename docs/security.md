@@ -41,6 +41,13 @@ also after decompression. Tar entries go through Python's `data` filter, which r
 would write outside the destination. But without a password, whoever can write to the clipboard can
 be the sender: look at what you received before you run it.
 
+## A pasted clipstream
+
+`clipstream bootstrap` puts a program on the clipboard, and you run what you paste. The checksum in it
+only detects damage: whoever can change the clipboard can change both. If you don't trust everything
+that can write to it, compare the file by other means with what `clipstream bootstrap --print`
+writes on the machine it came from, or get clipstream another way.
+
 ## Policy
 
 Getting files past a locked-down RDP or Citrix clipboard may violate that system's policy. Make sure

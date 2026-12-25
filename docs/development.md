@@ -47,7 +47,7 @@ Dependencies point inwards, from the edges to the core. `tests/test_architecture
 
 ```mermaid
 flowchart LR
-    cli --> transfer & pipe & clipboard & console
+    cli --> transfer & pipe & clipboard & console & bootstrap
     transfer & pipe --> stream
     stream --> frame & secure & transport
     clipboard --> transport

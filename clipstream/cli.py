@@ -12,8 +12,10 @@ import socket
 import stat
 import sys
 import tarfile
+import time
 import warnings
 
+from . import bootstrap
 from .clipboard import Backend, ClipboardTransport, FAST_POLL, get_backend
 from .console import ConsoleHandler
 from .pipe import pipe
@@ -21,10 +23,12 @@ from .stream import Connection, ConnectionTimeout, MAX_MTU, REWRITE_PAUSE
 from .transfer import (
     RateMeter, check_extraction_support, recv_path, send_path,
 )
+from .transport import TransportBusy
 
 log = logging.getLogger("clipstream")
 
 CONNECT_TIMEOUT = 30.0
+BUSY_TIMEOUT = 2.0  # for `bootstrap` to get hold of the clipboard
 STOP_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP")
                 if hasattr(signal, name)]  # no SIGHUP on Windows
 
@@ -126,12 +130,20 @@ def _parser() -> argparse.ArgumentParser:
                     help="wait for the other side, which must run without this "
                          "option; start this side first")
     _add_common(pp)
+
+    pb = sub.add_parser("bootstrap", help="copy clipstream itself, as a single file to "
+                                          "paste on the other machine")
+    pb.add_argument("--print", action="store_true",
+                    help="write the file to stdout, and leave the clipboard alone")
+    pb.set_defaults(debug=False)
     return ap
 
 
 def main(argv=None):
     args = _parser().parse_args(argv)
     _show_messages(args.debug)
+    if args.cmd == "bootstrap":
+        return _bootstrap(to_stdout=args.print)
 
     sending, piping = args.cmd == "send", args.cmd == "pipe"
     if piping:
@@ -187,6 +199,38 @@ def main(argv=None):
             log.warning("  %s", why)
         return 1
     return 0
+
+
+def _bootstrap(to_stdout: bool) -> int:
+    try:
+        text = bootstrap.script()
+        if to_stdout:
+            if sys.stdout is None:
+                raise RuntimeError("standard output must be open")
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            return 0
+        _copy(get_backend(), text)
+    except KeyboardInterrupt:
+        log.error("interrupted")
+        return 130
+    except (RuntimeError, OSError) as e:
+        log.error("error: %s", e)
+        return 1
+    log.info("copied %d KB of text; on the other machine, paste it into a new file, "
+             "such as clip.py, and run: python clip.py --help", len(text) // 1000)
+    return 0
+
+
+def _copy(backend: Backend, text: str):
+    give_up = time.monotonic() + BUSY_TIMEOUT
+    while True:
+        try:
+            return backend.write(text)
+        except TransportBusy:
+            if time.monotonic() > give_up:
+                raise
+            time.sleep(0.05)
 
 
 def _show_messages(debug: bool):
