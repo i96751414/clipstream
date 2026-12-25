@@ -200,9 +200,11 @@ clipboard can read the data.
   **modelled clipboards**: lost frames, noise, slow access, two clipboards with
   a sync delay, leftovers from earlier runs, busy or hung clipboards, dead
   peers. `test_cli.py` runs two real CLI processes over a file-backed clipboard.
-* Wayland (`wl-clipboard`) was checked end to end on Linux. The **Windows back
-  end is only tested against a stand-in API**, and X11, macOS and real
-  RDP/VNC/VM links are untested: smoke-test yours with a small file first.
+* CI also runs `tests/real_clipboard.py`, which sends files and connects programs over
+  the **real clipboard** of macOS and Windows, on one machine. Wayland (`wl-clipboard`)
+  was checked by hand.
+* X11 and real RDP/VNC/VM links are **untested**: smoke-test yours with a small file
+  first.
 
 ```bash
 python tests/run_all.py        # everything, ~10 s

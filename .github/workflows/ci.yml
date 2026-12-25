@@ -31,7 +31,7 @@ jobs:
           - { os: ubuntu-latest, python: "3.11" }
           - { os: ubuntu-latest, python: "3.14" }
           - { os: windows-latest, python: "3.14" }
-          # The suite has never run on macOS. Drop `experimental` once it passes.
+          # Passes, but often waits in vain for a machine, which counts as a failure.
           - { os: macos-latest, python: "3.14", experimental: true }
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental || false }}
@@ -42,3 +42,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python tests/run_all.py
+      # Linux has no clipboard there. The others have one that nobody uses.
+      - if: runner.os != 'Linux'
+        run: python tests/real_clipboard.py --overwrite-my-clipboard

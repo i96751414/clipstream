@@ -18,9 +18,9 @@ python3 benchmarks/run.py --against origin/main  # speed against a commit
 Tests use a small runner in `tests/_util.py`, not pytest: a `test_*.py` file ends with
 `main(globals())` and is picked up by `run_all.py`.
 
-**Never run `python -m clipstream`, `wl-copy`, `xclip` and the like without asking.** They
-overwrite the user's real clipboard. Use the models in `tests/_util.py`, or
-`tests/_file_clipboard_cli.py` for the real CLI.
+**Never run `python -m clipstream`, `tests/real_clipboard.py`, `wl-copy`, `xclip` and the
+like without asking.** They overwrite the user's real clipboard. Use the models in
+`tests/_util.py`, or `tests/_file_clipboard_cli.py` for the real CLI.
 
 ## Architecture
 
@@ -97,5 +97,5 @@ Do not make code harder to read for a gain the benchmark cannot show.
 - `run_all.py`, `ruff check` and `mypy` pass. A bug fix comes with a test that failed before.
 - Changes to anything but `cli`: benchmarked, no regression.
 - README updated if behaviour, flags, limits or quoted figures changed.
-- Say what was not verified. The Windows back end is only tested against a stand-in API;
-  X11, macOS and real RDP/VM links are untested.
+- Say what was not verified. CI runs `tests/real_clipboard.py` on macOS and Windows, on
+  one machine; X11 and real RDP/VM links are untested.
