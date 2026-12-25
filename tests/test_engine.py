@@ -2,7 +2,9 @@
 from _util import FAST, Slot, main
 
 from clipstream.buffers import ReceiveBuffer, SendBuffer
-from clipstream.frame import F_ACK, F_DATA, F_FIN, F_HOLD, F_RST, F_SYN, Frame
+from clipstream.frame import (
+    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame,
+)
 from clipstream.protocol import Due, Protocol, State
 from clipstream.stream import Connection
 from clipstream.timer import RetransmitTimer
@@ -12,7 +14,7 @@ from clipstream.transport import SharedSlot
 def _protocol(active, timeout):
     return Protocol(active, SendBuffer(100, 1000, 2000, max_delay=0.01),
                     ReceiveBuffer(50), RetransmitTimer(timeout, 8.0, 0.01),
-                    idle_timeout=60, linger=1.0)
+                    idle_timeout=60, linger=1.0, io_timeout=15)
 
 
 def _tell(src, dst, now, due=Due.NOW):
@@ -175,6 +177,46 @@ def test_full_receiver_pauses_the_sender():
     assert b.data_read()
     _tell(b, a, 2.3)
     assert a.next_raw(False, 2.4) is None and a.send.current is not None
+
+
+def test_request_from_another_peer():
+    """It only ends the connection if our peer no longer answers."""
+    a, b = _connected()
+    syn = Frame(flags=F_SYN, session=99 << 32, tx=1)
+    b.on_frame(syn, None, 5.0)
+    assert _tell(b, a, 5.0).flags & F_PING
+    _tell(a, b, 5.5)
+    assert b.check_alive(50.0) and b.frame_due(5.6, False) == Due.NOTHING
+
+    _queue(a, b"x", 48.0)
+    _tell(a, b, 49.0)
+    b.on_frame(syn, None, 50.0)                       # and now it is gone
+    b.frame_written(b.build_frame(Due.NOW, 50.0), True, 50.0)
+    b.on_frame(syn, None, 54.0)                       # repeating it gains no time
+    assert b.check_alive(80.9) and not b.check_alive(81.1)
+    assert "restarted" in b.error and b.rst_reason    # in case it was only slow
+
+
+def test_peer_gets_the_time_to_answer_after_another_ones_request():
+    a, b = _connected()
+    for now in range(2, 12):                          # b measures short round trips
+        _queue(b, b"x", now - 1)
+        _tell(b, a, now)
+        _tell(a, b, now + 0.01)
+    assert b.timer.timeout() < 0.5
+    _queue(b, b"y", 20.0)
+    for now in (20, 21, 22, 24, 28):                  # b's repeats get rare
+        b.frame_written(b.build_frame(Due.REPEAT, now), True, now)
+    assert b.frame_due(29.0, False) == Due.NOTHING
+    b.on_frame(Frame(flags=F_SYN, session=99 << 32, tx=1), None, 29.0)
+    for now in range(29, 39):                         # our clipboard is busy
+        assert b.check_alive(now) and b.frame_due(now, False) == Due.NOW
+        b.frame_written(b.build_frame(Due.NOW, now), False, now)
+    b.frame_written(b.build_frame(Due.NOW, 39.0), True, 39.0)
+    assert b.frame_due(40.0, False) == Due.REPEAT     # soon again
+    assert b.check_alive(39.0 + 15)                   # and now theirs
+    _tell(a, b, 54.5, a.frame_due(54.5, False))
+    assert b.check_alive(80.0) and b.error is None
 
 
 def test_silent_peer_and_reset():

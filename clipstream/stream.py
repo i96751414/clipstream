@@ -100,7 +100,7 @@ class Connection:
         self._recv = ReceiveBuffer(recv_buffer)
         self._protocol = Protocol(active, self._send, self._recv,
                                   RetransmitTimer(rtx_base, rtx_cap, poll),
-                                  idle_timeout, linger)
+                                  idle_timeout, linger, io_timeout)
         self._link = FrameLink(transport, self._protocol.role, cipher, io_timeout)
 
         self._lock = threading.RLock()

@@ -75,9 +75,11 @@ add about 2 s to each transfer.
   that sent the last ACK lingers about a second in case it got
   lost, or up to 5 s if the other keeps retrying.
 * **Failures**: errors and Ctrl+C are reported to the other side with a reason
-  (RST). A peer that vanishes is noticed after `--idle-timeout`; idle
-  connections are probed so they aren't mistaken for dead ones. A busy
-  clipboard is retried for 15 s before giving up.
+  (RST). A connection request from anyone else only ends a connection if its peer
+  then stays silent for about 20 s, or longer on a slow link: it has probably
+  restarted. A peer that vanishes is noticed after `--idle-timeout`; idle connections
+  are probed so they aren't mistaken for dead ones. A busy clipboard is retried for
+  15 s before giving up.
 * **Flow control**: a receiver with 8 MiB of unread data asks the sender to
   pause.
 

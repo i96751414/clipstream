@@ -321,13 +321,29 @@ def test_with_blocks_close_cleanly():
 
 def test_restarted_peer_detected():
     s = SharedSlot()
-    a, b = connect(Slot(s), Slot(s))
+    a, b = connect(Slot(s), Slot(s), io_timeout=0.5)
     _kill(a)
     a2 = Connection(Slot(s), active=True, **FAST)
     a2.start()
     e = raises(ConnectionError, b.recv, timeout=3)
     assert "restarted" in str(e)
     a2.abort()
+
+
+def test_second_sender_does_not_break_a_connection():
+    s = SharedSlot()
+    a, b = connect(Slot(s), Slot(s), mtu=1024)
+    rival = Connection(Slot(s), active=True, **FAST)
+    rival.start()
+    data = rand_bytes(100_000)
+    t = threading.Thread(target=lambda: (a.send(data), a.close()), daemon=True)
+    t.start()
+    assert b.recv_exact(len(data), timeout=15) == data
+    time.sleep(1)                          # an idle connection must survive too
+    assert b.recv(timeout=5) == b""
+    t.join(5)
+    assert not t.is_alive()
+    rival.abort(); a.abort(); b.abort()
 
 
 def test_last_ack_lost_still_closes():
