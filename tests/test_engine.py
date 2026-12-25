@@ -1,4 +1,6 @@
 """The engine's parts on their own: no threads, no sleeping."""
+import random
+
 from _util import FAST, Slot, main
 
 from clipstream.buffers import ReceiveBuffer, SendBuffer
@@ -261,6 +263,196 @@ def test_ack_waits_only_for_an_app_that_answers_at_once():
     assert b.reply_wait(now + 1) > 0
     b.send.add(memoryview(b"!"), now + 1)
     assert not b.reply_wait(now + 1)                 # nothing to wait for
+
+
+class RdpEnd:
+    """One end of a modelled RDP session, in virtual time. A text gets here as soon as it
+    is written, plus ``delay``, but is only fetched when read, which takes 80 ms. If it is
+    replaced meanwhile, a read by an end that ``hangs`` is given up after 5 s."""
+
+    def __init__(self, active, hangs=False, delay=0.04):
+        self.p, self.hangs, self.delay = _protocol(active, 1.0), hangs, delay
+        self.coming, self.text, self.fetching = [], None, None
+        self.now, self.busy, self.hung = 1.0, 0.0, 0
+
+    def step(self, now, peer, lost=lambda: False):
+        self.now = now
+        while self.coming and self.coming[0][0] <= now:
+            self.text = self.coming.pop(0)[1]
+        if now < self.busy:
+            return
+        p = self.p
+        if self.fetching is None and self.text is not None:
+            self.fetching, self.busy = self.text, now + 0.08
+            return
+        if self.fetching is not None:
+            if self.fetching is not self.text and self.hangs:
+                self.fetching, self.busy = None, now + 5.0
+                self.hung += 1
+                return
+            f, self.text, self.fetching = self.text, None, None
+            p.on_frame(f, f.payload if p.wants_data(f) else None, now)
+            if p.reply_wait(now):
+                self.busy = now + p.reply_wait(now)
+                return
+        raw = p.next_raw(False, now)
+        if raw:
+            p.add_segment(len(raw), raw, F_DATA)
+        due = p.frame_due(now, False)
+        if due != Due.NOTHING:
+            f = p.build_frame(due, now)
+            p.frame_written(f, True, now)
+            if not lost():
+                peer.coming.append((now + self.delay, f))
+
+
+def _requests(a, b, n, after, lost=lambda: False):
+    """a sends a byte ``n`` times, and b's app answers ``after`` s after it got it. -> how
+    long each one took"""
+    now, took, asked, answer_at = a.now, [], None, None
+    while len(took) < n:
+        now += 0.002
+        assert now < 2000, took
+        if asked is None and a.p.state == State.ESTABLISHED:
+            asked = now
+            a.p.send.add(memoryview(b"?"), now)
+            a.p.data_queued(now)
+        if b.p.recv.take(None):
+            answer_at = now + after
+        if answer_at is not None and now >= answer_at:
+            answer_at = None
+            b.p.send.add(memoryview(b"!"), now)
+            b.p.data_queued(now)
+        a.step(now, b, lost)
+        b.step(now, a, lost)
+        if a.p.recv.take(None):
+            took.append(now - asked)
+            asked = None
+    return took
+
+
+def test_quick_second_frame_that_hangs_the_reader():
+    for after in (0.02, 0.035, 0.05, 0.07):
+        a, b = RdpEnd(True, hangs=True), RdpEnd(False)
+        took = _requests(a, b, 30, after)
+        assert a.hung == 1, (after, a.hung)
+        assert max(took[5:]) < 0.6, took
+    a, b = RdpEnd(True, hangs=True), RdpEnd(False)
+    _requests(a, b, 30, 0.0)
+    assert a.hung == 0                    # the ACK and the answer share a frame
+    a, b = RdpEnd(True), RdpEnd(False)
+    _requests(a, b, 5, 0.03)
+    a.hangs = True
+    _requests(a, b, 30, 0.03)
+    assert a.hung == 2                    # the first one may have been an accident
+
+
+def test_healthy_links_rarely_make_us_wait():
+    for delay, loss, n in ((0.04, 0.05, 200), (0.2, 0.03, 200), (1.6, 0.0, 30)):
+        learned = 0
+        for seed in range(10):
+            random.seed(seed)
+            a, b = RdpEnd(True, delay=delay), RdpEnd(False, delay=delay)
+            _requests(a, b, n, 0.03, lost=lambda: random.random() < loss)
+            learned += a.p._pause > 0 or b.p._pause > 0
+        assert learned <= (loss > 0), (delay, learned)
+
+
+def test_what_waits_between_frames():
+    a, b = _connected()
+    b._pause, now = 0.1, 10.0
+
+    def ack_a_request():
+        nonlocal now
+        now += 10.0
+        _queue(a, b"?", now - 1)
+        _tell(a, b, now)
+        b.timer.srtt = 0.1
+        _tell(b, a, now + 0.02)
+
+    # More data can come until then.
+    ack_a_request()
+    b.send.add(memoryview(b"1"), now + 0.03)
+    assert b.next_raw(False, now + 0.09) is None
+    b.send.add(memoryview(b"2"), now + 0.1)
+    assert b.next_raw(False, now + 0.13) == b"12"
+    b.add_segment(2, b"12", F_DATA)
+    _tell(b, a, now + 0.13)
+    _tell(a, b, now + 0.14)
+
+    # Other news waits too, but not after a frame that the peer has
+    ack_a_request()
+    b._owe_now = True
+    assert b.frame_due(now + 0.09, False) == Due.NOTHING
+    assert b.frame_due(now + 0.13, False) == Due.NOW
+    _queue(a, b"?", now - 1)
+    _tell(a, b, now + 0.05)
+    _tell(b, a, now + 0.06)
+
+    # written after it had read ours, or if somebody has replaced our frame.
+    ack_a_request()
+    _queue(a, b"?", now - 1)
+    f = a.build_frame(Due.NOW, now + 0.05)
+    f.echo -= 1                                     # it crossed ours
+    b.on_frame(f, f.payload, now + 0.05)
+    assert b.frame_due(now + 0.06, False) == Due.NOTHING
+    b.send.add(memoryview(b"3"), now + 0.13)
+    b.add_segment(1, b.next_raw(False, now + 0.13), F_DATA)
+    f = b.build_frame(Due.NOW, now + 0.13)
+    b.frame_written(f, True, now + 0.13)
+    assert b.frame_due(now + 0.14, True) == Due.NOW
+
+    # Preparing the next segment never waits.
+    b.send.add(memoryview(bytes(1000)), now + 0.14)
+    assert b.next_raw(True, now + 0.14) == bytes(1000)
+
+
+def test_what_counts_as_stuck():
+    def pause(second=b"!", clobbered=False, silent=5.0, crossing=False, again=False,
+              busy=False, srtt=0.1, before=0.0, prompt=0):
+        """... after a second frame, written soon after the first"""
+        a, b = _connected()
+
+        def write(now, clobbered=False, ok=True):
+            b._owe_now = True
+            assert b.frame_due(now, clobbered) == Due.NOW
+            b.frame_written(b.build_frame(Due.NOW, now), ok, now)
+
+        def read(tx, now):
+            """b hears from a peer that has read its frame ``tx``"""
+            b.on_frame(Frame(flags=F_ACK, session=a.session, tx=90 + tx, echo=tx, ack=1),
+                       None, now)
+
+        _queue(a, b"?", 9.0)
+        _tell(a, b, 10.0)
+        b.timer.srtt = srtt
+        write(10.02)
+        if second:
+            _queue(b, second, 9.0)
+        b._pause, b._prompt = before, prompt
+        write(10.05 + before, clobbered, ok=not busy)
+        hasty = b._tx
+        if crossing:
+            read(hasty - 1, 10.06)
+        if again or busy:
+            write(13.0)
+        if again:
+            write(13.05)
+        read(b._tx, 10.05 + before + silent)
+        return b._pause
+
+    assert pause() == 0.05
+    assert pause(before=0.05) == 0.1    # that wasn't enough
+    assert pause(before=0.05, srtt=0.09) == 0.09
+    assert pause(silent=2.0) == 0
+    assert pause(srtt=1.3) == 0         # nothing unusual then
+    assert pause(prompt=3) == 0         # it usually works
+    assert pause(prompt=2) == 0.05
+    assert pause(second=b"") == 0       # the peer had nothing to answer
+    assert pause(clobbered=True) == 0   # the first one wasn't there any more
+    assert pause(busy=True) == 0        # it wasn't written until much later
+    assert pause(crossing=True) == 0.05  # what came was written before it got stuck
+    assert pause(again=True) == 0.05    # it counts from the first such frame
 
 
 def test_unanswered_frame_is_repeated_with_backoff():
