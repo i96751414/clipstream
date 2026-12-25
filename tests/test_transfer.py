@@ -1,3 +1,4 @@
+import gc
 import os
 import random
 import sys
@@ -134,6 +135,55 @@ def test_sender_failure_reaches_receiver():
     res, _ = _transfer("/no/such/path", tempfile.mkdtemp(prefix="cs_dst_"))
     assert isinstance(res["send"], FileNotFoundError), res
     assert isinstance(res["recv"], ConnectionError), res
+
+
+def test_failure_is_not_held_up_by_a_stalled_peer():
+    """Closing the archive after an error must not wait for room to send."""
+    class Stalled:
+        bytes_acked = 0
+        reason = None
+
+        def __init__(self, room):
+            self.room = room         # blocks taken before it is full
+
+        def send(self, data):
+            self.room -= 1
+            assert self.room >= -1, "tried to send more after the failure"
+            if self.room < 0:        # Ctrl+C while waiting for room
+                raise KeyboardInterrupt
+
+        def abort(self, reason):
+            self.reason = reason
+
+    # Many sizes, as it matters which call writes the block: adding the file,
+    # ending the archive or closing it.
+    for size in range(10240, 20480, 512):
+        path = os.path.join(_tree(a=bytes(size)), "a")
+        for room in (0, 1):
+            conn = Stalled(room)
+            raises(KeyboardInterrupt, send_path, conn, path)
+            assert conn.reason == "interrupted"
+
+            def broken_progress(n, conn=conn):
+                if not conn.room:
+                    raise KeyboardInterrupt
+            conn.room, conn.reason = room + 1, None
+            raises(KeyboardInterrupt, send_path, conn, path, progress=broken_progress)
+            assert conn.reason == "interrupted" and conn.room == 0
+
+    # The error may also come from elsewhere, with part of a block still buffered.
+    def broken(tar, *a, **k):
+        tar.fileobj.write(b"part of an entry")
+        raise OSError("disk read error")
+    for method in ("addfile", "close"):
+        conn, real = Stalled(1), getattr(tarfile.TarFile, method)
+        setattr(tarfile.TarFile, method, broken)
+        try:
+            raises(OSError, send_path, conn, _tree(a=b"x"))
+        finally:
+            setattr(tarfile.TarFile, method, real)
+        gc.collect()
+        assert conn.reason == "disk read error" and conn.room == 1, (method, conn.room)
 
 
 def test_unsafe_entries():
