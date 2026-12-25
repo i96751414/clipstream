@@ -98,7 +98,9 @@ python -m clipstream send ./a_whole_folder
 ```
 
 Both a file and a directory tree are sent as a streamed tar (no temp copy;
-extraction uses the tar `data` filter to block path traversal). Entries that
+extraction uses the tar `data` filter to block path traversal). If the path to send
+is a symlink, what it points to is sent, under the link's name; symlinks inside a
+folder are sent as links. Entries that
 filter rejects, such as absolute symlinks in a Python venv, are left out and
 listed, and `recv` then exits with status 1.
 

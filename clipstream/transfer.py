@@ -79,6 +79,9 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
               arcname: Optional[str] = None):
     """Send a file or directory over an established connection.
 
+    If ``path`` is a symlink, what it points to is sent, under the link's name.
+    Links inside a directory are sent as links.
+
     Returns the number of bytes sent once the receiver has *extracted*
     everything (it closes its side only then); raises if that isn't confirmed.
     ``progress`` gets the bytes acknowledged by the peer, not merely queued. On
@@ -86,6 +89,8 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
     try:
         path = os.path.abspath(path)
         arcname = arcname or os.path.basename(path.rstrip(os.sep))
+        if os.path.islink(path):
+            path = os.path.realpath(path)
         writer = _ConnWriter(conn, progress)
         # 'w|' = streaming write; blocksize kept modest so data flows steadily.
         # (Streaming modes only need write(); the type stubs ask for a whole file.)
