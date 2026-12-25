@@ -14,7 +14,7 @@ import sys
 import tarfile
 import warnings
 
-from .clipboard import Backend, ClipboardTransport, WindowsBackend, get_backend
+from .clipboard import Backend, ClipboardTransport, FAST_POLL, get_backend
 from .console import ConsoleHandler
 from .pipe import pipe
 from .stream import Connection, ConnectionTimeout, MAX_MTU, REWRITE_PAUSE
@@ -84,7 +84,7 @@ def _add_common(p):
                         "the clipboard text is a third larger (default 256)")
     p.add_argument("--poll", type=_positive, metavar="S",
                    help="clipboard poll interval in seconds (default "
-                        f"{WindowsBackend.poll:g} on Windows, else {Backend.poll:g})")
+                        f"{FAST_POLL:g} on Windows and macOS, else {Backend.poll:g})")
     p.add_argument("--idle-timeout", type=_positive, default=60.0, metavar="S",
                    help="give up when the peer is silent this long (default 60)")
     p.add_argument("--rewrite-pause", type=_not_negative, default=REWRITE_PAUSE, metavar="S",

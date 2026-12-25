@@ -1,10 +1,10 @@
 """Cross-platform clipboard access: the back ends behind a real `Transport`.
 
-On Windows ``token()`` is ``GetClipboardSequenceNumber()``, which lets the
+On Windows and macOS ``token()`` is the system's change counter, which lets the
 engine skip the (potentially large) read when nothing changed — the main
-polling-latency win. Linux/macOS back ends shell out to the usual helpers and
-return ``None``. See ``transport.py`` for the contract, including which errors
-to raise.
+polling-latency win. Linux back ends return ``None``. They and the one for macOS
+shell out to the usual helpers. See ``transport.py`` for the contract, including
+which errors to raise.
 """
 
 from __future__ import annotations
@@ -14,11 +14,14 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from typing import Optional
 
 from .transport import Transport, TransportBusy, TransportError
 
 HELPER_TIMEOUT = 5.0  # seconds before a stuck clipboard helper is killed
+FAST_POLL = 0.005     # with a change counter: while nothing changes, looking is cheap
 
 
 class Backend:
@@ -41,7 +44,7 @@ class Backend:
 # --------------------------------------------------------------------------
 class WindowsBackend(Backend):
     name = "windows"
-    poll = 0.005  # while nothing changes, that only calls token(), which is cheap
+    poll = FAST_POLL
     CF_UNICODETEXT = 13
     GMEM_MOVEABLE = 0x0002
     HWND_MESSAGE = -3  # as the parent: for a window that is never shown
@@ -86,7 +89,6 @@ class WindowsBackend(Backend):
         self.k32.GlobalFree.restype = wintypes.HGLOBAL
 
     def _open(self, owner=None, tries=10):
-        import time
         for _ in range(tries):
             if self.u32.OpenClipboard(owner):
                 return True
@@ -199,10 +201,76 @@ class _CommandBackend(Backend):
             raise TransportBusy(f"{self.copy_cmd[0]} exited {p.returncode}")
 
 
+def _pasteboard_counter() -> Callable[[], Optional[int]]:
+    """-> what reads ``NSPasteboard.generalPasteboard.changeCount``. Raises OSError or
+    AttributeError if that isn't available."""
+    import ctypes
+
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+    ptr = ctypes.c_void_p
+    objc.objc_getClass.argtypes = objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    objc.objc_getClass.restype = objc.sel_registerName.restype = ptr
+    objc.objc_autoreleasePoolPush.argtypes = []
+    objc.objc_autoreleasePoolPush.restype = ptr
+    objc.objc_autoreleasePoolPop.argtypes = [ptr]
+    objc.objc_autoreleasePoolPop.restype = None
+    # It has to be called with the signature of the method.
+    get_object = ctypes.CFUNCTYPE(ptr, ptr, ptr)(("objc_msgSend", objc))
+    get_long = ctypes.CFUNCTYPE(ctypes.c_long, ptr, ptr)(("objc_msgSend", objc))
+    pasteboard_class = objc.objc_getClass(b"NSPasteboard")
+    general = objc.sel_registerName(b"generalPasteboard")
+    change_count = objc.sel_registerName(b"changeCount")
+
+    def read() -> Optional[int]:
+        pool = objc.objc_autoreleasePoolPush()
+        try:
+            pasteboard = get_object(pasteboard_class, general)
+            return get_long(pasteboard, change_count) if pasteboard else None
+        finally:
+            objc.objc_autoreleasePoolPop(pool)
+    return read
+
+
 class MacBackend(_CommandBackend):
     name = "macos"
     copy_cmd = ["pbcopy"]
     paste_cmd = ["pbpaste"]
+    RECHECK = 0.5  # seconds after which token() changes in any case
+    NO_TEXT = 0.1  # seconds without text until we believe it
+
+    def __init__(self):
+        self._empty_since: Optional[float] = None
+        self._counter: Optional[Callable[[], Optional[int]]] = None
+        with contextlib.suppress(OSError, AttributeError):
+            self._counter = _pasteboard_counter()
+        if self.token() is not None:
+            self.poll = FAST_POLL
+
+    def read(self) -> Optional[str]:
+        text = super().read()
+        if text != "":
+            self._empty_since = None
+            return text
+        # Programs clear the pasteboard, which changes the count, and then set the text.
+        # In between, that must not pass for a frame that got lost, or we would overwrite
+        # the peer's.
+        now = time.monotonic()
+        if self._empty_since is None:
+            self._empty_since = now
+        return "" if now - self._empty_since >= self.NO_TEXT else None
+
+    def write(self, text: str) -> None:
+        super().write(text)
+        self._empty_since = None
+
+    def token(self) -> Optional[int]:
+        count = self._counter() if self._counter else None
+        if count is None:
+            return None
+        # In case a program changes the text without a new count, look at it now and then
+        # even if the count stands still.
+        return (count << 32) + int(time.monotonic() / self.RECHECK)
 
 
 class WaylandBackend(_CommandBackend):

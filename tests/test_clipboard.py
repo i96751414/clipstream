@@ -40,6 +40,52 @@ def test_command_results():
         assert not isinstance(raises(cb.TransportError, call), cb.TransportBusy)
 
 
+def test_mac_counter():
+    now, count = 100.0, 7
+    real = cb._pasteboard_counter, cb.time
+
+    class Clock:
+        @staticmethod
+        def monotonic():
+            return now
+    try:
+        cb.time = Clock
+        cb._pasteboard_counter = lambda: lambda: count
+        b = cb.MacBackend()
+        assert b.poll == 0.005
+        seen = b.token()
+        now += 0.4
+        assert b.token() == seen
+        count += 1
+        assert b.token() != seen
+        seen = b.token()
+        now += 0.2                      # in case the count can't be trusted
+        assert b.token() != seen
+
+        # The count changes a moment before the text is there.
+        held = b""
+        b._run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, held)
+        for start_over in (lambda: b.write("ours"), b.read, lambda: None):
+            assert b.read() is None
+            now += 0.09
+            assert b.read() is None
+            now += 0.02
+            assert b.read() == b.read() == ""   # an image, say
+            held = b"text"
+            start_over()
+            held = b""
+        assert b.read() == ""                   # it never saw the last text
+
+        def missing():
+            raise OSError("no such library")
+        for counter in (missing, lambda: lambda: None):  # no pasteboard: over ssh, say
+            cb._pasteboard_counter = counter
+            b = cb.MacBackend()
+            assert b.token() is None and b.poll == 0.03
+    finally:
+        cb._pasteboard_counter, cb.time = real
+
+
 def test_xclip_is_asked_for_the_formats():
     b, calls = cb.XclipBackend(), []
 
