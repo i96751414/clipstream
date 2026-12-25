@@ -15,7 +15,10 @@ description: Measure whether a change makes clipstream faster or slower, against
    It takes under a minute and never touches the real clipboard. Exit status 1 means a
    metric got worse than its threshold.
 3. **Confirm surprises.** Repeat any `WORSE`, and any gain you want to claim, with
-   `--rounds 7`. If the two runs disagree, it is noise: say so.
+   `--rounds 7`. If the two runs disagree, it is noise: say so. If only `/poll` rows
+   moved, with as many writes as before, the polling of the two ends may just have got in
+   step, and more rounds won't tell. Use `--jitter 20 --scale 2 --rounds 15` for those.
+   That is noisy: with fewer rounds, equal versions often differ by more than the limit.
 4. **Explain the result** through the operation counts. `reads` and `writes` are what a
    real clipboard charges for; a speed change without a change in either comes from
    waiting or CPU.
