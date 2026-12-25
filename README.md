@@ -211,6 +211,11 @@ python benchmarks/run.py --against origin/main  # is my change slower?
   convenience/escape-hatch channel, not a fast pipe.
 * It will **clash with normal copy/paste** while running (it owns the
   clipboard); it resyncs afterward, but don't Ctrl+C mid-transfer.
+* **Clipboard managers** see every frame as a new entry: about 400 of 350 KB, plus
+  as many small ones, for 100 MiB of incompressible data. That can push out your own
+  history and leave the data in it, on both machines. Pause them during a transfer,
+  or clear their history afterwards, and use `--password` for
+  anything sensitive.
 * Windows Cloud Clipboard caps synced text (~100 KB) — use `--mtu 70` if you rely on cloud sync rather than a direct RDP/VM channel.
 * Getting files past a locked-down RDP/Citrix clipboard may violate that
   system's policy — make sure you're allowed to.
