@@ -339,7 +339,7 @@ class Protocol:
     def build_rst(self) -> Frame:
         self._tx += 1
         return self._frame(F_RST | F_ACK, 0,
-                           (self.rst_reason or "").encode("utf-8")[:500])
+                           (self.rst_reason or "").encode("utf-8", "replace")[:500])
 
     def _frame(self, flags: int, seq: int, payload: bytes) -> Frame:
         return Frame(flags=flags, src=self.role, session=self.session, seq=seq,

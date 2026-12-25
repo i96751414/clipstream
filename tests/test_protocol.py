@@ -289,6 +289,13 @@ def test_abort_reaches_peer_with_reason():
     assert "disk? full" in str(e)
 
 
+def test_abort_reason_that_utf8_cannot_express():
+    a, b = pair()
+    a.abort("bad name: \udce9")
+    e = raises(ConnectionError, b.recv, timeout=2)
+    assert "reset by peer: bad name: ?" in str(e)
+
+
 def test_exception_in_with_block_is_not_eof():
     a, b = pair()
     try:
