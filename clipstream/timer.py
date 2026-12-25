@@ -6,6 +6,9 @@ import random
 from typing import Optional
 
 
+PROMPT = 0.3, 0.7            # least and longest first wait if the peer lingers for 1 s
+
+
 class RetransmitTimer:
     """``base``: timeout until a round trip has been measured; ``cap``: upper
     bound for the backed-off timeout; ``poll``: clipboard poll interval."""
@@ -43,13 +46,20 @@ class RetransmitTimer:
     def reset_backoff(self):
         self._backoff = 1.0
 
-    def frame_sent(self, tx: int, now: float):
-        """Frame number ``tx`` has been written: restart the timer."""
+    def frame_sent(self, tx: int, now: float, prompt: bool = False):
+        """Frame number ``tx`` has been written: restart the timer. ``prompt`` if the
+        peer will not wait for long: then leave no margin for unsteady round trips."""
         self._wrote_at = now
         self._sent_at[tx] = now
         self._sent_at.pop(tx - 64, None)
         rto = self.timeout()
         wait = min(rto * self._backoff, max(rto, self._cap))
+        if prompt:
+            # Still back off: the round trip may have become longer than we know, and
+            # each copy may replace one that is on its way.
+            shortest, longest = PROMPT
+            first = min(max(1.5 * (self.srtt or 0.0), shortest), longest)
+            wait = min(wait, first * self._backoff)
         # Jitter, so two waiting peers don't keep colliding.
         self._deadline = now + wait * random.uniform(1.0, 1.3)
 

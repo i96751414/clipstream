@@ -19,6 +19,7 @@ from .frame import (
 from .timer import RetransmitTimer
 
 ANSWER_TIMEOUT = 30.0        # stop repeating a SYN-ACK nobody answers after this
+SMALL = 4096                 # payload of a frame that arrives about as fast as an ACK
 HOLD_PROBE = 2.0             # probe a full peer after this long without news
 REPLACED = 16                # timeouts, after ``io_timeout``, that a peer which may have
                              # restarted has to answer our probe
@@ -142,7 +143,9 @@ class Protocol:
 
     def frame_written(self, f: Frame, ok: bool, now: float):
         if ok:
-            self.timer.frame_sent(f.tx, now)
+            # Once the peer has ended its stream, it only waits a moment for a repeat of
+            # our FIN, and it can't know our timeout. See linger_time().
+            self.timer.frame_sent(f.tx, now, prompt=bool(f.flags & F_FIN) and self.recv.eof)
             if self._rival and self._probed_at is None:
                 self._probed_at = now
         else:
@@ -287,7 +290,10 @@ class Protocol:
         return self.send.next_raw(ahead, now)
 
     def add_segment(self, used: int, payload: bytes, flags: int):
-        if self.send.add_segment(used, payload, flags):
+        # If the peer's stream has ended, it soon stops listening. Until then our FIN may
+        # have to be repeated, and a big frame could just be taking long to arrive.
+        fin_apart = self.recv.eof and len(payload) > SMALL
+        if self.send.add_segment(used, payload, flags, fin_apart):
             self._fin_after_eof = self.recv.eof
 
     def frame_due(self, now: float, clobbered: bool) -> Due:

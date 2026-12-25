@@ -83,11 +83,13 @@ class SendBuffer:
             return None
         return bytes(self._pending[:self._raw_max])
 
-    def add_segment(self, used: int, payload: bytes, flags: int) -> bool:
+    def add_segment(self, used: int, payload: bytes, flags: int,
+                    fin_apart: bool = False) -> bool:
         """Queue a segment holding the first ``used`` pending bytes. The app may
-        have added more since `next_raw`. -> whether it carries our FIN."""
+        have added more since `next_raw`. ``fin_apart`` if our FIN must not go along with
+        them, but follow in a segment of its own. -> whether it carries our FIN."""
         del self._pending[:used]
-        fin = self.closing and not self._pending
+        fin = self.closing and not self._pending and not fin_apart
         if fin:
             flags |= F_FIN
             self._fin_seq = self.next_seq
