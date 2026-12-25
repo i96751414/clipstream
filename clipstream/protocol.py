@@ -24,6 +24,11 @@ HOLD_PROBE = 2.0             # probe a full peer after this long without news
 REPLY_WAIT = 0.01            # hold back an ACK this long for the app's answer
 FREE_REWRITES = 8            # of replaced frames at once, if the peer stays silent
 FIRST_PAUSE = 0.01           # before the next one. Then it doubles each time
+STUCK = 3.0                  # losses alone rarely delay a frame this long, if a round trip
+                             # is much shorter. A hung read of the clipboard does: it is
+                             # only given up after 5 s
+PROMPT = 3                   # so many such frames in a row that arrived in time mean that
+                             # the next one that doesn't was just lost
 REPLACED = 16                # timeouts, after ``io_timeout``, that a peer which may have
                              # restarted has to answer our probe
 
@@ -74,6 +79,13 @@ class Protocol:
                                          # still waiting for an answer
         self._rewrites = 0               # written because of that, since the peer's last frame
         self._rewrite_from = 0.0         # don't write only because of that before then
+
+        self._echo = 0                   # the newest frame of ours that the peer has read
+        self._hasty_tx = 0               # one with data that replaced another too soon,
+        self._hasty_at = 0.0             # and when; not read yet
+        self._prompt = 0                 # such frames in a row that didn't get stuck
+        self._pause = 0.0                # leave this much time in between, as such a
+                                         # frame got stuck
 
         self._tx = 0                     # number of the last frame we built
         self._peer_tx = 0                # ... and of the newest from the peer
@@ -168,6 +180,8 @@ class Protocol:
                 self._probed_at = now
         else:
             self._owe_now = True  # clipboard busy: try again next poll
+            if self._hasty_tx == f.tx:
+                self._hasty_tx = 0
 
     # -- inbound --------------------------------------------------------------
     def wants_data(self, f: Frame) -> bool:
@@ -295,6 +309,16 @@ class Protocol:
         self._peer_tx = f.tx
         self._last_heard = now
         self._rival, self._probed_at = False, None
+        self._echo = f.echo
+        if 0 < self._hasty_tx <= f.echo:
+            srtt = self.timer.srtt or 0.0
+            stuck = now - self._hasty_at > max(STUCK, 4 * srtt)
+            if stuck and self._prompt < PROMPT:
+                # Half a round trip is enough if both directions take as long. Don't let the
+                # pause follow srtt: that includes the peer's pauses, and its follow ours.
+                self._pause = min(self._pause + srtt / 2, srtt)
+            self._prompt = 0 if stuck else self._prompt + 1
+            self._hasty_tx = 0
         self._rewrites, self._rewrite_from = 0, 0.0
         self.timer.reset_backoff()
 
@@ -326,10 +350,18 @@ class Protocol:
             return 0.0
         return max(0.0, self._ack_by - now)
 
+    def _too_soon(self, now: float, pause: float) -> bool:
+        """True if a frame written now replaces one we wrote less than ``pause`` ago, which
+        the peer may be reading. It loses nothing, but on some links such a read hangs for
+        seconds: with RDP, the text is only fetched when a program asks for it."""
+        return self._echo < self._tx and 0 <= now - self.timer.wrote_at < pause
+
     def next_raw(self, ahead: bool, now: float) -> Optional[bytes]:
         """See `SendBuffer.next_raw`."""
         if self.state != State.ESTABLISHED or self.error is not None:
             return None
+        if not ahead and self._too_soon(now, self._pause):
+            return None  # it can still grow
         return self.send.next_raw(ahead, now, hurry=self._owe_now)
 
     def add_segment(self, used: int, payload: bytes, flags: int):
@@ -353,8 +385,9 @@ class Protocol:
         waiting = (cur is not None or self._owe_later or self._ping_due(now)
                    or self.state in (State.SYN_SENT, State.SYN_RCVD))
         self._clobbered = waiting and (self._clobbered or clobbered)
-        if (self._owe_now or (cur is not None and not cur.first_tx)
-                or (self._clobbered and now >= self._rewrite_from)):
+        news = self._owe_now or (cur is not None and not cur.first_tx)
+        if (news and not self._too_soon(now, self._pause)
+                or self._clobbered and now >= self._rewrite_from):
             return Due.NOW
         return Due.REPEAT if waiting and self.timer.expired(now) else Due.NOTHING
 
@@ -362,6 +395,10 @@ class Protocol:
         """The frame to write now. It says everything the peer needs to know."""
         if due == Due.REPEAT:
             self.timer.back_off()
+        elif (not self._hasty_tx and not self._clobbered
+                and self.send.current is not None
+                and self._too_soon(now, self.timer.srtt or 0.0)):
+            self._hasty_tx, self._hasty_at = self._tx + 1, now
         if self._clobbered:
             self._clobbered = False
             self._rewrites += 1

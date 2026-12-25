@@ -22,7 +22,7 @@ class RetransmitTimer:
         self.srtt: Optional[float] = None     # smoothed round trip
         self._rttvar = 0.0
         self._backoff = 1.0
-        self._wrote_at = 0.0
+        self.wrote_at = 0.0      # when our last frame was written
         self._deadline = 0.0
         self.data_acked = False  # else only small handshake frames were measured
 
@@ -49,7 +49,7 @@ class RetransmitTimer:
     def frame_sent(self, tx: int, now: float, prompt: bool = False):
         """Frame number ``tx`` has been written: restart the timer. ``prompt`` if the
         peer will not wait for long: then leave no margin for unsteady round trips."""
-        self._wrote_at = now
+        self.wrote_at = now
         self._sent_at[tx] = now
         self._sent_at.pop(tx - 64, None)
         rto = self.timeout()
@@ -76,4 +76,4 @@ class RetransmitTimer:
 
     def answer_pending(self, now: float) -> bool:
         """True if our last frame is too recent for the peer to have seen it."""
-        return self.srtt is not None and now - self._wrote_at < self.srtt
+        return self.srtt is not None and now - self.wrote_at < self.srtt

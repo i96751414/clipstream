@@ -72,10 +72,16 @@ add about 2 s to each transfer.
   two waiting peers don't keep colliding. Every transmission is numbered: that
   keeps round-trip samples exact, exposes old frames, and makes retransmissions
   distinct text so sync tools don't skip them as "unchanged".
+* **Quick successions**: over RDP, reading the clipboard can hang for seconds if the text
+  changes again before it has arrived. If data written within a round trip of another
+  frame takes far longer than usual to be read (over 3 s and four round trips), that has
+  probably happened, unless the last three such frames arrived in time. From then on,
+  they are kept half a round trip apart, and more if that wasn't enough. So a connection
+  over which requests are answered usually stalls only once or twice; with both sides
+  sending at will, it can still happen now and then.
 * **Handshake**: three-way SYN / SYN-ACK / ACK; both sides contribute to the
-  session id. The last ACK also waits up to 10 ms, to carry the first data. Two frames
-  in quick succession can stall an RDP clipboard for seconds.
-  The passive side reports a connection only after the peer has
+  session id. The last ACK also waits up to 10 ms, to carry the first data. The passive
+  side reports a connection only after the peer has
   answered it, so frames left on the clipboard by an earlier run can't connect to
   it. At worst it answers one for 30 s.
 * **Teardown**: FIN is sequenced like data, so EOF is delivered reliably.
