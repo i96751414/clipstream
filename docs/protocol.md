@@ -36,10 +36,14 @@ replaces the frame before it. Segments are numbered from 0, and an ACK names the
 single slot forces.
 
 **Piggybacking.** Every frame carries all its sender still has to say: its unacknowledged segment
-**and** a cumulative ACK of the other direction. So a newer frame always contains what matters of the
-one it overwrites, and overwriting loses nothing. This also gives full duplex. An ACK waits up to
-10 ms for the app's answer, if it tends to give one or the peer has ended its stream, so that both fit
-in one frame. Duplicates are acknowledged again, never delivered again.
+**and** a cumulative ACK of the other direction. So a newer frame always contains what matters of its
+sender's previous one, and overwriting that loses nothing. This also gives full duplex. An ACK waits up
+to 10 ms for the app's answer, if it tends to give one or the peer has ended its stream, so that both
+fit in one frame. Duplicates are acknowledged again, never delivered again.
+
+<p align="center">
+  <img src="assets/piggybacking.svg" alt="Two peers and a clipboard that holds one frame. Each frame carries a data segment and an ACK of the other direction, so a newer frame contains what still matters of the one it replaces. An ACK waits briefly for the app's answer, and a duplicate is acknowledged again but not delivered." width="100%">
+</p>
 
 **Retransmission.** An unacknowledged segment is sent again after a timeout derived from the measured
 round trip, with exponential backoff and jitter, so that two waiting peers don't keep colliding.
