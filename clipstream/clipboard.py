@@ -9,6 +9,7 @@ to raise.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -41,6 +42,7 @@ class WindowsBackend(Backend):
     name = "windows"
     CF_UNICODETEXT = 13
     GMEM_MOVEABLE = 0x0002
+    HWND_MESSAGE = -3  # as the parent: for a window that is never shown
 
     def __init__(self):
         import ctypes
@@ -60,6 +62,13 @@ class WindowsBackend(Backend):
         self.u32.GetClipboardData.restype = wintypes.HANDLE
         self.u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
         self.u32.SetClipboardData.restype = wintypes.HANDLE
+        self.u32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+        self.u32.CreateWindowExW.restype = wintypes.HWND
+        self.u32.DestroyWindow.argtypes = [wintypes.HWND]
+        self.u32.DestroyWindow.restype = wintypes.BOOL
         self.u32.GetClipboardSequenceNumber.argtypes = []
         self.u32.GetClipboardSequenceNumber.restype = wintypes.DWORD
 
@@ -72,10 +81,10 @@ class WindowsBackend(Backend):
         self.k32.GlobalFree.argtypes = [wintypes.HGLOBAL]
         self.k32.GlobalFree.restype = wintypes.HGLOBAL
 
-    def _open(self, tries=10):
+    def _open(self, owner=None, tries=10):
         import time
         for _ in range(tries):
-            if self.u32.OpenClipboard(None):
+            if self.u32.OpenClipboard(owner):
                 return True
             time.sleep(0.005)
         return False
@@ -97,6 +106,20 @@ class WindowsBackend(Backend):
         finally:
             self.u32.CloseClipboard()
 
+    @contextlib.contextmanager
+    def _owner(self):
+        """A window to own the clipboard while we write: as documented, SetClipboardData
+        fails if EmptyClipboard was called without one. (If we can't have one, try
+        anyway.) It must not outlive the write: other programs that empty the
+        clipboard send its owner a message, and we don't handle any."""
+        hwnd = self.u32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0,
+                                        self.HWND_MESSAGE, None, None, None)
+        try:
+            yield hwnd
+        finally:
+            if hwnd:
+                self.u32.DestroyWindow(hwnd)
+
     def write(self, text: str) -> None:
         # Build the buffer before opening, so the clipboard is held briefly.
         buf = self.ctypes.create_unicode_buffer(text)  # adds the NUL
@@ -110,15 +133,16 @@ class WindowsBackend(Backend):
                 raise TransportError("GlobalLock failed")
             self.ctypes.memmove(dst, buf, size)
             self.k32.GlobalUnlock(h)
-            if not self._open():
-                raise TransportBusy("cannot open clipboard for writing")
-            try:
-                self.u32.EmptyClipboard()
-                if not self.u32.SetClipboardData(self.CF_UNICODETEXT, h):
-                    raise TransportBusy("SetClipboardData failed")
-                h = None  # the system owns the memory now
-            finally:
-                self.u32.CloseClipboard()
+            with self._owner() as owner:
+                if not self._open(owner):
+                    raise TransportBusy("cannot open clipboard for writing")
+                try:
+                    self.u32.EmptyClipboard()
+                    if not self.u32.SetClipboardData(self.CF_UNICODETEXT, h):
+                        raise TransportBusy("SetClipboardData failed")
+                    h = None  # the system owns the memory now
+                finally:
+                    self.u32.CloseClipboard()
         finally:
             if h:
                 self.k32.GlobalFree(h)
