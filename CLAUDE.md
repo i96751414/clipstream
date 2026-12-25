@@ -98,4 +98,5 @@ Do not make code harder to read for a gain the benchmark cannot show.
 - Changes to anything but `cli`: benchmarked, no regression.
 - README updated if behaviour, flags, limits or quoted figures changed.
 - Say what was not verified. CI runs `tests/real_clipboard.py` on macOS and Windows, on
-  one machine; X11 and real RDP/VM links are untested.
+  one machine. X11 and RDP were only checked by hand, between `xrdp` and FreeRDP; Windows'
+  RDP clipboard and VNC, Citrix and VM links are untested.
