@@ -14,7 +14,7 @@ from clipstream.transport import SharedSlot
 def _protocol(active, timeout):
     return Protocol(active, SendBuffer(100, 1000, 2000, max_delay=0.01),
                     ReceiveBuffer(50), RetransmitTimer(timeout, 8.0, 0.01),
-                    idle_timeout=60, linger=1.0, io_timeout=15)
+                    idle_timeout=60, linger=1.0, io_timeout=15, rewrite_pause=0.5)
 
 
 def _tell(src, dst, now, due=Due.NOW):
@@ -237,7 +237,6 @@ def test_unanswered_frame_is_repeated_with_backoff():
     first = a.build_frame(Due.NOW, 2.0)
     a.frame_written(first, True, 2.0)
     assert a.frame_due(2.05, False) == Due.NOTHING
-    assert a.frame_due(2.05, True) == Due.NOW         # known to be lost
     assert a.frame_due(3.31, False) == Due.REPEAT     # 1 s timeout, 30% jitter
     again = a.build_frame(Due.REPEAT, 3.31)
     a.frame_written(again, True, 3.31)
@@ -245,6 +244,52 @@ def test_unanswered_frame_is_repeated_with_backoff():
     assert again.tx > first.tx
     assert a.frame_due(5.30, False) == Due.NOTHING    # now 2 s
     assert a.frame_due(5.92, False) == Due.REPEAT
+
+
+def test_replaced_frame_is_rewritten_but_not_all_the_time():
+    a, b = _connected(timeout=60.0)
+
+    def writes(start, end, clobbered):
+        """When does a write, looking every 10 ms?"""
+        out = []
+        for i in range(round(start * 100), round(end * 100)):
+            if a.frame_due(i / 100, clobbered) == Due.NOW:
+                f = a.build_frame(Due.NOW, i / 100)
+                a.frame_written(f, True, i / 100)
+                b.on_frame(f, f.payload if b.wants_data(f) else None, i / 100)
+                out.append(round(i / 100, 2))
+        return out
+
+    for now, data in ((2.0, b"x"), (12.0, b"y")):
+        _queue(a, data, now)
+        assert writes(now, now + 1, False) == [now]   # news don't wait
+        t = writes(now + 1, now + 5, True)            # replaced each time
+        assert t[7] == round(now + 1.07, 2)                     # a few times at once
+        gaps = [round(y - x, 2) for x, y in zip(t[7:], t[8:], strict=False)]
+        for gap, want in zip(gaps, [0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.5, 0.5], strict=False):
+            assert want <= gap <= want + 0.011, gaps  # up to one look later
+        # The last one isn't forgotten.
+        assert len(writes(now + 5, now + 6, False)) == 1
+        assert writes(now + 6, now + 6.01, True) == [now + 6]
+        assert writes(now + 6.01, now + 6.1, True) == []
+        _tell(b, a, now + 6.1)                        # the answer came all the same
+        assert writes(now + 6.1, now + 8, True) == []
+
+
+def test_new_request_starts_rewriting_over():
+    """However often our answers to an old one, which nobody read, were replaced."""
+    b = _protocol(False, 60.0)
+    for start in (1.0, 5.0):
+        _tell(_protocol(True, 60.0), b, start)
+        for i in range(8):
+            now = start + i / 100
+            assert b.frame_due(now, True) == Due.NOW, now
+            b.frame_written(b.build_frame(Due.NOW, now), True, now)
+        for i in range(20):
+            now = start + 1 + i / 100
+            if b.frame_due(now, True) == Due.NOW:
+                b.frame_written(b.build_frame(Due.NOW, now), True, now)
+        assert b.frame_due(now, True) == Due.NOTHING
 
 
 def test_failed_write_is_retried_at_once():

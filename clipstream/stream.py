@@ -41,6 +41,7 @@ from .timer import RetransmitTimer
 from .transport import Transport
 
 RST_LINGER = 1.0             # keep defending our RST against overwrites
+REWRITE_PAUSE = 0.1          # default for ``rewrite_pause``
 MAX_WAIT = 0.25              # Windows holds back Ctrl+C until a lock wait returns
 
 
@@ -65,6 +66,11 @@ class Connection:
                   a peer lost while connecting may go unnoticed until you send.
     io_timeout    give up when the clipboard stays unusable this long
     linger        min. time to keep answering the peer after a clean close
+    rewrite_pause  a frame replaced by other content is written again at once. But
+                  if that keeps happening and the peer stays silent, a growing pause
+                  comes before each rewrite, up to this long (0 = none). So a program
+                  that clears or changes the clipboard whenever we write can't make us
+                  write all the time.
     """
 
     def __init__(
@@ -82,11 +88,14 @@ class Connection:
         idle_timeout: Optional[float] = 60.0,
         io_timeout: float = 15.0,
         linger: float = 1.0,
+        rewrite_pause: float = REWRITE_PAUSE,
     ):
         if not MIN_MTU <= mtu <= MAX_MTU:
             raise ValueError(f"mtu must be between {MIN_MTU} and {MAX_MTU} bytes")
         if poll <= 0:
             raise ValueError("poll must be positive")
+        if not rewrite_pause >= 0:
+            raise ValueError("rewrite_pause must not be negative")
         cipher = None
         if password is not None:
             from .secure import Cipher
@@ -100,7 +109,7 @@ class Connection:
         self._recv = ReceiveBuffer(recv_buffer)
         self._protocol = Protocol(active, self._send, self._recv,
                                   RetransmitTimer(rtx_base, rtx_cap, poll),
-                                  idle_timeout, linger, io_timeout)
+                                  idle_timeout, linger, io_timeout, rewrite_pause)
         self._link = FrameLink(transport, self._protocol.role, cipher, io_timeout)
 
         self._lock = threading.RLock()

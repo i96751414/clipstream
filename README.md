@@ -154,6 +154,7 @@ ssh -C -o ProxyCommand="python -m clipstream pipe" user@other-machine
 | `--mtu KIB` | 256 | max data per clipboard write, after compression. The clipboard text is a third larger, so use about 70 for Win10 Cloud Clipboard (~100 KB) |
 | `--poll S` | 0.005 on Windows, else 0.03 | clipboard poll interval; small writes are also held back this long, to go in one frame |
 | `--idle-timeout S` | 60 | give up when the peer is silent this long |
+| `--rewrite-pause S` | 0.1 | if another program keeps replacing our frames and the peer is silent, wait up to this long before writing them again; 0 = never wait |
 | `--no-compress` | off | skip zlib (use for already-compressed data) |
 | `--password PW` | — | encrypt (also `CLIPSTREAM_PASSWORD`, or `--ask-password`) |
 | `--role active\|passive` | sender=active | override who opens the connection (`send` and `recv`) |

@@ -232,6 +232,25 @@ def test_image_copied_over_a_frame_is_noticed():
         a._stop.set()
 
 
+def test_clipboard_that_is_always_cleared():
+    """By another program, right after each write. We must not flood it."""
+    class Cleared(Slot):
+        def write(self, text):
+            super().write(text)
+            threading.Timer(0.002, self.slot.write, ("",)).start()
+
+    for pause, least, most in ((0.5, 9, 16), (0, 17, 1000)):
+        t = Cleared(SharedSlot())
+        c = Connection(t, active=True, rewrite_pause=pause,
+                       **{**FAST, "rtx_base": 5.0, "rtx_cap": 5.0})
+        c.start()
+        wait_for(lambda least=least: t.writes >= least)
+        time.sleep(0.5)
+        c._stop.set()
+        assert t.writes <= most, (pause, t.writes)
+    raises(ValueError, Connection, t, active=True, rewrite_pause=-1)
+
+
 def test_failed_read_is_retried_at_once():
     """The change must not count as seen before it was actually read."""
     class FailOnce(Slot):
