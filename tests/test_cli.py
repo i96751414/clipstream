@@ -10,6 +10,8 @@ import time
 
 from _util import main, rand_bytes, wait_for
 
+from clipstream import cli
+from clipstream.clipboard import Backend, WindowsBackend
 from clipstream.frame import F_RST, Frame
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -110,6 +112,18 @@ def test_bad_options():
     b = Bench()
     for opt in (["--mtu", "0"], ["--poll", "-1"], ["--idle-timeout", "nan"]):
         finish(b.cli("recv", *opt), 2)
+
+
+def test_poll_interval_depends_on_the_platform():
+    class Windows(Backend):
+        poll = WindowsBackend.poll
+
+    def poll(backend, *options):
+        args = cli._parser().parse_args(["recv", *options])
+        return cli._make_conn(args, backend, active=False).poll
+
+    assert (poll(Windows()), poll(Backend())) == (0.005, 0.03)
+    assert poll(Windows(), "--poll", "0.2") == poll(Backend(), "--poll", "0.2") == 0.2
 
 
 def test_interrupt_ends_both_sides():

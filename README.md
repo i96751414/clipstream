@@ -28,17 +28,19 @@ The levers that *do* help, and which clipstream pulls, are therefore:
    4 MiB of input), and is prepared while the previous one awaits its ACK.
 3. **Fast change-detection** — on Windows, `GetClipboardSequenceNumber()` lets
    a peer notice "nothing changed" without reading the (large) clipboard, so
-   the poll loop is cheap. Linux/macOS fall back to content polling.
+   the poll loop is cheap and can run every 5 ms (or as often as Windows' timers
+   allow, which may be every 15 ms). Linux/macOS fall back to content polling, every
+   30 ms.
 
-Modelled throughput with 30 ms polling (one shared slot where every clipboard
-read or write takes a fixed time):
+Modelled throughput on Linux and macOS (one shared slot where every clipboard read or
+write takes a fixed time). With polling every 5 ms, as on Windows, it is up to 15% more:
 
 | data | frame size | 50 ms per op | 100 ms per op |
 |---|---|---:|---:|
-| incompressible | 256 KiB (default) | ~1.0 MiB/s | ~0.6 MiB/s |
-| | 1024 KiB (`--mtu 1024`) | ~3.6 MiB/s | ~2.1 MiB/s |
-| source code | 256 KiB (default) | ~4.0 MiB/s | ~2.2 MiB/s |
-| | 1024 KiB (`--mtu 1024`) | ~12 MiB/s | ~6.8 MiB/s |
+| incompressible | 256 KiB (default) | ~1.1 MiB/s | ~0.6 MiB/s |
+| | 1024 KiB (`--mtu 1024`) | ~3.8 MiB/s | ~2.2 MiB/s |
+| source code | 256 KiB (default) | ~3.9 MiB/s | ~2.1 MiB/s |
+| | 1024 KiB (`--mtu 1024`) | ~11 MiB/s | ~6.2 MiB/s |
 
 The model charges the same time for any frame size. A real clipboard takes longer
 for a larger one, and may refuse it, so expect less than this from `--mtu 1024`
@@ -146,7 +148,7 @@ ssh -C -o ProxyCommand="python -m clipstream pipe" user@other-machine
 | flag | default | meaning |
 |---|---|---|
 | `--mtu KIB` | 256 | max data per clipboard write, after compression. The clipboard text is a third larger, so use about 70 for Win10 Cloud Clipboard (~100 KB) |
-| `--poll S` | 0.03 | clipboard poll interval |
+| `--poll S` | 0.005 on Windows, else 0.03 | clipboard poll interval; small writes are also held back this long, to go in one frame |
 | `--idle-timeout S` | 60 | give up when the peer is silent this long |
 | `--no-compress` | off | skip zlib (use for already-compressed data) |
 | `--password PW` | — | encrypt (also `CLIPSTREAM_PASSWORD`, or `--ask-password`) |

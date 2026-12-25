@@ -14,7 +14,7 @@ import sys
 import tarfile
 import warnings
 
-from .clipboard import Backend, ClipboardTransport, get_backend
+from .clipboard import Backend, ClipboardTransport, WindowsBackend, get_backend
 from .console import ConsoleHandler
 from .pipe import pipe
 from .stream import Connection, ConnectionTimeout, MAX_MTU
@@ -54,7 +54,7 @@ def _make_conn(args, backend: Backend, active: bool) -> Connection:
         password=_password(args),
         mtu=args.mtu * 1024,
         compress=not args.no_compress,
-        poll=args.poll,
+        poll=args.poll or backend.poll,
         idle_timeout=args.idle_timeout,
     )
 
@@ -77,8 +77,9 @@ def _add_common(p):
     p.add_argument("--mtu", type=_mtu, default=256,
                    help="max data per clipboard write in KiB, after compression; "
                         "the clipboard text is a third larger (default 256)")
-    p.add_argument("--poll", type=_positive, default=0.03,
-                   help="clipboard poll interval in seconds (default 0.03)")
+    p.add_argument("--poll", type=_positive, metavar="S",
+                   help="clipboard poll interval in seconds (default "
+                        f"{WindowsBackend.poll:g} on Windows, else {Backend.poll:g})")
     p.add_argument("--idle-timeout", type=_positive, default=60.0, metavar="S",
                    help="give up when the peer is silent this long (default 60)")
     p.add_argument("--no-compress", action="store_true",
@@ -91,7 +92,7 @@ def _add_common(p):
                    help="log every frame, and the time of each message")
 
 
-def main(argv=None):
+def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="clipstream",
         description="Transfer files/folders, or connect programs, over a shared clipboard "
@@ -116,8 +117,11 @@ def main(argv=None):
                     help="wait for the other side, which must run without this "
                          "option; start this side first")
     _add_common(pp)
+    return ap
 
-    args = ap.parse_args(argv)
+
+def main(argv=None):
+    args = _parser().parse_args(argv)
     _show_messages(args.debug)
 
     sending, piping = args.cmd == "send", args.cmd == "pipe"
