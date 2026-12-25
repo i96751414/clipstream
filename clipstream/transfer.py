@@ -9,8 +9,11 @@ traversal from a crafted archive.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import secrets
+import shutil
 import tarfile
 import time
 from collections.abc import Callable
@@ -65,6 +68,39 @@ class _ConnReader:
         if self.progress:
             self.progress(self.n)
         return data
+
+
+class _TarFile(tarfile.TarFile):
+    """Files get their name once they are complete. Until then, one that was there
+    before stays as it is, and a broken transfer leaves no partial one."""
+
+    def makefile(self, tarinfo, targetpath):
+        if os.path.islink(targetpath):
+            targetpath = os.path.realpath(targetpath)  # keep the link, as open() would
+        if os.path.isfile(targetpath) or os.path.isdir(targetpath):
+            # If we may not or can't overwrite it, find out now, not after receiving
+            # all of the file.
+            os.close(os.open(targetpath, os.O_WRONLY))
+        elif os.path.exists(targetpath):  # a device or a named pipe
+            super().makefile(tarinfo, targetpath)
+            return
+        part = os.path.join(os.path.dirname(targetpath), f".{secrets.token_hex(4)}.part")
+        try:
+            # Private until it is complete and gets the mode of the original.
+            os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            super().makefile(tarinfo, part)
+            try:
+                os.replace(part, targetpath)
+            except OSError:
+                # Another program has it open (Windows), it is a mount point, ... It can
+                # still be written to, and now that takes only a moment.
+                shutil.copyfile(part, targetpath)
+                with contextlib.suppress(OSError):
+                    os.unlink(part)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(part)
+            raise
 
 
 def check_extraction_support():
@@ -122,7 +158,8 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
 
     Entries that would be unsafe to extract (absolute or escaping links,
     device files, ...) raise `tarfile.FilterError`, or, if ``on_skip`` is given,
-    are left out and described to it. On any failure the peer is told."""
+    are left out and described to it. On any failure the peer is told. Files are
+    replaced one by one, each once it has been received completely."""
     try:
         check_extraction_support()
 
@@ -137,7 +174,7 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
 
         os.makedirs(dest, exist_ok=True)
         reader = _ConnReader(conn, progress)
-        with tarfile.open(fileobj=reader, mode="r|") as tar:  # type: ignore[call-overload]
+        with _TarFile.open(fileobj=reader, mode="r|") as tar:  # type: ignore[call-overload]
             tar.extractall(dest, filter=safe)
         reader.read()  # up to EOF: the sender finished without an error
         try:

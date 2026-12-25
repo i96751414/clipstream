@@ -51,7 +51,7 @@ class Bench:
             fh.write(rand_bytes(size))
 
     def started(self):
-        wait_for(lambda: os.path.exists(self.path("out/src.bin")), 10)
+        wait_for(lambda: os.path.isdir(self.dst) and os.listdir(self.dst), 10)
 
 
 def interrupt(p):
@@ -123,6 +123,21 @@ def test_interrupt_ends_both_sides():
         interrupt(hit)
         finish(hit, 130, "interrupted")
         finish(other, 1, "reset by peer: interrupted")
+        assert os.listdir(b.dst) == [], "left a partial file"
+
+
+def test_terminated_receiver_cleans_up():
+    if WINDOWS:
+        return  # can't be told in time there
+    b = Bench()
+    b.make(60_000_000)
+    r = b.cli("recv", "--dest", b.dst)
+    s = b.cli("send", b.src)
+    b.started()
+    r.terminate()
+    finish(r, 130, "interrupted")
+    finish(s, 1, "reset by peer: interrupted")
+    assert os.listdir(b.dst) == []
 
 
 def test_interrupt_while_the_peer_is_stalled():

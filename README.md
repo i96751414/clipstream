@@ -102,7 +102,9 @@ extraction uses the tar `data` filter to block path traversal). If the path to s
 is a symlink, what it points to is sent, under the link's name; symlinks inside a
 folder are sent as links. Entries that
 filter rejects, such as absolute symlinks in a Python venv, are left out and
-listed, and `recv` then exits with status 1.
+listed, and `recv` then exits with status 1. A file only gets its name, and replaces
+an older one, once it is complete (until then it is called `.<random>.part`); if a
+transfer breaks off, those already complete stay.
 
 ### Connecting programs
 

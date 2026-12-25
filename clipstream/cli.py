@@ -128,7 +128,7 @@ def main(argv=None):
     conn = None
     skipped: list[str] = []
     try:
-        _tell_the_peer_when_stopped(STOP_SIGNALS if piping else [])
+        _tell_the_peer_when_stopped()
         # Fail on local problems before involving the peer.
         if sending:
             os.stat(args.path)
@@ -222,14 +222,15 @@ class _Stdout:
         self._file.close()
 
 
-def _tell_the_peer_when_stopped(signals: list):
-    """Treat ``signals`` like Ctrl+C, so that the peer hears of it: ssh hangs up on
-    its ProxyCommand. Those set to be ignored, as by nohup, still are."""
+def _tell_the_peer_when_stopped():
+    """Treat `STOP_SIGNALS` like Ctrl+C, so that the peer hears of it and no temporary
+    file stays behind: ssh hangs up on its ProxyCommand. Those set to be ignored, as by
+    nohup, still are."""
     def stop(*_):
         _ignore_signals()
         raise KeyboardInterrupt
 
-    for sig in (signal.SIGINT, *signals):
+    for sig in (signal.SIGINT, *STOP_SIGNALS):
         if signal.getsignal(sig) in (signal.SIG_DFL, signal.default_int_handler):
             signal.signal(sig, stop)
 
