@@ -70,6 +70,20 @@ def test_listener_stops_answering_a_request_nobody_stands_behind():
         assert writes(500, 501) == 1 and writes(501, 531) > 1 and writes(531, 600) == 0
 
 
+def test_peer_that_leaves_at_once():
+    for gets_answer in (True, False):
+        a, b = _protocol(True, 1.0), _protocol(False, 1.0)
+        _tell(a, b, 1.0)
+        if gets_answer:                 # so it was connected, and b's app has to know
+            _tell(b, a, 1.1)
+        a.abort("no permission")
+        b.on_frame(a.build_rst(), None, 1.2)
+        if gets_answer:
+            assert b.error and "no permission" in b.error
+        else:
+            assert b.state == State.LISTEN and b.error is None
+
+
 def test_late_answer_still_connects():
     """The peer got our SYN-ACK, so it repeats no SYN, but its answers got lost."""
     a, b = _protocol(True, 1.0), _protocol(False, 1.0)
