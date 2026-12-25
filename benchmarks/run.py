@@ -36,6 +36,15 @@ TRANSFERS = {
     "small-files/poll": ("files", False),
 }
 
+# Small requests, as with an interactive program over `pipe`.
+# name -> (change counter?, seconds from the first to the second part of the answer)
+REQUESTS = {
+    "requests/token": (True, 0),
+    "requests/poll": (False, 0),
+    "shell/token": (True, 0.02),     # an echo, and then the output
+    "shell/poll": (False, 0.02),
+}
+
 # metric -> (unit, is higher better?, tolerated relative change)
 METRICS = {
     "speed": ("MiB/s", True, 0.05),
@@ -100,17 +109,53 @@ def make_payload(kind, where, scale):
     return path
 
 
-def measure_transfer(name, op, mtu, scale):
+def make_pair(tokens, op, mtu):
+    """-> their views of the clipboard, and two ends yet to be connected"""
     from clipstream import Connection, clipboard
-    from clipstream.transfer import recv_path, send_path
 
-    kind, tokens = TRANSFERS[name]
     shared = {"text": None, "n": 0, "lock": threading.Lock()}
     ends = SlowSlot(shared, tokens, op), SlowSlot(shared, tokens, op)
     # Same settings as the command line tool. (Older versions always polled every 30 ms.)
     platform = clipboard.WindowsBackend if tokens else clipboard.Backend
     a, b = (Connection(t, active=t is ends[0], poll=getattr(platform, "poll", 0.03),
                        mtu=mtu * 1024) for t in ends)
+    return ends, a, b
+
+
+def measure_requests(name, op, mtu, count=10):
+    tokens, pause = REQUESTS[name]
+    ends, a, b = make_pair(tokens, op, mtu)
+    b.start()
+    a.connect()
+    b.connect()
+
+    def answer():
+        for _ in range(count + 1):
+            data = b.recv_exact(10)
+            b.send(data[:5])
+            time.sleep(pause)
+            b.send(data[5:])
+
+    threading.Thread(target=answer, daemon=True).start()
+    took = []
+    for i in range(count + 1):
+        if i == 1:  # the first also completes the handshake
+            before = sum(t.writes for t in ends)
+        t0 = time.perf_counter()
+        a.send(b"0123456789")
+        a.recv_exact(10)
+        took.append(time.perf_counter() - t0)
+    writes = sum(t.writes for t in ends) - before
+    a.abort()
+    b.abort()
+    return {"time": statistics.median(took[1:]) * 1000, "writes": writes}
+
+
+def measure_transfer(name, op, mtu, scale):
+    from clipstream.transfer import recv_path, send_path
+
+    kind, tokens = TRANSFERS[name]
+    ends, a, b = make_pair(tokens, op, mtu)
     with tempfile.TemporaryDirectory(prefix="clipstream_bench_") as tmp:
         path = make_payload(kind, tmp, scale)
         b.start()
@@ -168,16 +213,19 @@ def one_round(source, jobs, args):
     """Measure everything once -> {name: {metric: value}}"""
     results = child(source, "frames", args)  # CPU bound: runs alone
     # Transfers mostly sleep, so a few can share the machine.
+    names = [*TRANSFERS, *REQUESTS]
     with ThreadPoolExecutor(jobs) as pool:
-        results.update(zip(TRANSFERS, pool.map(lambda n: child(source, n, args), TRANSFERS),
+        results.update(zip(names, pool.map(lambda n: child(source, n, args), names),
                            strict=True))
     return results
 
 
 def summarise(rounds):
     # Interference only ever makes CPU work slower, hence the minimum there.
-    return {name: {m: (min if m == "time" else statistics.median)(r[name][m] for r in rounds)
-                   for m in metrics}
+    def typical(name):
+        cpu_bound = name not in TRANSFERS and name not in REQUESTS
+        return min if cpu_bound else statistics.median
+    return {name: {m: typical(name)(r[name][m] for r in rounds) for m in metrics}
             for name, metrics in rounds[0].items()}
 
 
@@ -229,9 +277,11 @@ def main():
         ap.error("--jitter must be from 0 to 100")
     if args.child:
         SlowSlot.jitter = args.jitter / 100
+        op = args.op / 1000
         print(json.dumps(measure_frames(args.mtu) if args.child == "frames"
-                         else measure_transfer(args.child, args.op / 1000, args.mtu,
-                                                args.scale)))
+                         else measure_requests(args.child, op, args.mtu)
+                         if args.child in REQUESTS
+                         else measure_transfer(args.child, op, args.mtu, args.scale)))
         return 0
 
     jobs = max(1, min(len(TRANSFERS), (os.cpu_count() or 1) // 2))

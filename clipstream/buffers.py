@@ -59,12 +59,12 @@ class SendBuffer:
         self._pending += data[:take]
         return take
 
-    def next_raw(self, ahead: bool, now: float) -> Optional[bytes]:
+    def next_raw(self, ahead: bool, now: float, hurry: bool = False) -> Optional[bytes]:
         """Data for the next segment if one should be built now, else None. An
         empty result asks for a bare FIN. Answer with `add_segment`.
 
         ``ahead`` selects between building the segment to send now and the one
-        after it."""
+        after it. ``hurry`` if a frame is about to be written anyway."""
         self.promote()
         if self._next is not None or (self.current is not None) != ahead:
             return None
@@ -76,7 +76,7 @@ class SendBuffer:
             full = n >= self._raw_max or self.closing
             if ahead and not full:
                 return None
-            if not (full or n >= self._mtu
+            if not (full or hurry or n >= self._mtu
                     or now - self._pending_since >= self._max_delay):
                 return None
         elif not self.closing or self._fin_seq is not None:

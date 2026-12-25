@@ -33,14 +33,16 @@ The levers that *do* help, and which clipstream pulls, are therefore:
    30 ms.
 
 Modelled throughput on Linux and macOS (one shared slot where every clipboard read or
-write takes a fixed time). With polling every 5 ms, as on Windows, it is up to 15% more:
+write takes a fixed time). With polling every 5 ms, as on Windows, it is about 10% more
+on average. How the polling of both ends falls into step makes single figures up to 20%
+higher or lower:
 
 | data | frame size | 50 ms per op | 100 ms per op |
 |---|---|---:|---:|
 | incompressible | 256 KiB (default) | ~1.1 MiB/s | ~0.6 MiB/s |
-| | 1024 KiB (`--mtu 1024`) | ~3.8 MiB/s | ~2.2 MiB/s |
-| source code | 256 KiB (default) | ~3.9 MiB/s | ~2.1 MiB/s |
-| | 1024 KiB (`--mtu 1024`) | ~11 MiB/s | ~6.2 MiB/s |
+| | 1024 KiB (`--mtu 1024`) | ~3.2 MiB/s | ~2.2 MiB/s |
+| source code | 256 KiB (default) | ~3.8 MiB/s | ~2.1 MiB/s |
+| | 1024 KiB (`--mtu 1024`) | ~12 MiB/s | ~6.2 MiB/s |
 
 The model charges the same time for any frame size. A real clipboard takes longer
 for a larger one, and may refuse it, so expect less than this from `--mtu 1024`
@@ -62,7 +64,9 @@ add about 2 s to each transfer.
   (window 1 — forced by the single-slot medium). Full duplex is emulated by
   *piggybacking*: every frame carries the sender's unacked segment **and** a
   cumulative ACK of the other direction, so a frame never loses information by
-  overwriting an earlier one. Duplicates are re-acked, never re-delivered.
+  overwriting an earlier one. An ACK waits up to 10 ms for the app's answer, if it
+  tends to give one, so that both fit in one frame. Duplicates are re-acked, never
+  re-delivered.
 * **Loss & collisions**: an unacked segment is retransmitted after a timeout
   derived from the measured round trip, with exponential backoff + jitter so
   two waiting peers don't keep colliding. Every transmission is numbered: that
