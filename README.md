@@ -45,8 +45,9 @@ higher or lower:
 | | 1024 KiB (`--mtu 1024`) | ~12 MiB/s | ~6.2 MiB/s |
 
 The model charges the same time for any frame size. A real clipboard takes longer
-for a larger one, and may refuse it, so expect less than this from `--mtu 1024`
-and try it on your link first.
+for a larger one, and may refuse it, so expect less than this from a large `--mtu`
+and try it on your link first. `--mtu 1024` fails over RDP between `xrdp` and FreeRDP,
+where no text of more than 1 MiB gets through. `--mtu 700` works there.
 
 Measured by `python benchmarks/run.py --scale 4`, with `--mtu 1024` and `--op 100`
 for the other rows and columns, on 8 MiB of random data and 16 MiB of source code.
@@ -159,7 +160,7 @@ ssh -C -o ProxyCommand="python -m clipstream pipe" user@other-machine
 
 | flag | default | meaning |
 |---|---|---|
-| `--mtu KIB` | 256 | max data per clipboard write, after compression. The clipboard text is a third larger, so use about 70 for Win10 Cloud Clipboard (~100 KB) |
+| `--mtu KIB` | 256 | max data per clipboard write, after compression. The clipboard text is a third larger, so use about 70 for Win10 Cloud Clipboard (~100 KB), and at most 700 if the link takes 1 MiB |
 | `--poll S` | 0.005 on Windows and macOS, else 0.03 | clipboard poll interval; small writes are also held back this long, to go in one frame |
 | `--idle-timeout S` | 60 | give up when the peer is silent this long |
 | `--rewrite-pause S` | 0.1 | if another program keeps replacing our frames and the peer is silent, wait up to this long before writing them again; 0 = never wait |
@@ -210,9 +211,10 @@ clipboard can read the data.
   peers. `test_cli.py` runs two real CLI processes over a file-backed clipboard.
 * CI also runs `tests/real_clipboard.py`, which sends files and connects programs over
   the **real clipboard** of macOS and Windows, on one machine. Wayland (`wl-clipboard`)
-  was checked by hand.
-* X11 and real RDP/VNC/VM links are **untested**: smoke-test yours with a small file
-  first.
+  was checked by hand, and so was X11 (`xclip`) over RDP, between an `xrdp` session and
+  a FreeRDP client, with delay and packet loss.
+* The RDP clipboard of Windows, Microsoft's clients, and VNC, Citrix and VM links are
+  **untested**: smoke-test yours with a small file first.
 
 ```bash
 python tests/run_all.py        # everything, ~10 s
