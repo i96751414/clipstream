@@ -128,6 +128,55 @@ def test_lingers_until_the_peers_next_retry():
     assert not a.finished(now + 3) and a.finished(now + 5.1)
 
 
+def test_last_fin_is_repeated_while_the_peer_lingers():
+    """The peer lingers for 1 s, whatever our own timeout and backoff."""
+    def last_frame(payload):
+        a, b = _connected(timeout=3.0)
+        a.send.closing = b.send.closing = True
+        a.add_segment(0, a.next_raw(False, 1.5), 0)
+        _tell(a, b, 1.5)
+        _tell(b, a, 1.6)
+        b.add_segment(0, payload, F_DATA if payload else 0)
+        _tell(b, a, 1.7)
+        return a, b
+
+    def lose_acks(a, b, now, wait, count):
+        for _ in range(count):
+            assert a.closed_cleanly and not b.closed_cleanly
+            a.build_frame(Due.NOW, now)               # its ACK never arrives
+            assert b.frame_due(now + 0.99 * wait, False) == Due.NOTHING
+            now += 1.3 * wait                         # the longest, with jitter
+            assert not a.finished(now)
+            _tell(b, a, now, Due.REPEAT)
+            wait *= 2                                 # may be a slow link, or no peer
+        _tell(a, b, now)
+        assert b.closed_cleanly
+
+    for payload in (b"", b"last words"):
+        a, b = last_frame(payload)
+        lose_acks(a, b, 1.7, wait=0.3, count=4)
+        a, b = last_frame(payload)
+        b.timer.srtt = 2.0                            # one bad sample
+        b.frame_written(b.build_frame(Due.NOW, 1.7), True, 1.7)
+        lose_acks(a, b, 1.7, wait=0.7, count=3)
+
+    a, _ = _connected(timeout=3.0)                    # b may still send: no hurry
+    a.send.closing = True
+    a.add_segment(0, bytes(100_000), F_DATA)
+    f = a.build_frame(Due.NOW, 1.5)
+    a.frame_written(f, True, 1.5)
+    assert f.flags & F_FIN and a.frame_due(4.4, False) == Due.NOTHING
+
+    # A big frame may just take long to arrive. So the FIN doesn't go along with it.
+    a, b = last_frame(bytes(100_000))
+    assert not a.recv.eof and b.frame_due(4.6, False) == Due.NOTHING
+    _tell(a, b, 1.8)
+    assert b.next_raw(False, 1.8) == b""
+    b.add_segment(0, b"", 0)
+    _tell(b, a, 1.8)
+    lose_acks(a, b, 1.8, wait=0.3, count=4)
+
+
 def test_unanswered_frame_is_repeated_with_backoff():
     a, b = _connected()
     _queue(a, b"x")
