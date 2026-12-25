@@ -17,7 +17,7 @@ import warnings
 from .clipboard import Backend, ClipboardTransport, WindowsBackend, get_backend
 from .console import ConsoleHandler
 from .pipe import pipe
-from .stream import Connection, ConnectionTimeout, MAX_MTU
+from .stream import Connection, ConnectionTimeout, MAX_MTU, REWRITE_PAUSE
 from .transfer import (
     RateMeter, check_extraction_support, recv_path, send_path,
 )
@@ -56,6 +56,7 @@ def _make_conn(args, backend: Backend, active: bool) -> Connection:
         compress=not args.no_compress,
         poll=args.poll or backend.poll,
         idle_timeout=args.idle_timeout,
+        rewrite_pause=args.rewrite_pause,
     )
 
 
@@ -73,6 +74,10 @@ def _positive(text: str) -> float:
     return x
 
 
+def _not_negative(text: str) -> float:
+    return 0.0 if float(text) == 0 else _positive(text)
+
+
 def _add_common(p):
     p.add_argument("--mtu", type=_mtu, default=256,
                    help="max data per clipboard write in KiB, after compression; "
@@ -82,6 +87,10 @@ def _add_common(p):
                         f"{WindowsBackend.poll:g} on Windows, else {Backend.poll:g})")
     p.add_argument("--idle-timeout", type=_positive, default=60.0, metavar="S",
                    help="give up when the peer is silent this long (default 60)")
+    p.add_argument("--rewrite-pause", type=_not_negative, default=REWRITE_PAUSE, metavar="S",
+                   help="if other programs keep replacing our data on the clipboard and "
+                        "the peer is silent, wait up to this many seconds before "
+                        f"putting it back (default {REWRITE_PAUSE:g})")
     p.add_argument("--no-compress", action="store_true",
                    help="disable zlib compression of segments")
     p.add_argument("--password", metavar="PW",

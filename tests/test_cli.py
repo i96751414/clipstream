@@ -126,6 +126,14 @@ def test_poll_interval_depends_on_the_platform():
     assert poll(Windows(), "--poll", "0.2") == poll(Backend(), "--poll", "0.2") == 0.2
 
 
+def test_rewrite_pause_option():
+    def pause(*options):
+        args = cli._parser().parse_args(["pipe", *options])
+        return cli._make_conn(args, Backend(), active=True)._protocol._rewrite_pause
+
+    assert [pause(), pause("--rewrite-pause", "3"), pause("--rewrite-pause", "0")] == [0.1, 3, 0]
+
+
 def test_interrupt_ends_both_sides():
     for victim in ("send", "recv"):
         b = Bench()

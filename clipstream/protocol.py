@@ -22,6 +22,8 @@ ANSWER_TIMEOUT = 30.0        # stop repeating a SYN-ACK nobody answers after thi
 SMALL = 4096                 # payload of a frame that arrives about as fast as an ACK
 HOLD_PROBE = 2.0             # probe a full peer after this long without news
 REPLY_WAIT = 0.01            # hold back an ACK this long for the app's answer
+FREE_REWRITES = 8            # of replaced frames at once, if the peer stays silent
+FIRST_PAUSE = 0.01           # before the next one. Then it doubles each time
 REPLACED = 16                # timeouts, after ``io_timeout``, that a peer which may have
                              # restarted has to answer our probe
 
@@ -47,7 +49,7 @@ class Protocol:
 
     def __init__(self, active: bool, send: SendBuffer, recv: ReceiveBuffer,
                  timer: RetransmitTimer, idle_timeout: Optional[float], linger: float,
-                 io_timeout: float):
+                 io_timeout: float, rewrite_pause: float):
         self.role = ROLE_ACTIVE if active else ROLE_PASSIVE
         # high half: the active peer's nonce; low half: the passive peer's
         self.session = (secrets.randbelow(0xFFFFFFFF) + 1) << 32 if active else 0
@@ -62,10 +64,16 @@ class Protocol:
         self._keepalive = min(10.0, idle_timeout / 4) if idle_timeout else None
         self._linger = linger
         self._io_timeout = io_timeout    # how long the peer's clipboard may be busy
+        self._rewrite_pause = rewrite_pause
 
         # what we owe the peer
         self._owe_now = active           # write a frame at once (SYN, ACK, ...)
         self._owe_later = False          # ... when the retransmit timer fires
+
+        self._clobbered = False          # foreign content replaced a frame, and we are
+                                         # still waiting for an answer
+        self._rewrites = 0               # written because of that, since the peer's last frame
+        self._rewrite_from = 0.0         # don't write only because of that before then
 
         self._tx = 0                     # number of the last frame we built
         self._peer_tx = 0                # ... and of the newest from the peer
@@ -200,6 +208,7 @@ class Protocol:
                 self._peer_tx = f.tx
                 self._syn_at = now
                 self._owe_now = True
+                self._rewrites, self._rewrite_from = 0, 0.0
         elif self.state == State.ESTABLISHED and not same_peer:
             # Our peer may have restarted. But this can also be an old frame, or
             # someone else who can't know of us, so see if ours still answers.
@@ -283,6 +292,7 @@ class Protocol:
         self._peer_tx = f.tx
         self._last_heard = now
         self._rival, self._probed_at = False, None
+        self._rewrites, self._rewrite_from = 0, 0.0
         self.timer.reset_backoff()
 
     def _set_closed(self, now: float):
@@ -326,7 +336,9 @@ class Protocol:
             self._fin_after_eof = self.recv.eof
 
     def frame_due(self, now: float, clobbered: bool) -> Due:
-        """``clobbered``: foreign text has replaced a frame on the clipboard."""
+        """``clobbered``: foreign content has replaced a frame on the clipboard since
+        the last call. Then rewrite it at once, but not all the time if a program does
+        that to every frame and the peer doesn't answer any more."""
         if self.error is not None or self.state == State.LISTEN:
             return Due.NOTHING
         if self.state == State.SYN_RCVD and now - self._syn_at > ANSWER_TIMEOUT:
@@ -336,8 +348,9 @@ class Protocol:
         cur = self.send.current
         waiting = (cur is not None or self._owe_later or self._ping_due(now)
                    or self.state in (State.SYN_SENT, State.SYN_RCVD))
+        self._clobbered = waiting and (self._clobbered or clobbered)
         if (self._owe_now or (cur is not None and not cur.first_tx)
-                or (clobbered and waiting)):
+                or (self._clobbered and now >= self._rewrite_from)):
             return Due.NOW
         return Due.REPEAT if waiting and self.timer.expired(now) else Due.NOTHING
 
@@ -345,6 +358,13 @@ class Protocol:
         """The frame to write now. It says everything the peer needs to know."""
         if due == Due.REPEAT:
             self.timer.back_off()
+        if self._clobbered:
+            self._clobbered = False
+            self._rewrites += 1
+            extra = self._rewrites - FREE_REWRITES
+            if extra >= 0:
+                self._rewrite_from = now + min(FIRST_PAUSE * 2 ** min(extra, 30),
+                                               self._rewrite_pause)
         self._tx += 1
         self._owe_now = self._owe_later = False
         flags, seq, payload = F_ACK, 0, b""
