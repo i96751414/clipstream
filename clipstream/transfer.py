@@ -28,12 +28,19 @@ class _ConnWriter:
         self.conn = conn
         self.n = 0
         self.progress = progress
+        self.failed = False  # then drop the rest: see send_path()
 
     def write(self, data: bytes) -> int:
-        self.conn.send(bytes(data))
-        self.n += len(data)
-        if self.progress:
-            self.progress(self.conn.bytes_acked)
+        if self.failed:
+            return len(data)
+        try:
+            self.conn.send(bytes(data))
+            self.n += len(data)
+            if self.progress:
+                self.progress(self.conn.bytes_acked)
+        except BaseException:
+            self.failed = True
+            raise
         return len(data)
 
 
@@ -84,7 +91,14 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
         # (Streaming modes only need write(); the type stubs ask for a whole file.)
         with tarfile.open(  # type: ignore[call-overload]
                 fileobj=writer, mode="w|", bufsize=10240) as tar:
-            tar.add(path, arcname=arcname, recursive=True)
+            try:
+                tar.add(path, arcname=arcname, recursive=True)
+                tar.close()
+            except BaseException:
+                # Closing the archive writes what it has buffered. With a stalled
+                # peer that would block, and the peer never hear of the failure.
+                writer.failed = True
+                raise
         conn.send_eof()
         while not conn.wait_sent(timeout=0.25):
             if progress:

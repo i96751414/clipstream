@@ -125,6 +125,22 @@ def test_interrupt_ends_both_sides():
         finish(other, 1, "reset by peer: interrupted")
 
 
+def test_interrupt_while_the_peer_is_stalled():
+    if WINDOWS:
+        return  # no SIGSTOP
+    b = Bench()
+    b.make(60_000_000)
+    r = b.cli("recv", "--dest", b.dst)
+    s = b.cli("send", b.src)
+    b.started()
+    r.send_signal(signal.SIGSTOP)
+    time.sleep(0.5)  # until the send buffer is full
+    interrupt(s)
+    finish(s, 130, "interrupted", timeout=8)
+    r.kill()
+    r.communicate()
+
+
 def test_interrupt_while_waiting_for_peer():
     b = Bench()
     r = b.cli("recv", "--dest", b.dst)
