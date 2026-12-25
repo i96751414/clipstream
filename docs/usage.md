@@ -46,7 +46,8 @@ python clip.py install ./tools/clipstream
 python ./tools/clipstream recv --dest ./incoming
 ```
 
-It never changes a folder that exists. For a newer version, delete the old one first.
+It never changes a folder that exists. For a newer version, delete the old one first. Only the pasted
+script has `install`: any other copy of clipstream consists of files already.
 
 `clipstream bootstrap --print > clip.py` writes the script directly, without the clipboard.
 Not in Windows PowerShell 5, whose `>` writes UTF-16, which Python can't run: use `cmd` there.

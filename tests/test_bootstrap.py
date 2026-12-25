@@ -48,10 +48,10 @@ def failed(p, why):
     return p.returncode == 1 and why in p.stderr and "Traceback" not in p.stderr
 
 
-def check_is_the_whole_tool(python, text):
+def check_is_the_whole_tool(python, text, commands="{send,recv,pipe,bootstrap}"):
     """``python`` runs a copy with the given arguments; ``text`` is what it was made of."""
     p = python("--help")
-    assert p.returncode == 0 and "{send,recv,pipe,bootstrap,install}" in p.stdout, p
+    assert p.returncode == 0 and commands in p.stdout, p
     assert failed(python("send", "nope"), "nope")  # passes on the exit status
     p = python("bootstrap", "--print")
     assert (p.returncode, p.stdout) == (0, text), p.stderr  # can make another
@@ -65,7 +65,7 @@ def test_script_is_the_whole_tool():
                           ("copy.py", "\n"), ("zipfile.py", "\n"),
                           ("msvcrt.py", "\n"), ("fcntl.py", "\n")):
         f = Pasted(text, name, newline)
-        check_is_the_whole_tool(f.run, text)
+        check_is_the_whole_tool(f.run, text, "{send,recv,pipe,bootstrap,install}")
         assert f.files() == set()  # it writes nothing
 
 
@@ -111,8 +111,15 @@ def test_install():
     p = f.run("install", folder)
     assert p.returncode == 0 and f'python "{folder}"' in p.stderr, p
     check_is_the_whole_tool(lambda *args: f.python(folder, *args), text)
-    assert f.python(folder, "install", "third").returncode == 0
-    check_is_the_whole_tool(lambda *args: f.python("third", *args), text)
+
+
+def test_only_the_script_can_install():
+    f = Pasted(bootstrap.script())
+    assert f.run("install", "folder").returncode == 0
+    for copy in (["folder"], ["-m", "clipstream"]):
+        p = f.python(*copy, "install", "other", PYTHONPATH=ROOT)
+        assert p.returncode == 2 and "invalid choice: 'install'" in p.stderr, p
+    assert f.files() == {"folder"}
 
 
 def test_install_never_touches_what_exists():
@@ -156,7 +163,7 @@ def test_stopped_install_leaves_nothing():
         folder = os.path.join(tempfile.mkdtemp(), "new")
         code = ("import sys, time; from clipstream import bootstrap, cli\n"
                 "bootstrap._write = lambda *_: (print('writing', flush=True), time.sleep(20))\n"
-                "sys.exit(cli.main(['install', sys.argv[1]]))")
+                "sys.exit(cli.main(['install', sys.argv[1]], pasted=True))")
         p = subprocess.Popen([sys.executable, "-c", code, folder], cwd=ROOT, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p.stdout.readline()

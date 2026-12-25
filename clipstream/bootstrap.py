@@ -4,7 +4,8 @@
   the package from memory, and writes nothing.
 * :func:`install`: a folder that Python can run, which starts a little faster.
 
-Both take the same arguments as the ``clipstream`` command, and can make more copies.
+Both take the same arguments as the ``clipstream`` command, and can make more scripts.
+Only the script also has the command ``install``: other copies are files already.
 """
 
 from __future__ import annotations
@@ -79,7 +80,7 @@ def run(sha256, data):
         sys.exit("this script is damaged: copy it again")
     sys.meta_path.insert(0, Package(zlib.decompress(data)))
     from clipstream.cli import main
-    sys.exit(main())
+    sys.exit(main(pasted=True))
 
 
 run("%s", """

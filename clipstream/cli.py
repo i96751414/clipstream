@@ -105,7 +105,7 @@ def _add_common(p):
                    help="log every frame, and the time of each message")
 
 
-def _parser() -> argparse.ArgumentParser:
+def _parser(pasted: bool = False) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="clipstream",
         description="Transfer files/folders, or connect programs, over a shared clipboard "
@@ -137,15 +137,17 @@ def _parser() -> argparse.ArgumentParser:
                     help="write the script to stdout, and leave the clipboard alone")
     pb.set_defaults(debug=False)
 
-    pi = sub.add_parser("install", help="write clipstream itself to a new folder, to run as "
-                                        "`python FOLDER`")
-    pi.add_argument("folder", help="the folder to make; must not exist yet")
-    pi.set_defaults(debug=False)
+    if pasted:
+        pi = sub.add_parser("install", help="write clipstream itself to a new folder, to run "
+                                            "as `python FOLDER`")
+        pi.add_argument("folder", help="the folder to make; must not exist yet")
+        pi.set_defaults(debug=False)
     return ap
 
 
-def main(argv=None):
-    args = _parser().parse_args(argv)
+def main(argv=None, pasted=False):
+    """``pasted``: this is the script that `bootstrap` makes, which can also `install`."""
+    args = _parser(pasted).parse_args(argv)
     _show_messages(args.debug)
     if args.cmd in ("bootstrap", "install"):
         return _make_copy(args)
