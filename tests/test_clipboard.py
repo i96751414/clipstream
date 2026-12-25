@@ -66,25 +66,42 @@ class _FakeWin:
         self.busy = self.reject = False
         self.opened = 0
         self.mem, self.clip = {}, None
+        self.windows, self.no_windows = set(), False
+        self.opened_by = self.owner = None
 
-    def OpenClipboard(self, _):
+    def CreateWindowExW(self, *args):
+        assert len(args) == 12 and args[1] == "STATIC"
+        assert args[8] == -3, "a window that could be seen"  # HWND_MESSAGE
+        if self.no_windows:
+            return None
+        hwnd = max(self.windows, default=100) + 1
+        self.windows.add(hwnd)
+        return hwnd
+
+    def DestroyWindow(self, hwnd):
+        assert not self.opened, "destroyed while it has the clipboard open"
+        self.windows.remove(hwnd)
+
+    def OpenClipboard(self, hwnd):
         if self.busy:
             return 0
+        assert hwnd is None or hwnd in self.windows
         self.opened += 1
+        self.opened_by = hwnd
         return 1
 
     def CloseClipboard(self):
         self.opened -= 1
 
     def EmptyClipboard(self):
-        self.clip = None
+        self.clip, self.owner = None, self.opened_by
 
     def GetClipboardData(self, _):
         return self.clip
 
     def SetClipboardData(self, _, h):
-        if self.reject:
-            return None
+        if self.reject or not (self.owner or self.no_windows):
+            return None  # the latter as documented
         self.clip = h
         return h
 
@@ -116,7 +133,11 @@ def test_windows_backend_logic():
         raises(cb.TransportBusy, b.write, "x")
         assert len(w.mem) == before, "leaked global memory"
         assert w.opened == 0, "clipboard left open"
+        assert not w.windows, "leaked a window"
         setattr(w, flag, False)
+    w.no_windows = True
+    b.write("no owner")  # in case this Windows accepts it
+    assert b.read() == "no owner"
     w.busy = True
     assert b.read() is None
 
