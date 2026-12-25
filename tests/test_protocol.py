@@ -207,6 +207,31 @@ def test_transient_clipboard_failures():
     one_way(Flaky(s), Flaky(s), rand_bytes(40_000), mtu=1024)
 
 
+def test_image_copied_over_a_frame_is_noticed():
+    """Like any other foreign content, without waiting for the timeout."""
+    class Imaged(Slot):
+        armed = False
+
+        def write(self, text):
+            super().write(text)
+            if self.armed:
+                self.armed = False
+                threading.Timer(0.05, self.slot.write, ("",)).start()
+
+    for tokens in (True, False):
+        s = SharedSlot()
+        ta = Imaged(s, tokens=tokens)
+        a, b = connect(ta, Slot(s, tokens=tokens), rtx_base=5.0, rtx_cap=5.0)
+        _kill(b)                           # so that the frame stays there, unread
+        time.sleep(0.05)
+        writes, ta.armed = ta.writes, True
+        a.send(b"x")
+        wait_for(lambda: ta.writes == writes + 2, 2.0)
+        time.sleep(0.1)
+        assert ta.writes == writes + 2     # and only rewritten once
+        a._stop.set()
+
+
 def test_failed_read_is_retried_at_once():
     """The change must not count as seen before it was actually read."""
     class FailOnce(Slot):

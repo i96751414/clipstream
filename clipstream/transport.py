@@ -2,7 +2,9 @@
 
 A transport is a single shared text slot, such as a clipboard, with three operations:
 
-* ``read()``  -> current text (or ``None`` if empty / unreadable)
+* ``read()``  -> current text; ``""`` if there certainly is none, as when someone
+  copied an image, so that a frame it replaced is known to be lost; ``None`` if the
+  slot can't be read right now, so look again
 * ``write(text)``
 * ``token()`` -> a cheap monotonically-changing value when the content may
   have changed, or ``None`` if the platform can't offer one (then the engine

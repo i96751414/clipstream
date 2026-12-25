@@ -24,13 +24,33 @@ def _backend(copy="pass", paste="pass"):
 
 def test_command_results():
     assert _backend(paste="print('hi', end='')").read() == "hi"
-    assert _backend(paste="sys.exit(1)").read() is None  # empty / not text
+    b = _backend(paste="sys.exit(1)")
+    assert b.read() is None                # may be any failure
+    for formats, text in (("print('TARGETS\\nimage/png')", ""),
+                          ("print('TARGETS\\nUTF8_STRING\\nSTRING')", None),  # refused
+                          ("print('\\x01\\x02')", None),  # not a list of names
+                          ("print('TARGETS'); sys.exit(1)", None), ("", None)):
+        b.list_cmd = [sys.executable, "-c", "import sys\n" + formats]
+        assert b.read() == text, formats
     _backend(copy="assert sys.stdin.read() == 'data'").write("data")
     raises(cb.TransportBusy, _backend(copy="sys.exit(3)").write, "x")
     missing = _Fake()
     missing.copy_cmd = missing.paste_cmd = ["/nonexistent-helper"]
     for call in (missing.read, lambda: missing.write("x")):
         assert not isinstance(raises(cb.TransportError, call), cb.TransportBusy)
+
+
+def test_xclip_is_asked_for_the_formats():
+    b, calls = cb.XclipBackend(), []
+
+    def run(cmd, **kw):
+        calls.append(cmd[1:])
+        listing = cmd[-2:] == ["-t", "TARGETS"]
+        return subprocess.CompletedProcess(cmd, int(not listing), b"TARGETS\nimage/png\n")
+    b._run = run
+    assert b.read() == ""
+    show = ["-selection", "clipboard", "-o"]
+    assert calls == [show, [*show, "-t", "TARGETS"]]
 
 
 def test_stuck_helper_is_killed():
@@ -63,7 +83,7 @@ class _FakeWin:
     """Just enough user32/kernel32 for WindowsBackend's read and write."""
 
     def __init__(self):
-        self.busy = self.reject = False
+        self.busy = self.reject = self.unreadable = False
         self.opened = 0
         self.mem, self.clip = {}, None
         self.windows, self.no_windows = set(), False
@@ -96,7 +116,12 @@ class _FakeWin:
     def EmptyClipboard(self):
         self.clip, self.owner = None, self.opened_by
 
+    def IsClipboardFormatAvailable(self, _):
+        return self.clip is not None
+
     def GetClipboardData(self, _):
+        if self.unreadable:
+            return None
         return self.clip
 
     def SetClipboardData(self, _, h):
@@ -138,6 +163,10 @@ def test_windows_backend_logic():
     w.no_windows = True
     b.write("no owner")  # in case this Windows accepts it
     assert b.read() == "no owner"
+    w.unreadable = True
+    assert b.read() is None  # there is text, so try again
+    w.clip = None
+    assert b.read() == ""    # an image, say
     w.busy = True
     assert b.read() is None
 
