@@ -48,18 +48,26 @@ METRICS = {
 # -- what is measured (runs in a child process) ------------------------------
 class SlowSlot:
     """One peer's view of the shared clipboard."""
+    jitter = 0.0  # see --jitter
 
     def __init__(self, shared, tokens, op):
         self.shared, self.tokens, self.op = shared, tokens, op
         self.reads = self.writes = 0
 
     def read(self):
-        time.sleep(self.op)
+        # The text is fetched somewhere in between. Taking it at the end would let a
+        # peer that is always reading see each frame early, faster than is possible.
+        self.spend(self.op / 2)
+        text = self.shared["text"]
+        self.spend(self.op / 2)
         self.reads += 1
-        return self.shared["text"]
+        return text
+
+    def spend(self, seconds):
+        time.sleep(seconds * random.uniform(1 - self.jitter, 1 + self.jitter))
 
     def write(self, text):
-        time.sleep(self.op)
+        self.spend(self.op)
         self.writes += 1
         with self.shared["lock"]:
             self.shared["text"] = text
@@ -148,7 +156,8 @@ def child(source, what, args):
     env = dict(os.environ, PYTHONPATH=source, PYTHONDONTWRITEBYTECODE="1")
     out = subprocess.run([sys.executable, os.path.abspath(__file__),
                           "--child", what, "--op", str(args.op),
-                          "--mtu", str(args.mtu), "--scale", str(args.scale)],
+                          "--mtu", str(args.mtu), "--scale", str(args.scale),
+                          "--jitter", str(args.jitter)],
                          env=env, stdout=subprocess.PIPE, text=True, timeout=120, check=True)
     return json.loads(out.stdout)
 
@@ -207,9 +216,17 @@ def main():
     ap.add_argument("--scale", type=int, default=1, metavar="N",
                     help="send N times as much random and source data; needed to "
                          "fill enough large frames (default 1)")
+    ap.add_argument("--jitter", type=int, default=0, metavar="PCT",
+                    help="vary the time per read or write by up to this much (default 0). "
+                         "With fixed times the polling of both ends can get in step, for "
+                         "better or worse. Varying them avoids that, but results then "
+                         "differ by 10%% or more from run to run: take 15 rounds or more")
     ap.add_argument("--child", help=argparse.SUPPRESS)
     args = ap.parse_args()
+    if not 0 <= args.jitter <= 100:
+        ap.error("--jitter must be from 0 to 100")
     if args.child:
+        SlowSlot.jitter = args.jitter / 100
         print(json.dumps(measure_frames(args.mtu) if args.child == "frames"
                          else measure_transfer(args.child, args.op / 1000, args.mtu,
                                                 args.scale)))
