@@ -186,6 +186,33 @@ def test_failure_is_not_held_up_by_a_stalled_peer():
         assert conn.reason == "disk read error" and conn.room == 1, (method, conn.room)
 
 
+def test_symlink_to_send_is_followed():
+    src = _tree(**{"v1.bin": b"payload"})
+    os.mkdir(os.path.join(src, "dir"))
+    with open(os.path.join(src, "dir", "f"), "wb") as fh:
+        fh.write(b"inner")
+    try:
+        os.symlink("f", os.path.join(src, "dir", "inside"))
+        os.symlink("v1.bin", os.path.join(src, "latest.bin"))
+        os.symlink("dir", os.path.join(src, "folder"), target_is_directory=True)
+        os.symlink("latest.bin", os.path.join(src, "chain"))
+    except OSError:
+        return  # Windows without the right to create them
+    dst = tempfile.mkdtemp(prefix="cs_dst_")
+    # A trailing separator, as added by a shell's completion, makes no difference.
+    for name in ("latest.bin", "chain", "folder" + os.sep):
+        res, _ = _transfer(os.path.join(src, name), dst)
+        assert isinstance(res["send"], int) and isinstance(res["recv"], int), res
+    for name, data in (("latest.bin", b"payload"), ("chain", b"payload"),
+                       ("folder/f", b"inner")):
+        path = os.path.join(dst, name)
+        assert not os.path.islink(path), name
+        with open(path, "rb") as fh:
+            assert fh.read() == data, name
+    assert not os.path.islink(os.path.join(dst, "folder"))
+    assert os.readlink(os.path.join(dst, "folder", "inside")) == "f"
+
+
 def test_unsafe_entries():
     src = _tree(ok=b"fine")
     os.symlink("/etc/passwd", os.path.join(src, "link"))
