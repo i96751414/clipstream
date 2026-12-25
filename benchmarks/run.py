@@ -101,14 +101,16 @@ def make_payload(kind, where, scale):
 
 
 def measure_transfer(name, op, mtu, scale):
-    from clipstream import Connection
+    from clipstream import Connection, clipboard
     from clipstream.transfer import recv_path, send_path
 
     kind, tokens = TRANSFERS[name]
     shared = {"text": None, "n": 0, "lock": threading.Lock()}
     ends = SlowSlot(shared, tokens, op), SlowSlot(shared, tokens, op)
-    # Same settings as the command line tool.
-    a, b = (Connection(t, active=t is ends[0], poll=0.03, mtu=mtu * 1024) for t in ends)
+    # Same settings as the command line tool. (Older versions always polled every 30 ms.)
+    platform = clipboard.WindowsBackend if tokens else clipboard.Backend
+    a, b = (Connection(t, active=t is ends[0], poll=getattr(platform, "poll", 0.03),
+                       mtu=mtu * 1024) for t in ends)
     with tempfile.TemporaryDirectory(prefix="clipstream_bench_") as tmp:
         path = make_payload(kind, tmp, scale)
         b.start()

@@ -23,6 +23,7 @@ HELPER_TIMEOUT = 5.0  # seconds before a stuck clipboard helper is killed
 
 class Backend:
     name = "base"
+    poll = 0.03  # seconds between looks at the clipboard, unless told otherwise
 
     def read(self) -> Optional[str]:
         raise NotImplementedError
@@ -40,6 +41,7 @@ class Backend:
 # --------------------------------------------------------------------------
 class WindowsBackend(Backend):
     name = "windows"
+    poll = 0.005  # while nothing changes, that only calls token(), which is cheap
     CF_UNICODETEXT = 13
     GMEM_MOVEABLE = 0x0002
     HWND_MESSAGE = -3  # as the parent: for a window that is never shown
