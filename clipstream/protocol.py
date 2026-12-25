@@ -20,6 +20,8 @@ from .timer import RetransmitTimer
 
 ANSWER_TIMEOUT = 30.0        # stop repeating a SYN-ACK nobody answers after this
 HOLD_PROBE = 2.0             # probe a full peer after this long without news
+REPLACED = 16                # timeouts, after ``io_timeout``, that a peer which may have
+                             # restarted has to answer our probe
 
 
 class State(enum.Enum):
@@ -42,7 +44,8 @@ class Protocol:
     ``rst_reason`` is set, the peer still has to be told."""
 
     def __init__(self, active: bool, send: SendBuffer, recv: ReceiveBuffer,
-                 timer: RetransmitTimer, idle_timeout: Optional[float], linger: float):
+                 timer: RetransmitTimer, idle_timeout: Optional[float], linger: float,
+                 io_timeout: float):
         self.role = ROLE_ACTIVE if active else ROLE_PASSIVE
         # high half: the active peer's nonce; low half: the passive peer's
         self.session = (secrets.randbelow(0xFFFFFFFF) + 1) << 32 if active else 0
@@ -56,6 +59,7 @@ class Protocol:
         self._idle_timeout = idle_timeout or None
         self._keepalive = min(10.0, idle_timeout / 4) if idle_timeout else None
         self._linger = linger
+        self._io_timeout = io_timeout    # how long the peer's clipboard may be busy
 
         # what we owe the peer
         self._owe_now = active           # write a frame at once (SYN, ACK, ...)
@@ -65,6 +69,9 @@ class Protocol:
         self._peer_tx = 0                # ... and of the newest from the peer
         self._last_heard = 0.0
         self._syn_at = 0.0               # when the newest SYN came
+        self._rival = False              # another peer wants to connect, and ours has
+                                         # been silent since
+        self._probed_at: Optional[float] = None  # when we first asked it after that
         self._closed_at: Optional[float] = None
         self._repeat_gap = 0.0           # longest wait for a repeated frame since
         self._fin_after_eof = False      # every frame with our FIN acks theirs
@@ -122,8 +129,13 @@ class Protocol:
 
     def check_alive(self, now: float) -> bool:
         """Fail if the peer has been silent for too long -> False if so."""
-        if (self._idle_timeout and self.state == State.ESTABLISHED
-                and now - self._last_heard > self._idle_timeout):
+        if self.state != State.ESTABLISHED:
+            return True
+        if (self._probed_at is not None and now - self._probed_at
+                > self._io_timeout + REPLACED * self.timer.timeout()):
+            self.fail("peer restarted with a new connection")
+            return False
+        if self._idle_timeout and now - self._last_heard > self._idle_timeout:
             self.fail(f"no response from peer for {self._idle_timeout:g}s")
             return False
         return True
@@ -131,6 +143,8 @@ class Protocol:
     def frame_written(self, f: Frame, ok: bool, now: float):
         if ok:
             self.timer.frame_sent(f.tx, now)
+            if self._rival and self._probed_at is None:
+                self._probed_at = now
         else:
             self._owe_now = True  # clipboard busy: try again next poll
 
@@ -175,7 +189,12 @@ class Protocol:
                 self._syn_at = now
                 self._owe_now = True
         elif self.state == State.ESTABLISHED and not same_peer:
-            self.fail("peer restarted with a new connection", tell_peer=False)
+            # Our peer may have restarted. But this can also be an old frame, or
+            # someone else who can't know of us, so see if ours still answers.
+            if not self._rival:
+                self._rival = True
+                self._owe_now = True
+                self.timer.reset_backoff()
 
     def _on_refused(self, f: Frame):
         if self.role == ROLE_PASSIVE:
@@ -247,6 +266,7 @@ class Protocol:
     def _heard(self, f: Frame, now: float):
         self._peer_tx = f.tx
         self._last_heard = now
+        self._rival, self._probed_at = False, None
         self.timer.reset_backoff()
 
     def _set_closed(self, now: float):
@@ -323,6 +343,8 @@ class Protocol:
     def _ping_due(self, now: float) -> bool:
         if self.state != State.ESTABLISHED:
             return False
+        if self._rival:
+            return True
         silent = now - self._last_heard
         if self.send.peer_hold and self.send.has_unsent:
             return silent >= HOLD_PROBE
