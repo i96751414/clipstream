@@ -218,10 +218,10 @@ class Protocol:
                 self.timer.reset_backoff()
 
     def _on_refused(self, f: Frame):
-        if self.role == ROLE_PASSIVE:
-            self.state, self.session = State.LISTEN, 0  # that peer gave up
+        if self.role == ROLE_PASSIVE and f.session != self.session:
+            self.state, self.session = State.LISTEN, 0  # it gave up waiting for us
             self._owe_now = False
-        else:
+        else:  # if we are the passive side, our peer was connected, but not for long
             self.fail(self._rst_text(f), tell_peer=False)
 
     def _on_syn_ack(self, f: Frame, now: float):
