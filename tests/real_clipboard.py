@@ -40,16 +40,20 @@ def check_back_end():
     code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
             "from clipstream.clipboard import get_backend\n"
             "get_backend().write(sys.argv[2])")
-    if b.name == "windows":
+    if b.name in ("windows", "macos"):
         assert b.token() is not None
-    before = b.token()
+
+    def count():
+        # What macOS adds changes in any case.
+        return b.token() >> 32 if b.name == "macos" else b.token()
+    before = count()
     time.sleep(1)
-    assert b.token() == before, "the counter changes by itself"
+    assert count() == before, "the counter changes by itself"
     for i in range(20):
-        before = b.token()
+        before = count()
         subprocess.run([sys.executable, "-c", code, ROOT, f"from outside {i}"],
                        check=True, timeout=30)
-        assert before is None or b.token() != before, "the counter missed a change"
+        assert before is None or count() != before, "the counter missed a change"
         assert b.read() == f"from outside {i}"
     print(f"{b.name}: counter {b.token()}, looks every {b.poll * 1000:g} ms")
 

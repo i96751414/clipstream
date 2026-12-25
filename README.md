@@ -26,15 +26,15 @@ The levers that *do* help, and which clipstream pulls, are therefore:
    only kept when it actually shrinks the data). The MTU limits the
    *compressed* size: a segment takes in data until its frame is full (at most
    4 MiB of input), and is prepared while the previous one awaits its ACK.
-3. **Fast change-detection** — on Windows, `GetClipboardSequenceNumber()` lets
-   a peer notice "nothing changed" without reading the (large) clipboard, so
-   the poll loop is cheap and can run every 5 ms (or as often as Windows' timers
-   allow, which may be every 15 ms). Linux/macOS fall back to content polling, every
-   30 ms.
+3. **Fast change-detection** — Windows and macOS have a change counter
+   (`GetClipboardSequenceNumber()`, `NSPasteboard.changeCount`). It lets a peer notice
+   "nothing changed" without reading the (large) clipboard, so the poll loop is cheap
+   and can run every 5 ms (or as often as Windows' timers allow, which may be every
+   15 ms). Linux falls back to content polling, every 30 ms.
 
-Modelled throughput on Linux and macOS (one shared slot where every clipboard read or
-write takes a fixed time). With polling every 5 ms, as on Windows, it is about 10% more
-on average. How the polling of both ends falls into step makes single figures up to 20%
+Modelled throughput on Linux (one shared slot where every clipboard read or write
+takes a fixed time). With polling every 5 ms, as on Windows and macOS, it is about 10%
+more on average. How the polling of both ends falls into step makes single figures up to 20%
 higher or lower:
 
 | data | frame size | 50 ms per op | 100 ms per op |
@@ -152,7 +152,7 @@ ssh -C -o ProxyCommand="python -m clipstream pipe" user@other-machine
 | flag | default | meaning |
 |---|---|---|
 | `--mtu KIB` | 256 | max data per clipboard write, after compression. The clipboard text is a third larger, so use about 70 for Win10 Cloud Clipboard (~100 KB) |
-| `--poll S` | 0.005 on Windows, else 0.03 | clipboard poll interval; small writes are also held back this long, to go in one frame |
+| `--poll S` | 0.005 on Windows and macOS, else 0.03 | clipboard poll interval; small writes are also held back this long, to go in one frame |
 | `--idle-timeout S` | 60 | give up when the peer is silent this long |
 | `--rewrite-pause S` | 0.1 | if another program keeps replacing our frames and the peer is silent, wait up to this long before writing them again; 0 = never wait |
 | `--no-compress` | off | skip zlib (use for already-compressed data) |

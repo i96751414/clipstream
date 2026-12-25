@@ -29,8 +29,8 @@ MIB = 1024 * 1024
 
 # name -> (payload, does the platform have a cheap change counter?)
 TRANSFERS = {
-    "random/token": ("random", True),    # Windows
-    "random/poll": ("random", False),    # Linux, macOS
+    "random/token": ("random", True),    # Windows, macOS
+    "random/poll": ("random", False),    # Linux
     "source/token": ("source", True),
     "source/poll": ("source", False),
     "small-files/poll": ("files", False),
