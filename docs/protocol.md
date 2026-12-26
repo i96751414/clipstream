@@ -52,7 +52,8 @@ round trip, with exponential backoff and jitter, so that two waiting peers don't
 exact, exposes old frames, and makes retransmissions distinct text, so that sync tools don't skip them
 as unchanged.
 
-**Flow control.** A receiver with 8 MiB of unread data asks the sender to pause.
+**Flow control.** A receiver with 8 MiB of unread data asks the sender to pause. If that goes on sending, what
+it sends is neither taken nor acknowledged.
 
 ## Wire format
 
@@ -77,16 +78,23 @@ reject foreign content, such as someone's Ctrl+C, without decoding it.
 
 All numbers are big-endian.
 
+The payload of a SYN holds options: for each a number (1 byte), a length (2 bytes) and a value. An option that is
+unknown is ignored, and so are all of them by versions before 3.1. So more can be added without a new protocol version.
+
+| option | meaning |
+|---:|---|
+| 1 | the name of what the app does. `send`, `recv`, `pipe` and `forward` give their own. A side that expects another refuses the connection |
+
 | flag | meaning |
 |---|---|
-| `SYN` | handshake |
+| `SYN` | handshake; the payload holds options |
 | `ACK` | `ack` is meaningful; set on all but the first SYN |
 | `DATA` | carries a segment |
 | `FIN` | this segment is the last of the stream |
 | `RST` | abort; the payload may hold the reason |
 | `ZLIB` | the payload is compressed |
 | `PING` | please answer with any frame |
-| `HOLD` | the receive buffer is full: send no new data |
+| `HOLD` | the receive buffer is full: send no new data. It wouldn't be accepted |
 
 Both ends must run the same protocol version.
 
@@ -105,14 +113,15 @@ stateDiagram-v2
 
 Both sides contribute to the session id. The passive side reports a connection only after the peer has
 answered it, so frames left on the clipboard by an earlier run can't connect to it. At worst it answers
-one for 30 s. The last ACK of the handshake also waits up to 10 ms, to carry the first data.
+one for 30 s. If the options of a SYN don't fit, it answers with RST and goes on listening, for the same reason. The last ACK of the handshake also waits up to 10 ms, to carry the first data.
 
 ## Closing
 
 FIN is numbered like data, so the end of a stream is delivered as reliably as the rest. The side that
 sent the last ACK lingers about a second in case it got lost, or up to 5 s if the other keeps retrying.
 
-`send` succeeds only after the receiver has extracted everything.
+`send` succeeds only after the receiver has extracted everything. In the last frame, `recv` tells it what it has
+left out.
 
 ## When things go wrong
 
@@ -140,6 +149,7 @@ happen now and then.
 | [`frame.py`](../clipstream/frame.py) | the wire format |
 | [`protocol.py`](../clipstream/protocol.py) | the state machine: what a frame means, what to write next |
 | [`timer.py`](../clipstream/timer.py) | when to retransmit |
+| [`pacing.py`](../clipstream/pacing.py) | when to hold a frame back for a moment |
 | [`stream.py`](../clipstream/stream.py) | `Connection`, which runs it all in a thread |
 
 [Performance](performance.md) covers what the single slot means for the speed.

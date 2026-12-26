@@ -14,4 +14,4 @@ __all__ = [
     "ClipboardBusy", "ClipboardError", "ClipboardTransport",
     "Transport", "TransportBusy", "TransportError", "get_backend",
 ]
-__version__ = "3.0.0"
+__version__ = "3.1.0"

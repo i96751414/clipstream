@@ -42,8 +42,9 @@ cli ──> transfer, pipe ──> stream ──> frame, secure, transport
 | `stream` | `Connection`: public API, engine thread, locking; wires up the parts below |
 | `protocol` | the state machine: what a frame means, what to write next. No I/O, threads or clock |
 | `buffers` | the two directions: queued, in flight, received |
-| `segment` | cutting and compressing the stream into segments |
+| `segment` | cutting and compressing the stream into segments, from a `Source` |
 | `timer` | when to retransmit |
+| `pacing` | when to hold back an ACK, a rewrite or a quick second frame |
 | `link` | reading and writing frames through a `Transport` |
 | `transport` | the port: what the core needs from a clipboard, and its errors |
 | `clipboard` | platform back ends behind `Backend`, and the real `Transport` |

@@ -18,9 +18,17 @@ another password, or a version of clipstream with another protocol.
 
 **`no clipboard helper found`**: on Linux, install `wl-clipboard`, `xclip` or `xsel`.
 
+## The commands don't fit together
+
+**`expected ... on the other side, but found ...`**: `send` needs `recv` on the other side, and `pipe` and `forward` need the same
+command. The side that was started first goes on waiting, so just run the right command on the other. If it
+waits for long, it also mentions this. A version before 3.1 doesn't say what it runs, so with one of those a
+wrong command may only show later, or not at all.
+
 ## It connects, but no data arrives
 
-The link probably refuses texts of that size. Lower `--mtu` on the side that sends:
+The link probably refuses texts of that size. After 60 s, the side that sends then says that `a frame ... never
+arrived`. Lower `--mtu` there:
 
 | link | largest text | use |
 |---|---|---|

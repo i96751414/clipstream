@@ -17,7 +17,7 @@ it aborts the connection instead, so the peer can't take a partial stream for a 
 | method | what it does |
 |---|---|
 | `connect(timeout=30)` | wait for the handshake |
-| `send(data, timeout=None)` | queue data, blocking while the send buffer is full |
+| `send(data, timeout=None)` | queue data, blocking while the send buffer is full. After a timeout, `sent` of the exception says how many bytes will still be delivered: go on after those |
 | `recv(n=None, timeout=None)` | up to `n` bytes, or all there are; `b""` only at the end of the stream |
 | `recv_exact(n, timeout=None)` | exactly `n` bytes, or fewer if the stream ends first |
 | `send_eof()` | end our stream, without waiting |
@@ -31,6 +31,10 @@ Without `with`, call `close()` and then `shutdown()`, or `abort()` on failure.
 
 `Connection(..., password=b"...")` encrypts. The other arguments, such as `mtu` (here in bytes),
 `poll` and `idle_timeout`, are described in the docstring in [`stream.py`](../clipstream/stream.py).
+
+So that nobody connects two programs that don't fit, give each a name: with `service="backup"` and
+`expects="restore"` on one side, and the reverse on the other. A peer with another name is refused and told why,
+and the passive side goes on waiting. One that gives no name is accepted.
 
 ## Several streams
 
@@ -53,14 +57,15 @@ with Mux(conn) as mux:                 # the other side
 ```
 
 Use a thread for each stream, as `recv` and `send` block; `send` does so when the peer doesn't keep up with this
-stream. `reset(reason, code)` drops one stream. The peer then gets a `StreamError` with both, never a fake end.
+stream. `reset(reason, code)` drops one stream. The peer then gets a `StreamError` with both, never a fake end. If it
+should first get all that was sent, add `patience=10`: then give up only if it takes none of it for so many seconds.
 
 Read each stream to its end, or `reset` it: until then, what is left takes up memory that others could use.
 
 Leaving the block resets the streams that haven't been ended by both sides, and ends the connection's
 stream, so first wait for what you still need, for example with `stream.wait_ended()`. Leaving raises if
 the other side has left before all was sent. As with a socket, only an answer proves that the program there
-has read it. Closing the connection is still up to you. The format is described in
+has read it. While a connection has a `Mux`, its own `send` fails. Closing it is still up to you. The format is described in
 [`mux.py`](../clipstream/mux.py).
 
 ## Errors

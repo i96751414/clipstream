@@ -56,7 +56,7 @@ flowchart LR
 ```
 
 `stream` stands for the whole engine here: `Connection`, and the modules only it uses (`protocol`,
-`buffers`, `segment`, `timer`, `link`). `CLAUDE.md` lists what each module is for.
+`buffers`, `segment`, `timer`, `pacing`, `link`). `CLAUDE.md` lists what each module is for.
 
 The core knows the clipboard only as a `Transport`. To support another platform, add a `Backend` in
 [`clipboard.py`](../clipstream/clipboard.py); nothing else has to change.

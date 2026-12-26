@@ -175,15 +175,61 @@ def test_stream_that_is_reset_soon_after_it_was_opened():
     t = b.accept(timeout=5)
     t.confirm()
     t.send(b"busy, try later")
-    t.flush()
-    t.reset("gone")
+    t.reset("gone", patience=5)
     wait_for(lambda: s.failed)
     s.wait_opened(timeout=5)
     assert s.recv(timeout=5) == b"busy, try later"
     raises(mux.StreamError, s.recv, timeout=5)
 
 
-def test_flush_waits_for_room_but_not_for_ever():
+def test_error_after_all_that_was_sent():
+    a, b = muxes(mtu=16 * 1024)
+    data = rand_bytes(3_000_000)              # far more than a frame, and than the window
+    s, t = opened(a, b)
+
+    def fail():
+        s.send(data)
+        s.reset("disk failed", 5, patience=10)
+    failing = start(fail)
+    got = bytearray()
+    e = None
+    while e is None:
+        try:
+            got += (piece := t.recv(timeout=10))
+            assert piece, "a proper end"
+        except mux.StreamError as error:
+            e = error
+    assert got == data and (str(e), e.code) == ("disk failed", 5)
+    failing.join(5)
+    assert not failing.is_alive() and s.failed
+    raises(mux.StreamError, s.send, b"x")
+    wait_for(lambda: not a._streams and not b._streams)
+
+
+def test_error_does_not_wait_for_ever_for_what_was_sent():
+    a, b = muxes()
+    s, t = opened(a, b)
+    s.send(bytes(mux.MIN_WINDOW + 1000))      # nobody reads that
+    t0 = time.monotonic()
+    waiting = start(lambda: s.reset("failed", patience=0.5))
+    wait_for(lambda: s._resetting)
+    raises(ConnectionError, s.send, b"more")  # that could go on for ever
+    raises(ConnectionError, s.send_eof)       # and this would look like a proper end
+    waiting.join(5)
+    assert 0.5 <= time.monotonic() - t0 < 2 and s.failed
+    assert len(t.recv(1 << 20)) == mux.MIN_WINDOW
+    assert "failed" in str(raises(mux.StreamError, t.recv, timeout=5))
+
+    s, t = opened(a, b)
+    s.send(bytes(mux.MIN_WINDOW + 1000))
+    waiting = start(lambda: s.reset("failed", patience=60))
+    wait_for(lambda: s._resetting)
+    s.reset("at once")                        # e.g. by another thread
+    waiting.join(5)
+    assert not waiting.is_alive()
+
+
+def test_waiting_for_room_but_not_for_ever():
     a, b = muxes()
     s, t = opened(a, b)
 
@@ -196,9 +242,11 @@ def test_flush_waits_for_room_but_not_for_ever():
     s.send(bytes(100_000))  # there is no room for it
     assert since_progress() < 0.4  # the wait only starts now
     t0 = time.monotonic()
-    s.flush()
+    with a._lock:
+        s._wait_taken(0)
     assert time.monotonic() - t0 < 0.4
-    s.flush(0.6)
+    with a._lock:
+        s._wait_taken(0.6)
     assert time.monotonic() - t0 >= 0.6 and len(s._unsent) == 100_000
 
     with a._lock:  # as if some may go, but others have their turn first
@@ -213,7 +261,8 @@ def test_flush_waits_for_room_but_not_for_ever():
 
     reader = threading.Timer(0.5, lambda: [t.recv() for _ in range(4)])
     reader.start()
-    s.flush(10)
+    with a._lock:
+        s._wait_taken(10)
     assert not s._unsent and since_progress() < 0.4
 
 

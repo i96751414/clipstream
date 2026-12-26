@@ -345,10 +345,8 @@ def _relay(sock: socket.socket, stream: Stream):
             if broken:
                 raise ConnectionResetError("connection lost")
             stream.send_eof()
-            stream.flush(LAST_ANSWER_TIMEOUT)  # the other thread may be about to reset it
         except OSError as e:
-            stream.flush(LAST_ANSWER_TIMEOUT)  # it may be a complete answer
-            stream.reset(_why(e))
+            stream.reset(_why(e), patience=LAST_ANSWER_TIMEOUT)  # it may be a complete answer
         except StreamError:
             pass  # the other thread sees it too
 
@@ -374,7 +372,7 @@ def _relay(sock: socket.socket, stream: Stream):
                 up.join(0.05)
         elif not isinstance(e, _Stalled):
             _wait_until_taken(sock)
-        stream.reset(_why(e))
+        stream.reset(_why(e), patience=None if up.is_alive() else LAST_ANSWER_TIMEOUT)
         with contextlib.suppress(OSError):
             sock.shutdown(socket.SHUT_RD)  # wakes the other thread, on most platforms
         if up.ident is not None:
