@@ -242,7 +242,8 @@ def test_clipboard_that_is_always_cleared():
             threading.Timer(0.002, self.slot.write, ("",)).start()
 
     for pause, least, most in ((0.5, 9, 16), (0, 17, 1000)):
-        t = Cleared(SharedSlot())
+        # With a change counter, a clearing just before we read that goes unnoticed for long.
+        t = Cleared(SharedSlot(), tokens=False)
         c = Connection(t, active=True, rewrite_pause=pause,
                        **{**FAST, "rtx_base": 5.0, "rtx_cap": 5.0})
         c.start()
