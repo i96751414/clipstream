@@ -229,7 +229,10 @@ def measure_streams(name, op, mtu, seconds=8):
         threading.Thread(target=fn, args=args, daemon=True).start()
     time.sleep(2)  # until it is up to speed
     before, t0, took = received, time.perf_counter(), []
-    while (t := time.perf_counter()) - t0 < seconds:
+    while time.perf_counter() - t0 < seconds:
+        # Not always when a frame has just arrived, as if they knew.
+        time.sleep(random.uniform(0, 6 * op))
+        t = time.perf_counter()
         small.send(b"0123456789")
         small.recv()
         took.append(time.perf_counter() - t)

@@ -32,11 +32,11 @@ import threading
 import time
 from typing import Optional
 
-from .buffers import ReceiveBuffer, SendBuffer
+from .buffers import ReceiveBuffer, SendBuffer, SendQueue
 from .frame import F_RST
 from .link import FrameLink
 from .protocol import MAX_SERVICE, Due, Protocol, State
-from .segment import MAX_MTU, MIN_MTU, SegmentPacker, unpack
+from .segment import MAX_MTU, MIN_MTU, SegmentPacker, Source, unpack
 from .timer import RetransmitTimer
 from .transport import Transport
 
@@ -115,16 +115,16 @@ class Connection:
         self.poll = poll
         self._packer = SegmentPacker(mtu, compress)
         raw_max = self._packer.raw_max
-        self._send = SendBuffer(mtu, raw_max, max_delay=poll,
-                                capacity=max(max_outstanding * mtu, 2 * raw_max))
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._queue = SendQueue(self._lock, max(max_outstanding * mtu, 2 * raw_max))
+        self._send = SendBuffer(mtu, raw_max, self._queue, max_delay=poll)
         self._recv = ReceiveBuffer(recv_buffer)
         self._protocol = Protocol(active, self._send, self._recv,
                                   RetransmitTimer(rtx_base, rtx_cap, poll),
                                   idle_timeout, linger, io_timeout, rewrite_pause, service, expects)
         self._link = FrameLink(transport, self._protocol.role, cipher, io_timeout)
 
-        self._lock = threading.RLock()
-        self._cond = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -163,7 +163,7 @@ class Connection:
             while off < len(mv):
                 left = None if deadline is None else deadline - time.monotonic()
                 if not self._wait(lambda: self._dead() or self._send.closing
-                                  or self._send.has_room, left):
+                                  or self._queue.has_room, left):
                     timed_out = ConnectionTimeout("send timed out (backpressure)")
                     timed_out.sent = off
                     raise timed_out
@@ -171,9 +171,27 @@ class Connection:
                     raise self._failure()
                 if self._send.closing:
                     raise ConnectionError("send side already closed")
-                now = time.monotonic()
-                off += self._send.add(mv[off:], now)
-                self._protocol.data_queued(now)
+                if self._send.source is not self._queue:
+                    raise ConnectionError("the connection takes its data from elsewhere")
+                off += self._queue.add(mv[off:])
+                self._protocol.data_queued(time.monotonic())
+
+    def send_from(self, source: Source):
+        """From now on, take what to send from ``source`` instead of `send`, as late as
+        possible: each time a frame is made. It has to call `data_waiting` whenever it gets
+        something."""
+        with self._cond:
+            if (self._queue.waiting or self._send.closing
+                    or self._send.source is not self._queue):
+                raise ConnectionError("the connection is in use")
+            self._send.source, self._send.late = source, True
+            if source.waiting:
+                self._protocol.data_queued(time.monotonic())
+
+    def data_waiting(self):
+        """For the source of `send_from`: it has something, or more, to send."""
+        with self._cond:
+            self._protocol.data_queued(time.monotonic())
 
     def recv(self, n: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
         """Return up to ``n`` bytes (all available if ``n`` is None). Returns
@@ -363,10 +381,9 @@ class Connection:
         """Put the next segment in flight if the window is open; with ``ahead``,
         build the one after it so it's ready when the ACK arrives."""
         with self._cond:
-            raw = self._protocol.next_raw(ahead, time.monotonic())
-        if raw is None:
-            return
-        used, payload, flags = self._packer.pack(raw) if raw else (0, b"", 0)
+            if not self._protocol.segment_due(ahead, time.monotonic()):
+                return
+        used, payload, flags = self._packer.pack(self._send.source)
         with self._cond:
             self._protocol.add_segment(used, payload, flags)
             self._cond.notify_all()

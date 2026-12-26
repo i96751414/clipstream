@@ -1,9 +1,10 @@
 """The engine's parts on their own: no threads, no sleeping."""
 import random
+import threading
 
 from _util import FAST, Slot, main
 
-from clipstream.buffers import ReceiveBuffer, SendBuffer
+from clipstream.buffers import ReceiveBuffer, SendBuffer, SendQueue
 from clipstream.frame import (
     F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame, OPT_SERVICE, pack_options,
 )
@@ -14,7 +15,8 @@ from clipstream.transport import SharedSlot
 
 
 def _protocol(active, timeout, **kw):
-    return Protocol(active, SendBuffer(100, 1000, 2000, max_delay=0.01),
+    source = SendQueue(threading.RLock(), 2000)
+    return Protocol(active, SendBuffer(100, 1000, source, max_delay=0.01),
                     ReceiveBuffer(50), RetransmitTimer(timeout, 8.0, 0.01),
                     idle_timeout=60, linger=1.0, io_timeout=15, rewrite_pause=0.5, **kw)
 
@@ -29,10 +31,24 @@ def _tell(src, dst, now, due=Due.NOW):
     return f
 
 
+def _add(p, data, now):
+    """The app sends ``data``."""
+    p.send.source.add(memoryview(data))
+    p.send.data_added(now)
+
+
+def _segment(p, now, ahead=False):
+    """Make the next segment if it is time to. -> its data, or None"""
+    if not p.segment_due(ahead, now):
+        return None
+    raw = p.send.source.take(1000)
+    p.add_segment(len(raw), raw, F_DATA if raw else 0)
+    return raw
+
+
 def _queue(p, data, now=0.0):
-    p.send.add(memoryview(data), now)
-    raw = p.next_raw(False, now + 1)
-    p.add_segment(len(raw), raw, F_DATA)
+    _add(p, data, now)
+    assert _segment(p, now + 1) is not None
 
 
 def _connected(timeout=1.0):
@@ -168,8 +184,7 @@ def test_data_and_clean_close():
     _tell(b, a, 2.1)
     assert a.send.bytes_acked == 5
     for src, dst, now in ((a, b, 3.0), (b, a, 3.1)):
-        assert src.next_raw(False, now) == b""
-        src.add_segment(0, b"", 0)
+        assert _segment(src, now) == b""
         assert _tell(src, dst, now).flags & F_FIN
     assert a.closed_cleanly and not a.finished(3.1)  # still owes the last ACK
     _tell(a, b, 3.2)
@@ -185,7 +200,7 @@ def test_lingers_until_the_peers_next_retry():
     _tell(b, a, 1.4)
     for p, now in ((a, 1.5), (b, 1.6)):               # b keeps its initial timeout
         p.send.closing = True
-        p.add_segment(0, p.next_raw(False, now), 0)
+        _segment(p, now)
         _tell(p, b if p is a else a, now)
     assert a.closed_cleanly and not b.closed_cleanly
     now, wait = 1.6, 1.3 * b.timer.timeout()          # longest first interval
@@ -204,7 +219,7 @@ def test_last_fin_is_repeated_while_the_peer_lingers():
     def last_frame(payload):
         a, b = _connected(timeout=3.0)
         a.send.closing = b.send.closing = True
-        a.add_segment(0, a.next_raw(False, 1.5), 0)
+        _segment(a, 1.5)
         _tell(a, b, 1.5)
         _tell(b, a, 1.6)
         b.add_segment(0, payload, F_DATA if payload else 0)
@@ -242,8 +257,7 @@ def test_last_fin_is_repeated_while_the_peer_lingers():
     a, b = last_frame(bytes(100_000))
     assert not a.recv.eof and b.frame_due(4.6, False) == Due.NOTHING
     _tell(a, b, 1.8)
-    assert b.next_raw(False, 1.8) == b""
-    b.add_segment(0, b"", 0)
+    assert _segment(b, 1.8) == b""
     _tell(b, a, 1.8)
     lose_acks(a, b, 1.8, wait=0.3, count=4)
 
@@ -253,10 +267,9 @@ def test_third_leg_of_the_handshake_waits_for_the_first_data():
     _tell(a, b, 1.0)
     _tell(b, a, 1.1)
     assert 0 < a.reply_wait(1.1) < 0.011 and not a.reply_wait(1.12)
-    a.send.add(memoryview(b"x"), 1.105)
+    _add(a, b"x", 1.105)
     assert not a.reply_wait(1.105)
-    raw = a.next_raw(False, 1.105)
-    a.add_segment(len(raw), raw, F_DATA)
+    _segment(a, 1.105)
     assert _tell(a, b, 1.105).payload == b"x"
     assert b.state == State.ESTABLISHED and bytes(b.recv.unread) == b"x"
     assert b.reply_wait(1.105) > 0             # b's ACK may wait as usual
@@ -281,19 +294,15 @@ def test_ack_waits_only_for_an_app_that_answers_at_once():
         f = None
         for t in [*answers, None]:
             if f is None and (t is None or t > wait):
-                raw = b.next_raw(False, now + wait)
-                if raw:
-                    b.add_segment(len(raw), raw, F_DATA)
+                _segment(b, now + wait)
                 f = _tell(b, a, now + wait)
                 assert f.ack == a.send.next_seq
             if t is not None:
-                b.send.add(memoryview(b"!"), now + t)
+                _add(b, b"!", now + t)
                 b.data_queued(now + t)
         while b.send.current or b.send.has_unsent:   # get the rest across
             now += 0.1
-            raw = b.next_raw(False, now)
-            if raw:
-                b.add_segment(len(raw), raw, F_DATA)
+            if _segment(b, now):
                 _tell(b, a, now)
             _tell(a, b, now + 0.01)
         return wait > 0, f.payload
@@ -316,7 +325,7 @@ def test_ack_waits_only_for_an_app_that_answers_at_once():
     _queue(a, b"?", now - 1)
     _tell(a, b, now + 1)
     assert b.reply_wait(now + 1) > 0
-    b.send.add(memoryview(b"!"), now + 1)
+    _add(b, b"!", now + 1)
     assert not b.reply_wait(now + 1)                 # nothing to wait for
 
 
@@ -328,14 +337,13 @@ def test_ack_of_the_last_segment_waits_for_our_own_end():
         _tell(b, a, 2.1 + i)
     assert not b.reply_wait(4.0)
     a.send.closing = True
-    a.send.add(memoryview(b"y"), 5.0)
-    raw = a.next_raw(False, 5.0)
-    a.add_segment(len(raw), raw, F_DATA)
+    _add(a, b"y", 5.0)
+    _segment(a, 5.0)
     assert _tell(a, b, 5.0).flags & F_FIN
     assert 0 < b.reply_wait(5.0) < 0.011 and not b.reply_wait(5.02)
     b.send.closing = True
     assert not b.reply_wait(5.005)
-    b.add_segment(0, b.next_raw(False, 5.005), 0)
+    _segment(b, 5.005)
     f = _tell(b, a, 5.005)
     assert f.flags & F_FIN and f.ack == a.send.next_seq
     assert a.state == State.CLOSED
@@ -371,9 +379,7 @@ class RdpEnd:
             if p.reply_wait(now):
                 self.busy = now + p.reply_wait(now)
                 return
-        raw = p.next_raw(False, now)
-        if raw:
-            p.add_segment(len(raw), raw, F_DATA)
+        _segment(p, now)
         due = p.frame_due(now, False)
         if due != Due.NOTHING:
             f = p.build_frame(due, now)
@@ -391,13 +397,13 @@ def _requests(a, b, n, after, lost=lambda: False):
         assert now < 2000, took
         if asked is None and a.p.state == State.ESTABLISHED:
             asked = now
-            a.p.send.add(memoryview(b"?"), now)
+            _add(a.p, b"?", now)
             a.p.data_queued(now)
         if b.p.recv.take(None):
             answer_at = now + after
         if answer_at is not None and now >= answer_at:
             answer_at = None
-            b.p.send.add(memoryview(b"!"), now)
+            _add(b.p, b"!", now)
             b.p.data_queued(now)
         a.step(now, b, lost)
         b.step(now, a, lost)
@@ -448,11 +454,10 @@ def test_what_waits_between_frames():
 
     # More data can come until then.
     ack_a_request()
-    b.send.add(memoryview(b"1"), now + 0.03)
-    assert b.next_raw(False, now + 0.09) is None
-    b.send.add(memoryview(b"2"), now + 0.1)
-    assert b.next_raw(False, now + 0.13) == b"12"
-    b.add_segment(2, b"12", F_DATA)
+    _add(b, b"1", now + 0.03)
+    assert _segment(b, now + 0.09) is None
+    _add(b, b"2", now + 0.1)
+    assert _segment(b, now + 0.13) == b"12"
     _tell(b, a, now + 0.13)
     _tell(a, b, now + 0.14)
 
@@ -472,15 +477,15 @@ def test_what_waits_between_frames():
     f.echo -= 1                                     # it crossed ours
     b.on_frame(f, f.payload, now + 0.05)
     assert b.frame_due(now + 0.06, False) == Due.NOTHING
-    b.send.add(memoryview(b"3"), now + 0.13)
-    b.add_segment(1, b.next_raw(False, now + 0.13), F_DATA)
+    _add(b, b"3", now + 0.13)
+    _segment(b, now + 0.13)
     f = b.build_frame(Due.NOW, now + 0.13)
     b.frame_written(f, True, now + 0.13)
     assert b.frame_due(now + 0.14, True) == Due.NOW
 
     # Preparing the next segment never waits.
-    b.send.add(memoryview(bytes(1000)), now + 0.14)
-    assert b.next_raw(True, now + 0.14) == bytes(1000)
+    _add(b, bytes(1000), now + 0.14)
+    assert _segment(b, now + 0.14, ahead=True) == bytes(1000)
 
 
 def test_what_counts_as_stuck():
@@ -624,7 +629,7 @@ def test_full_receiver_pauses_the_sender():
     b.recv.take(None)
     assert b.data_read()
     _tell(b, a, 2.3)
-    assert a.next_raw(False, 2.4) is None and a.send.current is not None
+    assert _segment(a, 2.4) is None and a.send.current is not None
 
 
 def test_sender_that_ignores_our_pause_gets_no_ack():
