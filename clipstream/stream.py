@@ -52,6 +52,8 @@ class ConnectionError(RuntimeError):
 class ConnectionTimeout(ConnectionError, TimeoutError):
     """The operation's ``timeout`` elapsed; the connection itself is intact."""
 
+    sent = 0                 # if it was `send`: how many bytes were queued all the same
+
 
 class Connection:
     """
@@ -143,7 +145,9 @@ class Connection:
                 raise self._failure()
 
     def send(self, data: bytes, timeout: Optional[float] = None):
-        """Queue ``data``, blocking while the send buffer is full."""
+        """Queue ``data``, blocking while the send buffer is full. After a
+        `ConnectionTimeout`, its ``sent`` says how many bytes of it will still be
+        delivered: go on after those."""
         deadline = None if timeout is None else time.monotonic() + timeout
         off = 0
         with memoryview(data).cast("B") as mv, self._cond:
@@ -151,7 +155,9 @@ class Connection:
                 left = None if deadline is None else deadline - time.monotonic()
                 if not self._wait(lambda: self._dead() or self._send.closing
                                   or self._send.has_room, left):
-                    raise ConnectionTimeout("send timed out (backpressure)")
+                    timed_out = ConnectionTimeout("send timed out (backpressure)")
+                    timed_out.sent = off
+                    raise timed_out
                 if self._dead():
                     raise self._failure()
                 if self._send.closing:

@@ -20,6 +20,7 @@ from .timer import RetransmitTimer
 
 ANSWER_TIMEOUT = 30.0        # stop repeating a SYN-ACK nobody answers after this
 SMALL = 4096                 # payload of a frame that arrives about as fast as an ACK
+TOO_LARGE = 10.0             # a frame that takes longer than this to arrive may never do
 HOLD_PROBE = 2.0             # probe a full peer after this long without news
 REPLY_WAIT = 0.01            # hold back an ACK this long for the app's answer
 FREE_REWRITES = 8            # of replaced frames at once, if the peer stays silent
@@ -80,6 +81,7 @@ class Protocol:
         self._rewrites = 0               # written because of that, since the peer's last frame
         self._rewrite_from = 0.0         # don't write only because of that before then
 
+        self._largest = SMALL            # payload that is known to arrive
         self._echo = 0                   # the newest frame of ours that the peer has read
         self._hasty_tx = 0               # one with data that replaced another too soon,
         self._hasty_at = 0.0             # and when; not read yet
@@ -167,7 +169,8 @@ class Protocol:
             self.fail("peer restarted with a new connection")
             return False
         if self._idle_timeout and now - self._last_heard > self._idle_timeout:
-            self.fail(f"no response from peer for {self._idle_timeout:g}s")
+            self.fail(f"no response from peer for {self._idle_timeout:g}s"
+                      + self._size_hint(now))
             return False
         return True
 
@@ -239,6 +242,16 @@ class Protocol:
         else:  # if we are the passive side, our peer was connected, but not for long
             self.fail(self._rst_text(f), tell_peer=False)
 
+    def _size_hint(self, now: float) -> str:
+        """For the message if the connection is lost while a frame larger than any before
+        wasn't read. Some links drop large texts; the peer then hears nothing from us."""
+        cur = self.send.current
+        if (cur is None or not 0 < self._echo < cur.first_tx or now - cur.first_at < TOO_LARGE
+                or len(cur.payload) <= self._largest):
+            return ""
+        return (f"; a frame with {len(cur.payload) // 1024} KiB of data, more than any before,"
+                " never arrived: if the link has a limit for texts, use a smaller mtu")
+
     def _on_syn_ack(self, f: Frame, now: float):
         self.session = f.session
         self.state = State.ESTABLISHED
@@ -266,12 +279,15 @@ class Protocol:
 
         acked = self.send.acknowledge(f.ack)
         if acked is not None:
+            self._largest = max(self._largest, len(acked.payload))
             self.timer.data_acked = self.send.bytes_acked > 0
             if f.echo >= acked.first_tx:
                 self.timer.frame_answered(f.echo, now)
 
         if f.flags & (F_DATA | F_FIN):
-            if f.seq == self.recv.next_seq:
+            if f.seq == self.recv.next_seq and f.flags & F_DATA and self.recv.refuses_data:
+                self._owe_now = True  # say again that we are full, but not that we have it
+            elif f.seq == self.recv.next_seq:
                 self.recv.accept(data, fin=bool(f.flags & F_FIN))
                 self._owe_now = True
                 if self._accepted_at is not None:  # how was it the last time?
@@ -304,7 +320,7 @@ class Protocol:
             self._set_closed(now)  # nothing was lost in either direction
             self._fin_after_eof = True
         else:
-            self.fail(self._rst_text(f), tell_peer=False)
+            self.fail(self._rst_text(f) + self._size_hint(now), tell_peer=False)
 
     def _heard(self, f: Frame, now: float):
         self._peer_tx = f.tx
@@ -418,7 +434,8 @@ class Protocol:
         else:
             cur = self.send.current
             if cur is not None:
-                cur.first_tx = cur.first_tx or self._tx
+                if not cur.first_tx:
+                    cur.first_tx, cur.first_at = self._tx, now
                 seq, payload = cur.seq, cur.payload
                 flags |= cur.flags
             if self._ping_due(now):

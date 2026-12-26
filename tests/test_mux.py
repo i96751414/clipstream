@@ -7,7 +7,7 @@ from _util import Slot, connect, main, pair, raises, rand_bytes, synced_pair, wa
 
 from clipstream import mux
 from clipstream.mux import BY_SENDER, DATA, END, HEADER, HELLO, OPEN, WINDOW_UPDATE, Mux
-from clipstream.stream import ConnectionError
+from clipstream.stream import ConnectionError, ConnectionTimeout
 from clipstream.transport import SharedSlot
 
 
@@ -215,6 +215,16 @@ def test_flush_waits_for_room_but_not_for_ever():
     reader.start()
     s.flush(10)
     assert not s._unsent and since_progress() < 0.4
+
+
+def test_send_that_times_out_says_how_much_it_took():
+    a, b = muxes()
+    s, t = opened(a, b)
+    data = rand_bytes(2_000_000)
+    sent = raises(ConnectionTimeout, s.send, data, timeout=0.3).sent
+    assert 0 < sent < len(data)
+    start(lambda: (s.send(data[sent:]), s.send_eof()))
+    assert read_all(t) == data
 
 
 def test_refused_stream():

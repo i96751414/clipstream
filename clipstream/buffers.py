@@ -129,6 +129,12 @@ class ReceiveBuffer:
     def is_full(self) -> bool:
         return len(self.unread) >= self._limit
 
+    @property
+    def refuses_data(self) -> bool:
+        """True if the peer goes on sending although it was asked to pause. A segment that
+        was sent before that is welcome."""
+        return self.told_hold and self.is_full
+
     def accept(self, data: Optional[bytes], fin: bool):
         """Add the segment with number ``next_seq``."""
         if data:

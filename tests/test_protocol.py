@@ -5,6 +5,7 @@ import time
 from _util import (FAST, LOSSY, Slot, connect, main, one_way, pair, raises, rand_bytes,
                    synced_pair, wait_for)
 
+from clipstream import protocol
 from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, F_ZLIB, Frame)
 from clipstream.protocol import State
 from clipstream.segment import SegmentPacker
@@ -450,6 +451,18 @@ def test_timeouts_are_not_eof():
     a.abort()
 
 
+def test_send_that_times_out_says_how_much_it_took():
+    a, b = pair(mtu=1024, recv_buffer=1000)
+    data = rand_bytes(500_000)
+    sent = raises(ConnectionTimeout, a.send, data, timeout=0.3).sent
+    assert 0 < sent < len(data)
+    threading.Thread(target=lambda: (a.send(data[sent:]), a.send_eof()), daemon=True).start()
+    got = bytearray()
+    while chunk := b.recv(timeout=10):
+        got += chunk
+    assert got == data
+
+
 def test_close_before_connect():
     a = Connection(Slot(SharedSlot()), active=True, **FAST)
     raises(ConnectionError, a.close)
@@ -458,6 +471,24 @@ def test_close_before_connect():
 def test_parameter_validation():
     for bad in (dict(mtu=0), dict(mtu=-5), dict(mtu=1 << 40), dict(poll=0)):
         raises(ValueError, Connection, Slot(SharedSlot()), True, **bad)
+
+
+def test_link_that_drops_large_texts_is_explained():
+    class Limited(Slot):
+        def write(self, text):
+            if len(text) < 20_000:
+                super().write(text)
+
+    slot = SharedSlot()
+    before, protocol.TOO_LARGE = protocol.TOO_LARGE, 0.5
+    try:
+        a, b = connect(Limited(slot), Limited(slot), mtu=64 * 1024, idle_timeout=2.0)
+        a.send(b"small enough")
+        assert b.recv(timeout=5)
+        a.send(rand_bytes(64 * 1024))
+        assert "smaller mtu" in str(raises(ConnectionError, a.recv, timeout=10))
+    finally:
+        protocol.TOO_LARGE = before
 
 
 def test_receive_buffer_is_bounded():

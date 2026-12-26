@@ -44,13 +44,20 @@ REQUESTS = {
     "shell/token": (True, 0.02),     # an echo, and then the output
     "shell/poll": (False, 0.02),
 }
+# ... on the only busy stream of a `Mux`. Left out for versions that have none.
+MUX_REQUESTS = {
+    "mux-requests/token": True,
+    "mux-requests/poll": False,
+}
 
 # Small requests on one stream of a `Mux`, while another sends in bulk: the time each request
 # takes, and the speed of the other. Left out for versions that have no `Mux`.
-# name -> (payload, change counter?)
+# name -> (payload, change counter?, frame size in KiB instead of --mtu)
 STREAMS = {
-    "mux-random/poll": ("random", False),
-    "mux-source/poll": ("source", False),
+    "mux-random/poll": ("random", False, None),
+    "mux-source/poll": ("source", False, None),
+    "mux-random-1M/poll": ("random", False, 1024),
+    "mux-source-1M/poll": ("source", False, 1024),
 }
 
 # metric -> (unit, is higher better?, tolerated relative change)
@@ -159,13 +166,42 @@ def measure_requests(name, op, mtu, count=10):
     return {"time": statistics.median(took[1:]) * 1000, "writes": writes}
 
 
+def measure_mux_requests(name, op, mtu, count=20):
+    try:
+        from clipstream.mux import Mux
+    except ImportError:
+        return {}
+    ends, a, b = make_pair(MUX_REQUESTS[name], op, mtu)
+    b.start()
+    a.connect()
+    b.connect()
+    near, far = Mux(a), Mux(b)
+    stream, other = near.open(b"requests"), far.accept()
+
+    def answer():
+        while True:
+            other.send(other.recv())
+
+    threading.Thread(target=answer, daemon=True).start()
+    took = []
+    for i in range(count + 3):
+        if i == 3:  # the first ones come with the handshake, and teach it what to expect
+            before = sum(t.writes for t in ends)
+        t0 = time.perf_counter()
+        stream.send(b"0123456789")
+        stream.recv()
+        took.append(time.perf_counter() - t0)
+    writes = sum(t.writes for t in ends) - before
+    return {"time": statistics.median(took[3:]) * 1000, "writes": writes}
+
+
 def measure_streams(name, op, mtu, seconds=8):
     try:
         from clipstream.mux import Mux
     except ImportError:
         return {}
-    kind, tokens = STREAMS[name]
-    _, a, b = make_pair(tokens, op, mtu)
+    kind, tokens, own_mtu = STREAMS[name]
+    _, a, b = make_pair(tokens, op, own_mtu or mtu)
     with tempfile.TemporaryDirectory(prefix="clipstream_bench_") as tmp:
         with open(make_payload(kind, tmp, 2), "rb") as fh:
             data = fh.read()
@@ -263,7 +299,7 @@ def one_round(source, jobs, args):
     """Measure everything once -> {name: {metric: value}}"""
     results = child(source, "frames", args)  # CPU bound: runs alone
     # Transfers mostly sleep, so a few can share the machine.
-    names = [*TRANSFERS, *REQUESTS, *STREAMS]
+    names = [*TRANSFERS, *REQUESTS, *MUX_REQUESTS, *STREAMS]
     with ThreadPoolExecutor(jobs) as pool:
         results.update(zip(names, pool.map(lambda n: child(source, n, args), names),
                            strict=True))
@@ -273,7 +309,7 @@ def one_round(source, jobs, args):
 def summarise(rounds):
     # Interference only ever makes CPU work slower, hence the minimum there.
     def typical(name):
-        cpu_bound = name not in {**TRANSFERS, **REQUESTS, **STREAMS}
+        cpu_bound = name not in {**TRANSFERS, **REQUESTS, **MUX_REQUESTS, **STREAMS}
         return min if cpu_bound else statistics.median
     return {name: {m: typical(name)(r[name][m] for r in rounds) for m in metrics}
             for name, metrics in rounds[0].items()}
@@ -331,6 +367,8 @@ def main():
         print(json.dumps(measure_frames(args.mtu) if args.child == "frames"
                          else measure_requests(args.child, op, args.mtu)
                          if args.child in REQUESTS
+                         else measure_mux_requests(args.child, op, args.mtu)
+                         if args.child in MUX_REQUESTS
                          else measure_streams(args.child, op, args.mtu)
                          if args.child in STREAMS
                          else measure_transfer(args.child, op, args.mtu, args.scale)))
