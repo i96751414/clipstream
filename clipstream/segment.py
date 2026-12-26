@@ -9,9 +9,11 @@ from .frame import F_DATA, F_ZLIB
 
 MIN_MTU = 128
 MAX_MTU = 64 * 1024 * 1024
-MAX_RAW = 4 * 1024 * 1024    # most uncompressed data we pack in one segment
+MAX_RAW = 4 * 1024 * 1024 + 65536  # most uncompressed data we pack in one segment. A bit more
+                             # than the largest window of a `Mux` stream, for the headers of
+                             # its chunks: or they are left over, and get a frame for them
 CHUNK = 64 * 1024            # compressed at a time
-RAW_FACTOR = 16              # ... and at most this many times the MTU
+RAW_FACTOR = 20              # ... and at most this many times the MTU
 MAX_INFLATE = MAX_MTU        # most a received segment may decompress to
 
 
@@ -66,7 +68,7 @@ class SegmentPacker:
             while True:
                 room = self.mtu - size - 32
                 chunk = min(CHUNK, room - room // 1024, self.raw_max - used)
-                if chunk <= 0 or chunk < min(max(64, self.mtu // 32), source.waiting):
+                if chunk <= 0 or chunk < min(max(64, self.mtu // 32), CHUNK, source.waiting):
                     break
                 if not (data := source.take(chunk)):
                     break
@@ -77,13 +79,15 @@ class SegmentPacker:
                     break  # incompressible
                 parts.append(part)
                 size += len(part)
+                if len(data) < chunk:
+                    break  # it was empty. If a little comes all the time, don't wait for it
             if parts:
                 payload = b"".join(parts) + z.flush()
                 if used > self.mtu or len(payload) < used:
                     return used, payload, F_DATA | F_ZLIB
-        while used < self.mtu and (data := source.take(self.mtu - used)):
-            raw.append(data)
-            used += len(data)
+        if used < self.mtu:
+            raw.append(source.take(self.mtu - used))
+            used += len(raw[-1])
         return used, b"".join(raw), F_DATA if used else 0
 
 

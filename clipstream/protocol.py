@@ -124,8 +124,9 @@ class Protocol:
 
     def data_queued(self, now: float):
         """The app has something, or more, to send."""
-        self._ack_delay.data_queued(now)
         self.send.data_added(now)
+        if not self.send.filling:  # else the app only makes up for what is being taken
+            self._ack_delay.data_queued(now)
 
     def data_read(self) -> bool:
         """The app has read from the receive buffer -> True if the peer should

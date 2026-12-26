@@ -20,15 +20,15 @@ import time
 from collections.abc import Callable
 from typing import Optional
 
-from .stream import Connection, ConnectionTimeout
+from .stream import Connection, ConnectionError
 
 log = logging.getLogger("clipstream")
 
 ProgressCB = Optional[Callable[[int], None]]
 
-MAX_SKIPPED = 1000           # that the sender is told of one by one
-MAX_REASON = 500             # characters
-MAX_RESULT = 16 * MAX_SKIPPED * MAX_REASON  # bytes; JSON takes up to 12 for a character
+MAX_REASON = 200             # characters for an entry that was left out
+MAX_SHOWN = 3500             # bytes for all of them: the sender must get that in time
+MAX_RESULT = 64 * 1024       # that we take from the receiver
 
 
 class _ConnWriter:
@@ -126,8 +126,9 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
 
     Returns the number of bytes sent once the receiver has *extracted*
     everything (it closes its side only then); raises if that isn't confirmed.
-    Entries that it has left out, as they are unsafe, are described to ``on_skip``; without
-    that they raise `RuntimeError`, at the end. (Before version 3.1 it didn't tell.)
+    Entries that it has left out, as they are unsafe, are described to ``on_skip``, but only
+    the first few of them; without that they raise `RuntimeError`, at the end. (A receiver
+    before version 3.1 doesn't tell.)
     ``progress`` gets the bytes acknowledged by the peer, not merely queued. On
     any failure the peer is told, so it doesn't wait for the rest."""
     try:
@@ -166,9 +167,15 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
 def _write_result(conn: Connection, skipped: list[str]):
     """Tell the sender what became of its files: a JSON object, of which it ignores what it
     doesn't know. Versions before 3.1 send none, and ignore all of it."""
-    more = len(skipped) - MAX_SKIPPED
-    shown = [why[:MAX_REASON] for why in skipped[:MAX_SKIPPED]]
-    conn.send(json.dumps({"skipped": shown + [f"... and {more} more"] * (more > 0)}).encode())
+    shown: list[str] = []
+    size = 0
+    for why in skipped:
+        size += len(json.dumps(why[:MAX_REASON]))
+        if size > MAX_SHOWN:
+            shown.append(f"... and {len(skipped) - len(shown)} more")
+            break
+        shown.append(why[:MAX_REASON])
+    conn.send(json.dumps({"skipped": shown}).encode())
 
 
 def _read_result(conn: Connection) -> list[str]:
@@ -180,7 +187,7 @@ def _read_result(conn: Connection) -> list[str]:
             raise RuntimeError("invalid answer from the receiver")
     try:
         skipped = json.loads(data).get("skipped", []) if data else []
-        if not all(isinstance(why, str) for why in skipped):
+        if not isinstance(skipped, list) or not all(isinstance(why, str) for why in skipped):
             raise ValueError
     except (ValueError, TypeError, AttributeError, RecursionError):
         raise RuntimeError("invalid answer from the receiver") from None
@@ -214,11 +221,10 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
         with _TarFile.open(fileobj=reader, mode="r|") as tar:  # type: ignore[call-overload]
             tar.extractall(dest, filter=safe)
         reader.read()  # up to EOF: the sender finished without an error
-        _write_result(conn, skipped)
-        try:
+        # From here on we have everything; only the sender's confirmation can be missing.
+        with contextlib.suppress(ConnectionError):
+            _write_result(conn, skipped)
             conn.close(timeout=10.0)
-        except ConnectionTimeout:
-            pass  # we have everything; only the sender's confirmation is missing
         return reader.n
     except BaseException as e:
         conn.abort(_reason(e))

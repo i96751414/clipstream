@@ -83,7 +83,7 @@ unknown is ignored, and so are all of them by versions before 3.1. So more can b
 
 | option | meaning |
 |---:|---|
-| 1 | the name of what the app does. `send`, `recv`, `pipe` and `forward` give their own. A side that expects another refuses the connection |
+| 1 | name of what the app does, such as `send` or `pipe`. A side that expects another refuses to connect |
 
 | flag | meaning |
 |---|---|
@@ -113,7 +113,8 @@ stateDiagram-v2
 
 Both sides contribute to the session id. The passive side reports a connection only after the peer has
 answered it, so frames left on the clipboard by an earlier run can't connect to it. At worst it answers
-one for 30 s. If the options of a SYN don't fit, it answers with RST and goes on listening, for the same reason. The last ACK of the handshake also waits up to 10 ms, to carry the first data.
+one for 30 s. If the options of a SYN don't fit, it answers with RST and goes on listening, for the same reason. The
+last ACK of the handshake also waits up to 10 ms, to carry the first data.
 
 ## Closing
 

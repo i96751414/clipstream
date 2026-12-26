@@ -54,8 +54,8 @@ its access to the network. The services see those connections as yours.
 - The other side can fill some of your memory with data that nobody reads: 256 KiB for each connection, of which
   there are at most 256 in each direction, and 64 MiB more in total. Connections that are over count too
   until their data has been read or dropped, which can double the first part. If the other side doesn't take
-  what your services send, that is another 256 KiB for each connection, and again 64 MiB more in total. The system's own buffers for the
-  connections come on top. Anything invalid ends the connection.
+  what your services send, that is another 256 KiB for each connection, and again 64 MiB more in total. The
+  system's own buffers for the connections come on top. Anything invalid ends the connection.
 
 ## A pasted clipstream
 

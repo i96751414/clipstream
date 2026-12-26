@@ -212,9 +212,10 @@ def measure_streams(name, op, mtu, seconds=8):
     bulk, small = near.open(b"bulk"), near.open(b"small")
     received = 0
 
-    def send():
+    def send():  # in pieces, like `forward`
         while True:
-            bulk.send(data)
+            for off in range(0, len(data), 64 * 1024):
+                bulk.send(data[off:off + 64 * 1024])
 
     def receive(stream):
         nonlocal received

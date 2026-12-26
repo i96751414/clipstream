@@ -76,8 +76,9 @@ class Connection:
     service       a short name for what the app does with the connection, which the peer
                   is told
     expects       refuse a peer that gives another name for its ``service``, and tell it so.
-                  The passive side then goes on waiting. One that gives none is accepted,
-                  as older versions don't
+                  Give it on the passive side, which then goes on waiting; if only the active
+                  one refuses, both fail. A peer that gives none is accepted, as older
+                  versions don't
     """
 
     def __init__(

@@ -85,7 +85,7 @@ class Stream:
 
         self._unsent = bytearray()
         self._capacity = MIN_BUFFER  # of that
-        self._crowded = False        # the app had more than that to send
+        self._crowded = False        # it has been full since it was last empty
         self._offered = 0            # what the mux counts as waiting
         self._credit = MIN_WINDOW    # what we may still send
         self._closing = False        # no more data will be added
@@ -145,7 +145,7 @@ class Stream:
                 piece = mv[off:off + self._capacity - len(self._unsent)]
                 self._unsent += piece
                 off += len(piece)
-                self._crowded = off < len(mv)
+                self._crowded = self._crowded or len(self._unsent) >= self._capacity
                 self._mux._schedule(self)
 
     def send_eof(self):
@@ -486,6 +486,7 @@ class Mux:
                 s._moved = time.monotonic()  # at a time
             if s._crowded and not s._unsent:
                 self._enlarge(s)
+                s._crowded = False
             s._cond.notify_all()
         if s._has_work and not s._unsent:
             chunks.append(_chunk(s, END))

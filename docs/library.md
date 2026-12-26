@@ -17,7 +17,7 @@ it aborts the connection instead, so the peer can't take a partial stream for a 
 | method | what it does |
 |---|---|
 | `connect(timeout=30)` | wait for the handshake |
-| `send(data, timeout=None)` | queue data, blocking while the send buffer is full. After a timeout, `sent` of the exception says how many bytes will still be delivered: go on after those |
+| `send(data, timeout=None)` | queue data, blocking while the send buffer is full. See [errors](#errors) for timeouts |
 | `recv(n=None, timeout=None)` | up to `n` bytes, or all there are; `b""` only at the end of the stream |
 | `recv_exact(n, timeout=None)` | exactly `n` bytes, or fewer if the stream ends first |
 | `send_eof()` | end our stream, without waiting |
@@ -33,8 +33,8 @@ Without `with`, call `close()` and then `shutdown()`, or `abort()` on failure.
 `poll` and `idle_timeout`, are described in the docstring in [`stream.py`](../clipstream/stream.py).
 
 So that nobody connects two programs that don't fit, give each a name: with `service="backup"` and
-`expects="restore"` on one side, and the reverse on the other. A peer with another name is refused and told why,
-and the passive side goes on waiting. One that gives no name is accepted.
+`expects="restore"` on one side, and the reverse on the other. A peer with another name is refused and told why.
+If the passive side does that, it goes on waiting. A peer that gives no name is accepted.
 
 ## Several streams
 
@@ -70,7 +70,8 @@ has read it. While a connection has a `Mux`, its own `send` fails. Closing it is
 
 ## Errors
 
-- `ConnectionTimeout`: the time was up. The connection stays usable.
+- `ConnectionTimeout`: the time was up. The connection stays usable. After `send`, its `sent` says how many bytes
+  were queued and will still be delivered: go on after those.
 - `ConnectionError`: the connection was lost or aborted. You never get a fake end of the stream
   instead.
 - `StreamError`: a stream of a `Mux` was refused, reset or lost, a `ConnectionError` too.
