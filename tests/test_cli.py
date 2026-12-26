@@ -16,6 +16,8 @@ from clipstream.frame import F_RST, Frame
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WINDOWS = sys.platform == "win32"
+# Bytes that take about 2 s to send, to interrupt that
+LONG = 8_000_000
 
 
 class Bench:
@@ -137,7 +139,7 @@ def test_rewrite_pause_option():
 def test_interrupt_ends_both_sides():
     for victim in ("send", "recv"):
         b = Bench()
-        b.make(60_000_000)
+        b.make(LONG)
         r = b.cli("recv", "--dest", b.dst)
         s = b.cli("send", b.src)
         b.started()
@@ -152,7 +154,7 @@ def test_terminated_receiver_cleans_up():
     if WINDOWS:
         return  # can't be told in time there
     b = Bench()
-    b.make(60_000_000)
+    b.make(LONG)
     r = b.cli("recv", "--dest", b.dst)
     s = b.cli("send", b.src)
     b.started()
@@ -166,7 +168,7 @@ def test_interrupt_while_the_peer_is_stalled():
     if WINDOWS:
         return  # no SIGSTOP
     b = Bench()
-    b.make(60_000_000)
+    b.make(LONG)
     r = b.cli("recv", "--dest", b.dst)
     s = b.cli("send", b.src)
     b.started()
@@ -188,7 +190,7 @@ def test_interrupt_while_waiting_for_peer():
 
 def test_killed_sender_times_out():
     b = Bench()
-    b.make(60_000_000)
+    b.make(LONG)
     r = b.cli("recv", "--dest", b.dst, "--idle-timeout", "2")
     s = b.cli("send", b.src)
     b.started()
