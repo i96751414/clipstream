@@ -48,7 +48,7 @@ def failed(p, why):
     return p.returncode == 1 and why in p.stderr and "Traceback" not in p.stderr
 
 
-def check_is_the_whole_tool(python, text, commands="{send,recv,pipe,bootstrap}"):
+def check_is_the_whole_tool(python, text, commands="{send,recv,pipe,forward,bootstrap}"):
     """``python`` runs a copy with the given arguments; ``text`` is what it was made of."""
     p = python("--help")
     assert p.returncode == 0 and commands in p.stdout, p
@@ -65,7 +65,7 @@ def test_script_is_the_whole_tool():
                           ("copy.py", "\n"), ("zipfile.py", "\n"),
                           ("msvcrt.py", "\n"), ("fcntl.py", "\n")):
         f = Pasted(text, name, newline)
-        check_is_the_whole_tool(f.run, text, "{send,recv,pipe,bootstrap,install}")
+        check_is_the_whole_tool(f.run, text, "{send,recv,pipe,forward,bootstrap,install}")
         assert f.files() == set()  # it writes nothing
 
 

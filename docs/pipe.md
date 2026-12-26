@@ -11,6 +11,8 @@ clipstream pipe --listen | psql mydb
 pg_dump mydb | clipstream pipe
 ```
 
+It carries one connection. For programs that open several, use [`forward`](forward.md).
+
 It takes the same [options](usage.md#options) as `send` and `recv`, apart from `--role` and
 `--dest`.
 
@@ -28,8 +30,8 @@ It takes the same [options](usage.md#options) as `send` and `recv`, apart from `
 
 ## SSH
 
-SSH can run through it, if the other machine has an SSH server. There, connect a listener to the
-server, for example with `socat`:
+SSH can run through it, if the other machine has an SSH server. Its `-L`, `-R` and `-D` then forward ports as
+well. On the other machine, connect a listener to the server, for example with `socat`:
 
 ```bash
 socat -t60 EXEC:"clipstream pipe --listen" TCP:localhost:22           # other machine

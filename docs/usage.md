@@ -23,7 +23,7 @@ Both ends must run the same protocol version, so use the same version of clipstr
 
 clipstream is small enough to go through the clipboard by hand:
 
-1. Run `clipstream bootstrap`. It copies a Python script, about 45 KB of text.
+1. Run `clipstream bootstrap`. It copies a Python script, about 60 KB of text.
 2. On the other machine, paste that into a new file in a text editor. Any name will do, for example
    `clip.py`.
 3. Run it with Python. It takes the same arguments as `clipstream`:
@@ -75,7 +75,8 @@ Messages go to standard error. The progress of a transfer is only shown on a ter
 
 ## Options
 
-These work with `send`, `recv` and [`pipe`](pipe.md), unless noted. `bootstrap` only takes
+These work with `send`, `recv`, [`pipe`](pipe.md) and [`forward`](forward.md), unless noted. `forward` has
+[some more](forward.md). `bootstrap` only takes
 `--print`, and `install` none:
 
 | option | default | meaning |
@@ -90,7 +91,7 @@ These work with `send`, `recv` and [`pipe`](pipe.md), unless noted. `bootstrap` 
 | `--debug` | off | log every frame, and the time of each message |
 | `--dest DIR` | `.` | where to put what arrives (`recv` only) |
 | `--role active\|passive` | sender=active | override who opens the connection (`send` and `recv`) |
-| `--listen` | off | wait for the other side (`pipe` only) |
+| `--listen` | off | wait for the other side (`pipe` and `forward`) |
 | `--print` | off | write to standard output instead of the clipboard (`bootstrap` only) |
 
 The environment variable `CLIPSTREAM_PASSWORD` also sets the password.
@@ -102,7 +103,7 @@ The environment variable `CLIPSTREAM_PASSWORD` also sets the password.
 | 0 | the data has been delivered; for `bootstrap` and `install`, the copy was made |
 | 1 | an error, or `recv` left out unsafe entries |
 | 2 | wrong options |
-| 130 | interrupted, by Ctrl+C or a signal |
+| 130 | interrupted, by Ctrl+C or a signal. For `forward`, that is the normal end; the other side then exits with 1 |
 
 Errors and Ctrl+C are reported to the other side, with the reason. For `pipe`, see also
 [what its exit status means](pipe.md#in-scripts).

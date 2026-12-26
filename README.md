@@ -61,6 +61,16 @@ pg_dump mydb | clipstream pipe          # on the other
 
 [Even SSH can run through it.](docs/pipe.md#ssh)
 
+**Forwards ports**, for browsers, database clients and whatever else opens several connections:
+
+```bash
+clipstream forward --listen --allow localhost:80    # on the side with the service
+clipstream forward -L 8080:localhost:80             # on the other: http://localhost:8080
+```
+
+It can also be [a SOCKS proxy](docs/forward.md#as-a-proxy). If there is an SSH server on either side,
+prefer SSH over `pipe`.
+
 **Works as a library.** `Connection` is a socket-like object:
 
 ```python
@@ -109,9 +119,10 @@ locked-down RDP or Citrix clipboard may violate that system's policy: make sure 
 |---|---|
 | [Usage](docs/usage.md) | sending and receiving, all options, exit codes |
 | [Connecting programs](docs/pipe.md) | `pipe`, its rules for scripts, and SSH |
+| [Forwarding ports](docs/forward.md) | `forward`: many connections, a SOCKS proxy, and what to allow |
 | [Troubleshooting](docs/troubleshooting.md) | size limits, clipboard managers, what the errors mean |
 | [Performance](docs/performance.md) | measurements, and choosing `--mtu` |
 | [Security](docs/security.md) | encryption, and what an untrusted peer can do |
-| [Library](docs/library.md) | the `Connection` API and your own transports |
+| [Library](docs/library.md) | the `Connection` and `Mux` APIs, and your own transports |
 | [Protocol](docs/protocol.md) | how to build a reliable stream on a single slot |
 | [Development](docs/development.md) | tests, benchmarks, architecture |

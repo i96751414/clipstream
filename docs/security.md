@@ -41,6 +41,22 @@ also after decompression. Tar entries go through Python's `data` filter, which r
 would write outside the destination. But without a password, whoever can write to the clipboard can
 be the sender: look at what you received before you run it.
 
+## Forwarded ports
+
+With [`forward`](forward.md), the other side can connect to what you `--allow`, from your machine and with
+its access to the network. The services see those connections as yours.
+
+- Without a password, **whoever can write to the clipboard can be the other side**, and connect to all you
+  allow. So allow only what you need, and use a password. `--allow-all` without one prints a warning.
+- Patterns are compared with the name that was asked for, not with its address: `*:443` includes internal
+  hosts, and a name in an allowed domain can point anywhere.
+- The ports of `-L` and `-D` can be used by every program and user on that machine, without a password.
+- The other side can fill some of your memory with data that nobody reads: 256 KiB for each connection, of which
+  there are at most 256 in each direction, and 64 MiB more in total. Connections that are over count too
+  until their data has been read or dropped, which can double the first part. If the other side doesn't take
+  what your services send, that is another 256 KiB for each connection. The system's own buffers for the
+  connections come on top. Anything invalid ends the connection.
+
 ## A pasted clipstream
 
 `clipstream bootstrap` puts a program on the clipboard, and you run what you paste. The checksum in it
