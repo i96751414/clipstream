@@ -89,6 +89,7 @@ class Stream:
         self._offered = 0            # what the mux counts as waiting
         self._credit = MIN_WINDOW    # what we may still send
         self._closing = False        # no more data will be added
+        self._resetting = False      # the same, but without a proper end
         self._end_sent = False
         self._scheduled = False      # waiting for its turn
         self._moved = 0.0            # when some was sent, or added to nothing
@@ -131,13 +132,13 @@ class Stream:
             off = 0
             while off < len(mv):
                 left = None if deadline is None else deadline - time.monotonic()
-                if not _wait(self._cond, lambda: self._error or self._closing
+                if not _wait(self._cond, lambda: self._error or self._closing or self._resetting
                              or len(self._unsent) < self._capacity, left):
                     timed_out = ConnectionTimeout("send timed out (backpressure)")
                     timed_out.sent = off
                     raise timed_out
                 self._check()
-                if self._closing:
+                if self._closing or self._resetting:
                     raise StreamError("send side already closed")
                 if not self._unsent:
                     self._moved = time.monotonic()
@@ -151,6 +152,8 @@ class Stream:
         """End our side of the stream, without waiting. Receiving still works."""
         with self._cond:
             self._check()
+            if self._resetting:
+                raise StreamError("send side already closed")
             self._closing = True
             self._cond.notify_all()
             self._mux._schedule(self)
@@ -179,16 +182,6 @@ class Stream:
         with self._cond:
             return time.monotonic() if self._has_work else self._moved
 
-    def flush(self, patience: float = 0.0):
-        """Wait until what was sent, and the end if it was, is on its way, or the stream has
-        failed. Give up if the peer makes no room for more for ``patience`` seconds. `reset`
-        drops what isn't on its way."""
-        start = time.monotonic()
-        with self._cond:
-            _wait(self._cond, lambda: self._error or not self._has_work and (
-                not self._unsent
-                or time.monotonic() - max(start, self._moved) >= patience), None)
-
     def wait_ended(self):
         """Wait until both sides have ended the stream. That doesn't prove that the peer's
         app has read all of it; only an answer from it does."""
@@ -197,10 +190,18 @@ class Stream:
             if not self._finished:
                 self._check()
 
-    def reset(self, reason: str, code: int = 0):
+    def reset(self, reason: str, code: int = 0, patience: Optional[float] = None):
         """Drop the stream, with what hasn't been read, and tell the peer why, unless it is
-        over already. Also to refuse it. ``code``: 0 to 255."""
+        over already. Also to refuse it. ``code``: 0 to 255.
+
+        What was sent may not arrive any more. With ``patience`` it goes first, so that the
+        peer can read all of it before it gets the error. This waits for that, but gives up
+        if the peer makes no room for more for so many seconds."""
         with self._cond:
+            if patience is not None:
+                self._resetting = True
+                self._cond.notify_all()
+                self._wait_taken(patience)
             if not self._finished and self._error is None:
                 self._mux._reset(self, reason, code)
             if self._unread:
@@ -210,6 +211,14 @@ class Stream:
                 self._mux._release(self)
 
     # -- lock held ------------------------------------------------------------
+    def _wait_taken(self, patience: float):
+        """Wait until what was sent, and the end if it was, is on its way, or the stream has
+        failed, or the peer has made no room for more for ``patience`` seconds."""
+        start = time.monotonic()
+        _wait(self._cond, lambda: self._error or not self._has_work and (
+            not self._unsent
+            or time.monotonic() - max(start, self._moved) >= patience), None)
+
     @property
     def _finished(self) -> bool:
         return self._ended and self._end_sent

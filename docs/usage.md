@@ -23,7 +23,7 @@ Both ends must run the same protocol version, so use the same version of clipstr
 
 clipstream is small enough to go through the clipboard by hand:
 
-1. Run `clipstream bootstrap`. It copies a Python script, about 60 KB of text.
+1. Run `clipstream bootstrap`. It copies a Python script, about 70 KB of text.
 2. On the other machine, paste that into a new file in a text editor. Any name will do, for example
    `clip.py`.
 3. Run it with Python. It takes the same arguments as `clipstream`:
@@ -68,7 +68,8 @@ clipstream send ./a_whole_folder      # ... or a folder
 - If the path to send is a symlink, what it points to is sent, under the link's name. Symlinks
   inside a folder are sent as links.
 - Entries that could write outside the destination are left out and listed. That includes
-  harmless ones, such as the absolute symlinks in a Python venv. `recv` then exits with status 1.
+  harmless ones, such as the absolute symlinks in a Python venv. Both sides then exit with status 1.
+  (If one of them runs a version before 3.1, only `recv` does.)
 - `send` succeeds only after the receiver has extracted everything.
 
 Messages go to standard error. The progress of a transfer is only shown on a terminal.
@@ -101,7 +102,7 @@ The environment variable `CLIPSTREAM_PASSWORD` also sets the password.
 | status | meaning |
 |---|---|
 | 0 | the data has been delivered; for `bootstrap` and `install`, the copy was made |
-| 1 | an error, or `recv` left out unsafe entries |
+| 1 | an error, or `recv` left out unsafe entries. `send` too then, though the rest has arrived |
 | 2 | wrong options |
 | 130 | interrupted, by Ctrl+C or a signal. For `forward`, that is the normal end; the other side then exits with 1 |
 

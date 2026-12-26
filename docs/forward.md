@@ -87,5 +87,5 @@ Each target is logged when it is opened or refused.
   error messages usually arrive, large answers don't. On Windows even short ones can get lost, as it drops
   what a program hasn't read yet when a connection is reset.
 - **At most 256 connections** at a time in each direction. More wait until others end.
-- Both sides must run `forward`. With `pipe`, `send` or `recv` on the other side, it fails with an error, after up
-  to 30 s.
+- Both sides must run `forward`. With `pipe`, `send` or `recv` on the other side, it
+  [is refused](troubleshooting.md#the-commands-dont-fit-together).

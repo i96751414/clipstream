@@ -38,8 +38,9 @@ somewhat slower. Connecting and closing are not included; they add about 2 s to 
 ## Several connections
 
 With [`forward`](forward.md), all connections share this speed, and take turns. As the clipboard carries
-everything in order, it also matters how much is waiting already. So `forward` only queues about as much as fits in
-the next frame or two, which it learns from the acknowledgements. In the same model, at 50 ms per operation:
+everything in order, it also matters how much is waiting already. So `forward` queues nothing: it chooses what to
+send while a frame is being filled. A small request then only waits for the frame that is on its way. In the same
+model, at 50 ms per operation:
 
 | next to a stream that sends all it can | small request, there and back | speed of that stream |
 |---|---:|---:|
