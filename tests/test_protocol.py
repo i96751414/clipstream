@@ -2,7 +2,7 @@
 import threading
 import time
 
-from _util import (FAST, Slot, connect, main, one_way, pair, raises, rand_bytes,
+from _util import (FAST, LOSSY, Slot, connect, main, one_way, pair, raises, rand_bytes,
                    synced_pair, wait_for)
 
 from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, F_ZLIB, Frame)
@@ -30,7 +30,7 @@ def test_lost_acks_oneway():
     for tokens in (True, False):
         s = SharedSlot()
         tb = DropAcks(s, tokens=tokens)
-        one_way(Slot(s, tokens=tokens), tb, rand_bytes(40_000), mtu=1024)
+        one_way(Slot(s, tokens=tokens), tb, rand_bytes(40_000), mtu=1024, **LOSSY)
         assert tb.dropped > 5
 
 
@@ -45,7 +45,7 @@ def test_silently_lost_frames():
                 super().write(text)
 
     s = SharedSlot()
-    one_way(Lossy(s), Lossy(s), rand_bytes(30_000), mtu=1024)
+    one_way(Lossy(s), Lossy(s), rand_bytes(30_000), mtu=1024, **LOSSY)
 
 
 def test_oneway_noise():
@@ -59,7 +59,7 @@ def test_oneway_noise():
 
         threading.Thread(target=noise, daemon=True).start()
         try:
-            one_way(Slot(s), Slot(s), rand_bytes(12_000), mtu=512)
+            one_way(Slot(s), Slot(s), rand_bytes(12_000), mtu=512, **LOSSY)
         finally:
             stop.set()
 
@@ -93,7 +93,7 @@ def test_sync_that_skips_unchanged_text():
         if state["n"] % 3:
             real(text)
     tb.slot.write = drop_some
-    one_way(ta, tb, rand_bytes(20_000), mtu=1024)
+    one_way(ta, tb, rand_bytes(20_000), mtu=1024, **LOSSY)
 
 
 def test_frame_masked_by_own_token():
@@ -376,8 +376,10 @@ def test_restarted_peer_detected():
     _kill(a)
     a2 = Connection(Slot(s), active=True, **FAST)
     a2.start()
-    e = raises(ConnectionError, b.recv, timeout=3)
-    assert "restarted" in str(e)
+    # It waits for io_timeout + REPLACED * the retransmit timeout: up to 5.3 s, or more if
+    # round trips take longer than 0.15 s, as on a busy computer.
+    e = raises(ConnectionError, b.recv, timeout=15)
+    assert "restarted" in str(e), e
     a2.abort()
 
 
@@ -411,7 +413,7 @@ def test_last_ack_lost_still_closes():
             super().write(text)
 
     ta = DropFinalAck(s)
-    a, b = connect(ta, Slot(s))
+    a, b = connect(ta, Slot(s), **LOSSY)
     a.send_eof()
     assert b.recv(timeout=2) == b""
     t = threading.Thread(target=a.shutdown, daemon=True)

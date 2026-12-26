@@ -1,5 +1,6 @@
 """Shared helpers: clipboard models with latency/faults, and a tiny runner."""
 import concurrent.futures
+import faulthandler
 import os
 import random
 import shutil
@@ -17,6 +18,10 @@ from clipstream.transport import SharedSlot, Transport
 
 stream.RST_LINGER = 0.2
 FAST = dict(poll=0.001, rtx_base=0.03, rtx_cap=0.3, linger=0.2)
+# For tests that lose frames. If the last ACK is lost, the peer repeats its FIN within the
+# default linger. With less, we may be gone by then, and it waits until ``idle_timeout``.
+LOSSY = dict(linger=1.0)
+TOO_LONG = 120  # seconds, for all tests of a file
 
 
 class Slot(Transport):
@@ -154,6 +159,7 @@ def main(namespace, workers=1):
             print(f"FAIL  {name}\n{traceback.format_exc()}", flush=True)
             return False
 
+    faulthandler.dump_traceback_later(TOO_LONG, exit=True)  # a test hangs: show where
     tests = [(n, f) for n, f in namespace.items()
              if n.startswith("test_") and callable(f)]
     # All temp dirs the tests make go below this one, removed at the end.
