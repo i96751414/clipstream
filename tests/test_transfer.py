@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from _util import main, pair, raises, wait_for
 
+from clipstream import transfer
 from clipstream.stream import Connection, ConnectionError
 from clipstream.transfer import send_path, recv_path
 from clipstream.transport import InMemoryTransport, SharedSlot
@@ -378,7 +379,29 @@ def test_many_unsafe_entries():
     res, _ = _transfer(src, tempfile.mkdtemp(prefix="cs_dst_"),
                        send_kw={"on_skip": told.append}, on_skip=skipped.append)
     assert isinstance(res["send"], int) and len(skipped) == 1500, res
-    assert told == [*skipped[:1000], "... and 500 more"]
+    # Few enough that this can't take long: the receiver doesn't wait for ever.
+    shown = len(told) - 1
+    assert 0 < shown < 100 and told == [*skipped[:shown], f"... and {1500 - shown} more"]
+
+
+def test_receiver_that_has_everything_succeeds_whatever_the_sender_does():
+    path = os.path.join(_tree(a=b"x"), "a")
+    a, b = pair()
+    res = []
+    t = threading.Thread(target=lambda: res.append(recv_path(b, tempfile.mkdtemp())), daemon=True)
+    real = transfer._write_result
+
+    def stop_first(*args):
+        a.abort("interrupted")
+        real(*args)
+    transfer._write_result = stop_first
+    try:
+        t.start()
+        raises(ConnectionError, send_path, a, path)
+        t.join(10)
+    finally:
+        transfer._write_result = real
+    assert res and res[0] > 0
 
 
 def test_what_the_receiver_may_answer():
@@ -386,7 +409,8 @@ def test_what_the_receiver_may_answer():
     src = _tree(a=b"x")
     path = os.path.join(src, "a")
     good = {b"": [], b"{}": [], b'{"skipped": ["a\\nb"], "new": 1}': ["a?b"]}
-    for answer in (*good, b"junk", b"[]", b'{"skipped": 3}', b'{"skipped": [3]}', b"\xff",
+    for answer in (*good, b"junk", b"[]", b'{"skipped": 3}', b'{"skipped": "abc"}',
+                   b'{"skipped": [' + b'"",' * 100_000 + b'""]}', b'{"skipped": [3]}', b"\xff",
                    b"[" * 100_000, bytes(2_000_000)):
         a, b = pair()
 

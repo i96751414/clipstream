@@ -20,10 +20,10 @@ another password, or a version of clipstream with another protocol.
 
 ## The commands don't fit together
 
-**`expected ... on the other side, but found ...`**: `send` needs `recv` on the other side, and `pipe` and `forward` need the same
-command. The side that was started first goes on waiting, so just run the right command on the other. If it
-waits for long, it also mentions this. A version before 3.1 doesn't say what it runs, so with one of those a
-wrong command may only show later, or not at all.
+**`expected ... on the other side, but found ...`**: `send` needs `recv` on the other side, and `pipe` and
+`forward` need the same command. The side that waits for a connection, such as `recv` and those with `--listen`,
+goes on waiting, so just run the right command on the other. If it waits for long, it also mentions this. A
+version before 3.1 doesn't say what it runs, so with one of those a wrong command may only show later, or not at all.
 
 ## It connects, but no data arrives
 

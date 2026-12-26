@@ -55,6 +55,7 @@ class SendBuffer:
         self._raw_max = raw_max
         self._max_delay = max_delay      # how long to hold back a tiny segment
         self._waiting_since: Optional[float] = None  # when source last became non-empty
+        self.filling = False             # bytes are being taken for a segment
         self.current: Optional[Segment] = None  # in flight
         self._next: Optional[Segment] = None    # built ahead of time
         self._unacked = 0                # first unacked segment
@@ -90,6 +91,10 @@ class SendBuffer:
         ``ahead`` selects between building the segment to send now and the one
         after it. ``hurry`` if a frame is about to be written anyway."""
         self.promote()
+        self.filling = self._is_due(ahead, now, hurry)
+        return self.filling
+
+    def _is_due(self, ahead: bool, now: float, hurry: bool) -> bool:
         if (self._next is not None or self._fin_seq is not None
                 or (self.current is not None) != ahead):
             return False
@@ -112,6 +117,7 @@ class SendBuffer:
         """Queue a segment holding ``used`` bytes that were taken from the source.
         ``fin_apart`` if our FIN must not go along with them, but follow in a segment of
         its own. -> whether it carries our FIN."""
+        self.filling = False
         left = self.source.waiting > 0
         if not left:
             self._waiting_since = None

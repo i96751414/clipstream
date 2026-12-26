@@ -44,8 +44,8 @@ model, at 50 ms per operation:
 
 | next to a stream that sends all it can | small request, there and back | speed of that stream |
 |---|---:|---:|
-| incompressible | ~0.8 s | ~0.9 MiB/s |
-| source code | ~0.8 s | ~3.7 MiB/s |
+| incompressible | ~0.5 s | ~0.9 MiB/s |
+| source code | ~0.4 s | ~3.6 MiB/s |
 
 On its own, such a request takes about 0.2 s. With the connection's buffer of 8 MiB full, it would be about 9 s
 for incompressible data. The benchmark calls these `mux-random` and `mux-source`.

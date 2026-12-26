@@ -281,7 +281,7 @@ def main(argv=None, pasted=False):
         _abort(conn, str(e))
         return 1
     if skipped:
-        log.warning("warning: %d unsafe entries were NOT extracted:", len(skipped))
+        log.warning("warning: unsafe entries were NOT extracted:")
         for why in skipped:
             log.warning("  %s", why)
         return 1

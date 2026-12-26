@@ -34,7 +34,7 @@ def _tell(src, dst, now, due=Due.NOW):
 def _add(p, data, now):
     """The app sends ``data``."""
     p.send.source.add(memoryview(data))
-    p.send.data_added(now)
+    p.data_queued(now)
 
 
 def _segment(p, now, ahead=False):
@@ -146,8 +146,8 @@ def test_which_services_fit():
         assert connects(_wants(True, service, expects), _wants(False, expects, service))
     assert not connects(_wants(True, "x", ""), _wants(False, "", "y"))
     b = _wants(False, "x", "")
-    assert not connects(_wants(True, "", "y"), b)     # only the active side knows
-    assert "'y'" in b.error or b.state == State.LISTEN
+    assert not connects(_wants(True, "", "y"), b)     # only the active side knows, so it
+    assert "'y'" in b.error                           # is too late to go on listening
 
 
 def test_name_of_the_peers_service_is_safe_to_show():
@@ -299,7 +299,6 @@ def test_ack_waits_only_for_an_app_that_answers_at_once():
                 assert f.ack == a.send.next_seq
             if t is not None:
                 _add(b, b"!", now + t)
-                b.data_queued(now + t)
         while b.send.current or b.send.has_unsent:   # get the rest across
             now += 0.1
             if _segment(b, now):
@@ -398,13 +397,11 @@ def _requests(a, b, n, after, lost=lambda: False):
         if asked is None and a.p.state == State.ESTABLISHED:
             asked = now
             _add(a.p, b"?", now)
-            a.p.data_queued(now)
         if b.p.recv.take(None):
             answer_at = now + after
         if answer_at is not None and now >= answer_at:
             answer_at = None
             _add(b.p, b"!", now)
-            b.p.data_queued(now)
         a.step(now, b, lost)
         b.step(now, a, lost)
         if a.p.recv.take(None):
@@ -690,6 +687,61 @@ def test_large_frame_that_never_arrives_is_explained():
         assert "mtu" not in lose(100_000, 61, acked=100_000, reset=reset)  # one did arrive
     assert "mtu" not in lose(100_000, 61, seen=True)
     assert "mtu" not in lose(100_000, 2)                   # it may still be on its way
+
+
+def test_late_source():
+    """Its data isn't taken before it can go, as something more urgent may come."""
+    a, b = _connected()
+    a.send.late = b.send.late = True
+    _queue(a, b"1", 1.0)
+    _add(a, bytes(3000), 1.0)
+    assert not a.segment_due(True, 9.0)                # not while that is on its way
+    _tell(a, b, 9.0)
+    _tell(b, a, 9.1)
+    assert a.segment_due(False, 9.2)
+    a.send.peer_hold = True                            # nor while it couldn't go
+    assert not a.segment_due(False, 9.2) and not a.segment_due(True, 9.2)
+    a.send.peer_hold = False
+    a.send.source.take(5000)                           # withdrawn just now
+    a.add_segment(0, b"", 0)
+    assert a.send.current is None and a.frame_due(9.3, False) == Due.NOTHING
+    _queue(a, b"2", 9.3)
+    assert _tell(a, b, 9.4).payload == b"2"
+    _tell(b, a, 9.5)
+    a.send.closing = True
+    _segment(a, 9.6)
+    assert _tell(a, b, 9.6).flags & F_FIN
+    _add(a, b"3", 9.7)                                 # too late
+    _tell(b, a, 9.8)
+    assert not a.segment_due(False, 99.0) and not a.send.has_undelivered
+
+
+def test_more_that_comes_while_a_segment_is_filled_is_no_late_answer():
+    """An app that sends in bulk, but only as much as the peer allows, answers what allows it
+    more at once, though filling the frame takes long."""
+    a, b = _connected()
+    for i in range(5):
+        now = 2.0 + i
+        _queue(a, b"go on", now - 1)
+        _tell(a, b, now)
+        assert b.reply_wait(now) > 0, i
+        _add(b, bytes(300), now + 0.001)
+        assert b.segment_due(False, now + 0.2)
+        _add(b, bytes(300), now + 0.2)
+        raw = b.send.source.take(1000)
+        b.add_segment(len(raw), raw, F_DATA)
+        _tell(b, a, now + 0.3)
+        a.recv.take(None)
+        _tell(a, b, now + 0.4)
+
+
+def test_refusal_does_not_replace_the_answer_to_a_peer_that_fits():
+    b = _wants(False, "recv", "send")
+    _tell(_wants(True, "pipe", "pipe"), b, 1.0)
+    b.frame_written(b.build_frame(Due.NOW, 1.0), False, 1.0)     # clipboard busy
+    right = _wants(True, "send", "recv")
+    _tell(right, b, 1.1)
+    assert _tell(b, right, 1.2).flags == F_SYN | F_ACK
 
 
 def test_request_from_another_peer():

@@ -560,6 +560,30 @@ def test_segments_fill_but_never_exceed_mtu():
                 assert used == min(mtu, len(raw)) and not flags & F_ZLIB
 
 
+def test_source_that_trickles_does_not_hold_up_a_frame():
+    """It gets more while we take from it, for as long as we do."""
+    class Trickle:
+        waiting = 50
+        taken = 0
+
+        def take(self, n):
+            self.taken += 1
+            return b"x" * 50
+
+    for compress in (True, False):
+        source = Trickle()
+        used, _, _ = SegmentPacker(256 * 1024, compress).pack(source)
+        assert used == 50 * source.taken and source.taken <= 2
+
+
+def test_large_frames_are_compressed_too():
+    data = b"some text that repeats itself\n" * 100_000
+    source = SendQueue(threading.RLock(), len(data))
+    source.add(memoryview(data))
+    used, payload, flags = SegmentPacker(4 << 20).pack(source)
+    assert used == len(data) and flags & F_ZLIB and len(payload) < len(data) // 10
+
+
 def test_small_writes_are_coalesced():
     a, b = pair(mtu=64 * 1024, poll=0.02)
     base = a._send.next_seq

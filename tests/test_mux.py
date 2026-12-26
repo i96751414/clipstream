@@ -7,6 +7,7 @@ from _util import Slot, connect, main, pair, raises, rand_bytes, synced_pair, wa
 
 from clipstream import mux
 from clipstream.mux import BY_SENDER, DATA, END, HEADER, HELLO, OPEN, WINDOW_UPDATE, Mux
+from clipstream.segment import SegmentPacker
 from clipstream.stream import ConnectionError, ConnectionTimeout
 from clipstream.transport import SharedSlot
 
@@ -420,6 +421,68 @@ def test_buffer_grows_for_a_stream_that_fills_frames_within_a_total():
         s.send(bytes(1000))
         m.take(1 << 30)
     assert s._capacity == mux.MIN_BUFFER
+
+
+def test_whole_window_fits_in_a_segment():
+    """Else what is left of it gets a frame for itself, before the peer can allow more."""
+    m = Mux(Held())
+    s = m.open(b"x")
+    s._credit = mux.MAX_WINDOW
+    s._unsent += bytes(2 * mux.MAX_WINDOW)
+    m._schedule(s)
+    for mtu in (256 * 1024, 1024 * 1024):
+        packer = SegmentPacker(mtu)
+        assert packer.pack(m)[0] > mux.MAX_WINDOW and not m.waiting
+        s._credit = mux.MAX_WINDOW
+        s._unsent += bytes(mux.MAX_WINDOW)
+        m._schedule(s)
+
+
+def test_buffer_grows_whatever_the_size_of_a_send():
+    m = Mux(Held())
+    s = m.open(b"x")
+    s._credit = 1 << 40
+
+    def send():
+        while True:
+            s.send(bytes(64 * 1024))            # fits in exactly
+    start(lambda: raises(mux.StreamError, send))
+    for _ in range(8):
+        wait_for(lambda: len(s._unsent) == s._capacity)
+        with m._lock:
+            m.take(100_000)
+            s._cond.wait(5)                     # until the app has made up for a part
+        m.take(1 << 30)
+    assert s._capacity > mux.MIN_BUFFER
+    s.reset("enough")
+
+
+def test_close_waits_until_everything_is_taken():
+    m = Mux(conn := Held())
+    m.take(100)
+    m.open(b"x")
+    closing = start(m.close)
+    wait_for(lambda: m._closing)
+    time.sleep(0.1)
+    assert closing.is_alive() and not conn.end
+    got = m.take(20)                            # the reset isn't complete yet
+    time.sleep(0.1)
+    assert closing.is_alive() and not conn.end
+    got += m.take(100)
+    closing.join(5)
+    assert conn.end and got.endswith(b"closed")
+
+
+def test_nothing_is_left_waiting_after_the_end():
+    """Else our FIN would never be sent."""
+    m = Mux(conn := Held())
+    m.open(b"x").send(b"data")
+    assert m.waiting
+    m.take(3)                                   # but what has begun has to be completed
+    conn.say(HELLO)
+    conn.say(b"")
+    wait_for(lambda: conn.end)
+    assert m.take(100) == HELLO[3:] and not m.waiting
 
 
 def test_connection_that_has_a_mux_takes_no_other_data():

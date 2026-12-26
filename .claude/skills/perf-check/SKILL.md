@@ -12,7 +12,7 @@ description: Measure whether a change makes clipstream faster or slower, against
    python3 benchmarks/run.py --against <base>
    ```
 
-   It takes about a minute and never touches the real clipboard. Exit status 1 means a
+   It takes about two minutes and never touches the real clipboard. Exit status 1 means a
    metric got worse than its threshold.
 3. **Confirm surprises.** Repeat any `WORSE`, and any gain you want to claim, with
    `--rounds 7`. If the two runs disagree, it is noise: say so. If only `/poll` rows
