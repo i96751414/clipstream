@@ -31,6 +31,8 @@ log = logging.getLogger("clipstream")
 CONNECT_TIMEOUT = 30.0
 BUSY_TIMEOUT = 2.0  # for `bootstrap` to get hold of the clipboard
 MAX_FILES = 4096
+# What the other side has to run
+COUNTERPARTS = {"send": "recv", "recv": "send", "pipe": "pipe", "forward": "forward"}
 STOP_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP")
                 if hasattr(signal, name)]  # no SIGHUP on Windows
 
@@ -69,6 +71,8 @@ def _make_conn(args, backend: Backend, active: bool) -> Connection:
         poll=args.poll or backend.poll,
         idle_timeout=args.idle_timeout,
         rewrite_pause=args.rewrite_pause,
+        service=args.cmd,
+        expects=COUNTERPARTS[args.cmd],
     )
 
 
@@ -261,7 +265,7 @@ def main(argv=None, pasted=False):
             log.info("connected; %s", "sending" if sending else "receiving")
             meter = RateMeter("sent" if sending else "recv")
             if sending:
-                n = send_path(conn, args.path, progress=meter)
+                n = send_path(conn, args.path, progress=meter, on_skip=skipped.append)
             else:
                 n = recv_path(conn, args.dest, progress=meter, on_skip=skipped.append)
             meter.done(n)

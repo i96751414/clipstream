@@ -3,7 +3,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from clipstream.frame import Frame, F_DATA, F_ACK, TAG, looks_like_frame
+from clipstream.frame import (
+    F_ACK, F_DATA, Frame, OPT_SERVICE, TAG, looks_like_frame, pack_options, unpack_options,
+)
 from clipstream.secure import Cipher
 
 
@@ -17,6 +19,14 @@ def test_roundtrip_plain():
     assert (g.flags, g.src, g.session, g.seq, g.ack, g.tx, g.echo, g.payload) == \
            (f.flags, f.src, f.session, f.seq, f.ack, f.tx, f.echo, f.payload)
     assert Frame.unpack(text + "\r\n") is not None  # appended by some tools
+
+
+def test_options():
+    options = {OPT_SERVICE: b"send", 200: b"", 7: bytes(1000)}
+    assert unpack_options(pack_options(options)) == options
+    assert unpack_options(b"") == {}                  # from a peer that knows of none
+    for n in range(1, 8):                             # nothing that raises
+        assert unpack_options(pack_options({OPT_SERVICE: b"send"})[:-n]) == {}
 
 
 def test_foreign_text_rejected():

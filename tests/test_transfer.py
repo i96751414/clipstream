@@ -1,3 +1,4 @@
+import contextlib
 import gc
 import io
 import os
@@ -66,7 +67,7 @@ def _tree(**files):
     return src
 
 
-def _transfer(src, dst, after_send=None, **recv_kw):
+def _transfer(src, dst, after_send=None, send_kw=None, **recv_kw):
     """Run both ends -> {"send"/"recv": result or exception}, seconds."""
     a, b = pair()
     res = {}
@@ -79,7 +80,8 @@ def _transfer(src, dst, after_send=None, **recv_kw):
         except Exception as e:
             res[key] = e
     t0 = time.monotonic()
-    ts = [threading.Thread(target=run, args=("send", send_path, a, src), daemon=True),
+    ts = [threading.Thread(target=run, args=("send", send_path, a, src),
+                           kwargs=send_kw, daemon=True),
           threading.Thread(target=run, args=("recv", recv_path, b, dst),
                            kwargs=recv_kw, daemon=True)]
     for t in ts:
@@ -357,11 +359,54 @@ def test_unsafe_entries():
     assert isinstance(res["recv"], tarfile.FilterError), res
     assert isinstance(res["send"], ConnectionError), res
 
-    dst, skipped = tempfile.mkdtemp(prefix="cs_dst_"), []
-    res, _ = _transfer(src, dst, on_skip=skipped.append)
+    dst, skipped, told = tempfile.mkdtemp(prefix="cs_dst_"), [], []
+    res, _ = _transfer(src, dst, send_kw={"on_skip": told.append}, on_skip=skipped.append)
     assert isinstance(res["recv"], int) and isinstance(res["send"], int), res
-    assert len(skipped) == 1 and "link" in skipped[0]
+    assert len(skipped) == 1 and "link" in skipped[0] and told == skipped
     assert os.listdir(os.path.join(dst, os.path.basename(src))) == ["ok"]
+
+    res, _ = _transfer(src, tempfile.mkdtemp(prefix="cs_dst_"), on_skip=skipped.append)
+    assert isinstance(res["recv"], int), res            # the sender's strict default
+    assert isinstance(res["send"], RuntimeError) and "link" in str(res["send"]), res
+
+
+def test_many_unsafe_entries():
+    src = _tree()
+    for i in range(1500):
+        os.symlink("/etc/passwd", os.path.join(src, f"{chr(0x1F600) * 50}{i}"))
+    skipped, told = [], []
+    res, _ = _transfer(src, tempfile.mkdtemp(prefix="cs_dst_"),
+                       send_kw={"on_skip": told.append}, on_skip=skipped.append)
+    assert isinstance(res["send"], int) and len(skipped) == 1500, res
+    assert told == [*skipped[:1000], "... and 500 more"]
+
+
+def test_what_the_receiver_may_answer():
+    """None at all comes from an older version. Anything we don't know is no success."""
+    src = _tree(a=b"x")
+    path = os.path.join(src, "a")
+    good = {b"": [], b"{}": [], b'{"skipped": ["a\\nb"], "new": 1}': ["a?b"]}
+    for answer in (*good, b"junk", b"[]", b'{"skipped": 3}', b'{"skipped": [3]}', b"\xff",
+                   b"[" * 100_000, bytes(2_000_000)):
+        a, b = pair()
+
+        def receive(b=b, answer=answer):
+            while b.recv():
+                pass
+            with contextlib.suppress(ConnectionError):  # it may not want all of it
+                b.send(answer)
+                b.close(5)
+        t = threading.Thread(target=receive, daemon=True)
+        t.start()
+        told = []
+        if answer in good:
+            send_path(a, path, on_skip=told.append)
+            assert told == good[answer]
+        else:
+            raises(RuntimeError, send_path, a, path, on_skip=told.append)
+        t.join(10)
+        assert not t.is_alive()
+        a.shutdown(); b.shutdown()
 
 
 def test_no_unsafe_fallback_on_old_python():

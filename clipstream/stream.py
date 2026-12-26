@@ -35,7 +35,7 @@ from typing import Optional
 from .buffers import ReceiveBuffer, SendBuffer
 from .frame import F_RST
 from .link import FrameLink
-from .protocol import Due, Protocol, State
+from .protocol import MAX_SERVICE, Due, Protocol, State
 from .segment import MAX_MTU, MIN_MTU, SegmentPacker, unpack
 from .timer import RetransmitTimer
 from .transport import Transport
@@ -73,6 +73,11 @@ class Connection:
                   comes before each rewrite, up to this long (0 = none). So a program
                   that clears or changes the clipboard whenever we write can't make us
                   write all the time.
+    service       a short name for what the app does with the connection, which the peer
+                  is told
+    expects       refuse a peer that gives another name for its ``service``, and tell it so.
+                  The passive side then goes on waiting. One that gives none is accepted,
+                  as older versions don't
     """
 
     def __init__(
@@ -91,6 +96,8 @@ class Connection:
         io_timeout: float = 15.0,
         linger: float = 1.0,
         rewrite_pause: float = REWRITE_PAUSE,
+        service: str = "",
+        expects: str = "",
     ):
         if not MIN_MTU <= mtu <= MAX_MTU:
             raise ValueError(f"mtu must be between {MIN_MTU} and {MAX_MTU} bytes")
@@ -98,6 +105,8 @@ class Connection:
             raise ValueError("poll must be positive")
         if not rewrite_pause >= 0:
             raise ValueError("rewrite_pause must not be negative")
+        if max(len(service.encode()), len(expects.encode())) > MAX_SERVICE:
+            raise ValueError(f"the name of a service can't have more than {MAX_SERVICE} bytes")
         cipher = None
         if password is not None:
             from .secure import Cipher
@@ -111,7 +120,7 @@ class Connection:
         self._recv = ReceiveBuffer(recv_buffer)
         self._protocol = Protocol(active, self._send, self._recv,
                                   RetransmitTimer(rtx_base, rtx_cap, poll),
-                                  idle_timeout, linger, io_timeout, rewrite_pause)
+                                  idle_timeout, linger, io_timeout, rewrite_pause, service, expects)
         self._link = FrameLink(transport, self._protocol.role, cipher, io_timeout)
 
         self._lock = threading.RLock()
@@ -135,7 +144,7 @@ class Connection:
             self.start()
         with self._cond:
             if not self._wait(lambda: not self._protocol.connecting, timeout):
-                hint = ""
+                hint = f" ({self._protocol.refused})" if self._protocol.refused else ""
                 if self._link.undecodable:
                     hint = (" (a clipstream peer is there but its frames can't be"
                             " decoded: different password or version?)")

@@ -22,7 +22,8 @@ Binary layout (big-endian), before optional encryption::
     echo    I    ``tx`` of the newest frame received from the peer; gives
                  unambiguous round-trip samples even after retransmissions
     length  I    payload length in bytes
-    payload ...  `length` bytes (already zlib-compressed if F_ZLIB)
+    payload ...  `length` bytes (already zlib-compressed if F_ZLIB). In a frame
+                 with F_SYN: what the sender says of itself, see `pack_options`
     crc     I    crc32 of everything above (magic .. payload)
 
 When a password is used the whole packet is encrypted-then-MAC'd (see
@@ -43,7 +44,7 @@ TAG = "CS3:"  # ASCII prefix on the clipboard text; cheap foreign-content reject
 _ANY_TAG = re.compile(r"CS\d+:")
 
 # Flag bits.
-F_SYN = 0x01   # handshake
+F_SYN = 0x01   # handshake (payload: options)
 F_ACK = 0x02   # the `ack` field is meaningful (set on all but the first SYN)
 F_FIN = 0x04   # this segment is the final one in the sender's stream
 F_RST = 0x08   # abort the connection (payload: optional UTF-8 reason)
@@ -56,6 +57,11 @@ F_HOLD = 0x80  # sender's receive buffer is full: don't send it new data
 _HEADER = struct.Struct(">4sBBBQIIIII")
 _CRC = struct.Struct(">I")
 
+# Options that a peer gives in the handshake. One that is unknown is ignored, so a new one
+# breaks nothing, and a peer that gives none may be an older version.
+OPT_SERVICE = 1  # what its app is: see `Connection`
+_OPTION = struct.Struct(">BH")  # number, length
+
 ROLE_ACTIVE = 0
 ROLE_PASSIVE = 1
 
@@ -64,6 +70,23 @@ def looks_like_frame(text: str) -> bool:
     """True if ``text`` was written by some clipstream peer, even one we can't
     decode (different password or protocol version)."""
     return bool(text) and _ANY_TAG.match(text) is not None
+
+
+def pack_options(options: dict[int, bytes]) -> bytes:
+    return b"".join(_OPTION.pack(number, len(value)) + value
+                    for number, value in options.items())
+
+
+def unpack_options(payload: bytes) -> dict[int, bytes]:
+    options, off = {}, 0
+    while off + _OPTION.size <= len(payload):
+        number, length = _OPTION.unpack_from(payload, off)
+        off += _OPTION.size
+        if off + length > len(payload):
+            break
+        options[number] = payload[off:off + length]
+        off += length
+    return options
 
 
 class Frame:
