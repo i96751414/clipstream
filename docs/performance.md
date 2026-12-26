@@ -35,6 +35,20 @@ They were measured by `python benchmarks/run.py --scale 4`, with `--mtu 1024` an
 other rows and columns, on 8 MiB of random data and 16 MiB of source code. Smaller transfers are
 somewhat slower. Connecting and closing are not included; they add about 2 s to each transfer.
 
+## Several connections
+
+With [`forward`](forward.md), all connections share this speed, and take turns. As the clipboard carries
+everything in order, it also matters how much is waiting already. So `forward` only queues about as much as fits in
+the next frame or two, which it learns from the acknowledgements. In the same model, at 50 ms per operation:
+
+| next to a stream that sends all it can | small request, there and back | speed of that stream |
+|---|---:|---:|
+| incompressible | ~0.8 s | ~0.9 MiB/s |
+| source code | ~0.8 s | ~3.7 MiB/s |
+
+On its own, such a request takes about 0.2 s. With the connection's buffer of 8 MiB full, it would be about 9 s
+for incompressible data. The benchmark calls these `mux-random` and `mux-source`.
+
 ## Choosing `--mtu`
 
 The model charges the same time for any frame size. A real clipboard takes longer for a larger one,

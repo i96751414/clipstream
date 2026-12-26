@@ -24,11 +24,14 @@ ALLOWED = {
     "clipboard": {"transport"},
     "transfer": {"stream"},
     "pipe": {"stream"},
+    "mux": {"stream"},
+    "socks": set(),
+    "forward": {"mux", "socks", "stream"},
     "console": set(),
     "bootstrap": set(),
-    "cli": {"bootstrap", "clipboard", "console", "pipe", "stream", "transfer",
-            "transport"},
-    "__init__": {"clipboard", "stream", "transport"},
+    "cli": {"bootstrap", "clipboard", "console", "forward", "pipe", "stream",
+            "transfer", "transport"},
+    "__init__": {"clipboard", "mux", "stream", "transport"},
     "__main__": {"cli"},
 }
 

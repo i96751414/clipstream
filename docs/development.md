@@ -21,10 +21,11 @@ python tests/run_all.py        # everything, ~10 s
 python tests/test_protocol.py  # one file
 ```
 
-They cover framing, crypto, the protocol and file transfer over **modelled clipboards**: lost frames,
-noise, slow access, two clipboards with a sync delay, leftovers from earlier runs, busy or hung
-clipboards, dead peers. `test_cli.py` runs two real CLI processes over a file-backed clipboard. None of
-them touches your clipboard.
+They cover framing, crypto, the protocol and file transfer over **modelled clipboards**: lost
+frames, noise, slow access, two clipboards with a sync delay, leftovers from earlier runs, busy or
+hung clipboards, dead peers. `test_forward.py` uses real TCP connections on `127.0.0.1`.
+`test_cli.py` runs two real CLI processes over a file-backed clipboard. None of them touches your
+clipboard.
 
 `tests/real_clipboard.py` does, and **overwrites it**. It sends files and connects programs over the
 real clipboard of one machine. CI runs it on macOS and Windows.
@@ -47,8 +48,9 @@ Dependencies point inwards, from the edges to the core. `tests/test_architecture
 
 ```mermaid
 flowchart LR
-    cli --> transfer & pipe & clipboard & console & bootstrap & transport
-    transfer & pipe --> stream
+    cli --> transfer & pipe & forward & clipboard & console & bootstrap & transport
+    forward --> mux & socks
+    transfer & pipe & forward & mux --> stream
     stream --> frame & secure & transport
     clipboard --> transport
 ```

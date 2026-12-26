@@ -32,11 +32,43 @@ Without `with`, call `close()` and then `shutdown()`, or `abort()` on failure.
 `Connection(..., password=b"...")` encrypts. The other arguments, such as `mtu` (here in bytes),
 `poll` and `idle_timeout`, are described in the docstring in [`stream.py`](../clipstream/stream.py).
 
+## Several streams
+
+`Mux` runs many independent streams over one connection, each with its own end, errors and flow control. Both
+sides need one, and either can open streams. What `target` means is up to you:
+
+```python
+from clipstream import Mux
+
+with Mux(conn) as mux:                 # after conn.connect()
+    stream = mux.open(b"greeting")     # doesn't wait for an answer
+    stream.send(b"hello")
+    stream.send_eof()
+    data = stream.recv()               # b"" at the end of the stream
+
+with Mux(conn) as mux:                 # the other side
+    while stream := mux.accept():      # None once the other side has closed its Mux
+        stream.confirm()               # or refuse it: stream.reset("no such thing")
+        ...
+```
+
+Use a thread for each stream, as `recv` and `send` block; `send` does so when the peer doesn't keep up with this
+stream. `reset(reason, code)` drops one stream. The peer then gets a `StreamError` with both, never a fake end.
+
+Read each stream to its end, or `reset` it: until then, what is left takes up memory that others could use.
+
+Leaving the block resets the streams that haven't been ended by both sides, and ends the connection's
+stream, so first wait for what you still need, for example with `stream.wait_ended()`. Leaving raises if
+the other side has left before all was sent. As with a socket, only an answer proves that the program there
+has read it. Closing the connection is still up to you. The format is described in
+[`mux.py`](../clipstream/mux.py).
+
 ## Errors
 
 - `ConnectionTimeout`: the time was up. The connection stays usable.
 - `ConnectionError`: the connection was lost or aborted. You never get a fake end of the stream
   instead.
+- `StreamError`: a stream of a `Mux` was refused, reset or lost, a `ConnectionError` too.
 - `TransportError`: there is no usable clipboard, from `get_backend()`.
 
 `ConnectionTimeout` is a `ConnectionError`. Mind that the latter is clipstream's own, not Python's

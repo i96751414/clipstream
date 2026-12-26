@@ -45,6 +45,14 @@ REQUESTS = {
     "shell/poll": (False, 0.02),
 }
 
+# Small requests on one stream of a `Mux`, while another sends in bulk: the time each request
+# takes, and the speed of the other. Left out for versions that have no `Mux`.
+# name -> (payload, change counter?)
+STREAMS = {
+    "mux-random/poll": ("random", False),
+    "mux-source/poll": ("source", False),
+}
+
 # metric -> (unit, is higher better?, tolerated relative change)
 METRICS = {
     "speed": ("MiB/s", True, 0.05),
@@ -151,6 +159,48 @@ def measure_requests(name, op, mtu, count=10):
     return {"time": statistics.median(took[1:]) * 1000, "writes": writes}
 
 
+def measure_streams(name, op, mtu, seconds=8):
+    try:
+        from clipstream.mux import Mux
+    except ImportError:
+        return {}
+    kind, tokens = STREAMS[name]
+    _, a, b = make_pair(tokens, op, mtu)
+    with tempfile.TemporaryDirectory(prefix="clipstream_bench_") as tmp:
+        with open(make_payload(kind, tmp, 2), "rb") as fh:
+            data = fh.read()
+    b.start()
+    a.connect()
+    b.connect()
+    near, far = Mux(a), Mux(b)
+    bulk, small = near.open(b"bulk"), near.open(b"small")
+    received = 0
+
+    def send():
+        while True:
+            bulk.send(data)
+
+    def receive(stream):
+        nonlocal received
+        while True:
+            received += len(stream.recv())
+
+    def answer(stream):
+        while True:
+            stream.send(stream.recv())
+
+    for fn, *args in ((send,), (receive, far.accept()), (answer, far.accept())):
+        threading.Thread(target=fn, args=args, daemon=True).start()
+    time.sleep(2)  # until it is up to speed
+    before, t0, took = received, time.perf_counter(), []
+    while (t := time.perf_counter()) - t0 < seconds:
+        small.send(b"0123456789")
+        small.recv()
+        took.append(time.perf_counter() - t)
+    return {"speed": (received - before) / MIB / (time.perf_counter() - t0),
+            "time": statistics.median(took) * 1000}
+
+
 def measure_transfer(name, op, mtu, scale):
     from clipstream.transfer import recv_path, send_path
 
@@ -213,7 +263,7 @@ def one_round(source, jobs, args):
     """Measure everything once -> {name: {metric: value}}"""
     results = child(source, "frames", args)  # CPU bound: runs alone
     # Transfers mostly sleep, so a few can share the machine.
-    names = [*TRANSFERS, *REQUESTS]
+    names = [*TRANSFERS, *REQUESTS, *STREAMS]
     with ThreadPoolExecutor(jobs) as pool:
         results.update(zip(names, pool.map(lambda n: child(source, n, args), names),
                            strict=True))
@@ -223,7 +273,7 @@ def one_round(source, jobs, args):
 def summarise(rounds):
     # Interference only ever makes CPU work slower, hence the minimum there.
     def typical(name):
-        cpu_bound = name not in TRANSFERS and name not in REQUESTS
+        cpu_bound = name not in {**TRANSFERS, **REQUESTS, **STREAMS}
         return min if cpu_bound else statistics.median
     return {name: {m: typical(name)(r[name][m] for r in rounds) for m in metrics}
             for name, metrics in rounds[0].items()}
@@ -244,7 +294,7 @@ def report(new, base):
         for m, value in metrics.items():
             unit, higher_better, limit = METRICS[m]
             line = f"{name:18} {value:8.2f} {unit:7}"
-            if base:
+            if base and m in base[name]:
                 old = base[name][m]
                 change = value / old - 1
                 line += f" base {old:8.2f}  {change:+7.1%}"
@@ -281,6 +331,8 @@ def main():
         print(json.dumps(measure_frames(args.mtu) if args.child == "frames"
                          else measure_requests(args.child, op, args.mtu)
                          if args.child in REQUESTS
+                         else measure_streams(args.child, op, args.mtu)
+                         if args.child in STREAMS
                          else measure_transfer(args.child, op, args.mtu, args.scale)))
         return 0
 

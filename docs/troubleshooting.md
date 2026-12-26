@@ -7,10 +7,10 @@ read and written, with the time.
 
 **`handshake timed out`**: no frame of the peer has arrived. Check that
 
-- the other side is running. Each side waits 30 s, except `pipe --listen`, which waits as long as it
-  takes.
+- the other side is running. Each side waits 30 s, except `pipe --listen` and
+  `forward --listen`, which wait as long as it takes.
 - one side is active and the other passive. That is so for `send` and `recv` unless you use
-  `--role`, and for `pipe` if exactly one side has `--listen`.
+  `--role`, and for `pipe` and `forward` if exactly one side has `--listen`.
 - copying text by hand works, in both directions. Some remote desktops only allow one.
 
 **`... its frames can't be decoded: different password or version?`**: there is a peer, but it uses
@@ -40,6 +40,18 @@ it can still happen now and then.
 
 The other side has been silent for 60 s. It may have been killed, or the session was disconnected.
 If it was only suspended for a while, raise `--idle-timeout`.
+
+## `forward`: a program can't connect
+
+- **`not allowed by the other side`**: that side needs an [`--allow`](forward.md#what-to-allow) for the target,
+  under the same name. It logs what it refuses.
+- **`Connection refused`** and the like come from the other machine, where the service can't be reached.
+- **`not a SOCKS5 request`**: the program takes the port of `-D` for another kind of proxy, such as HTTP.
+- **Names aren't found** through `-D`: the program looks them up itself. [Let the proxy do
+  it](forward.md#as-a-proxy).
+- **It connects, but a large answer is cut off by a reset**: the service may have closed the connection while the
+  program was still sending, for example because it refused an upload. [Then the rest of the answer is
+  lost](forward.md#what-to-expect).
 
 ## Other programs and the clipboard
 

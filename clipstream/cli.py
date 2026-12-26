@@ -1,4 +1,4 @@
-"""Command-line interface: files, folders and pipes over the clipboard."""
+"""Command-line interface: files, folders, pipes and ports over the clipboard."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import warnings
 from . import bootstrap
 from .clipboard import Backend, ClipboardTransport, FAST_POLL, get_backend
 from .console import ConsoleHandler
+from .forward import AllowList, Door, Target, forward
 from .pipe import pipe
 from .stream import Connection, ConnectionTimeout, MAX_MTU, REWRITE_PAUSE
 from .transfer import (
@@ -29,6 +30,7 @@ log = logging.getLogger("clipstream")
 
 CONNECT_TIMEOUT = 30.0
 BUSY_TIMEOUT = 2.0  # for `bootstrap` to get hold of the clipboard
+MAX_FILES = 4096
 STOP_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP")
                 if hasattr(signal, name)]  # no SIGHUP on Windows
 
@@ -49,6 +51,12 @@ def _password(args) -> bytes | None:
         return getpass.getpass("Shared password: ").encode("utf-8")
     env = os.environ.get("CLIPSTREAM_PASSWORD")
     return env.encode("utf-8") if env else None
+
+
+def _has_password(args) -> bool:
+    if args.password is not None:
+        return args.password != ""
+    return args.ask_password or bool(os.environ.get("CLIPSTREAM_PASSWORD"))
 
 
 def _make_conn(args, backend: Backend, active: bool) -> Connection:
@@ -80,6 +88,30 @@ def _positive(text: str) -> float:
 
 def _not_negative(text: str) -> float:
     return 0.0 if float(text) == 0 else _positive(text)
+
+
+def _local_port(text: str) -> tuple[int, Target]:
+    port, _, target = text.partition(":")
+    return _port(port), _checked(Target.parse, target)
+
+
+def _port(text: str) -> int:
+    try:
+        return Target.parse(f"localhost:{text}").port
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a port") from None
+
+
+def _pattern(text: str) -> str:
+    _checked(lambda t: AllowList([t]), text)
+    return text
+
+
+def _checked(parse, text: str):
+    try:
+        return parse(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def _add_common(p):
@@ -131,6 +163,27 @@ def _parser(pasted: bool = False) -> argparse.ArgumentParser:
                          "option; start this side first")
     _add_common(pp)
 
+    pf = sub.add_parser("forward", help="let programs on one side connect to services that "
+                                        "the other side can reach")
+    pf.add_argument("--listen", action="store_true",
+                    help="wait for the other side, which must run without this "
+                         "option; start this side first")
+    pf.add_argument("-L", dest="ports", action="append", type=_local_port, default=[],
+                    metavar="PORT:HOST:PORT",
+                    help="pass connections to this port of this machine on to that host and "
+                         "port, as seen from the other side, which has to allow it")
+    pf.add_argument("-D", dest="proxies", action="append", type=_port, default=[],
+                    metavar="PORT",
+                    help="run a SOCKS5 proxy on this port of this machine, to reach whatever "
+                         "the other side allows")
+    pf.add_argument("--allow", action="append", type=_pattern, default=[],
+                    metavar="HOST:PORT",
+                    help="let the other side connect to this target; '*' can stand for the "
+                         "port, the host, or the first part of its name: '*.example.com:443'")
+    pf.add_argument("--allow-all", action="store_true",
+                    help="let the other side connect to anything this machine can reach")
+    _add_common(pf)
+
     pb = sub.add_parser("bootstrap", help="copy clipstream itself, as a script to "
                                           "paste on the other machine")
     pb.add_argument("--print", action="store_true",
@@ -147,18 +200,29 @@ def _parser(pasted: bool = False) -> argparse.ArgumentParser:
 
 def main(argv=None, pasted=False):
     """``pasted``: this is the script that `bootstrap` makes, which can also `install`."""
-    args = _parser(pasted).parse_args(argv)
+    parser = _parser(pasted)
+    args = parser.parse_args(argv)
+    if args.cmd == "forward" and not (args.ports or args.proxies or args.allow
+                                      or args.allow_all):
+        parser.error("forward needs -L, -D, --allow or --allow-all")
+    if args.cmd == "forward":
+        ports = [port for port, _ in args.ports] + args.proxies
+        if len(set(ports)) < len(ports):
+            parser.error("each -L and -D needs a port of its own")
     _show_messages(args.debug)
     if args.cmd in ("bootstrap", "install"):
         return _make_copy(args)
 
     sending, piping = args.cmd == "send", args.cmd == "pipe"
-    if piping:
+    forwarding = args.cmd == "forward"
+    if piping or forwarding:
         active = not args.listen
     else:
         active = args.role == "active" if args.role else sending
     conn = None
     skipped: list[str] = []
+    doors: list[Door] = []
+    allowed = AllowList()
     try:
         _tell_the_peer_when_stopped()
         # Fail on local problems before involving the peer.
@@ -167,19 +231,31 @@ def main(argv=None, pasted=False):
         elif piping:
             if sys.stdin is None or sys.stdout is None:
                 raise RuntimeError("standard input and output must be open")
+        elif forwarding:
+            _allow_many_files()
+            doors += [Door(port, target) for port, target in args.ports]
+            doors += [Door(port) for port in args.proxies]
+            allowed = AllowList(args.allow, args.allow_all)
+            if allowed.everything and not _has_password(args):
+                log.warning("warning: without a password, any program that can use the shared "
+                            "clipboard can connect to everything this machine can reach, "
+                            "including services that only listen on localhost")
         else:
             check_extraction_support()
         backend = get_backend()
         conn = _make_conn(args, backend, active=active)
         log.info("backend=%s role=%s, waiting for peer...", backend.name,
                  "active" if active else "passive")
-        if piping:
+        if piping or forwarding:
             if args.listen:
                 _wait_for_peer(conn)
             else:
                 conn.connect(CONNECT_TIMEOUT)
             log.info("connected")
-            _pipe_stdio(conn)
+            if piping:
+                _pipe_stdio(conn)
+            else:
+                forward(conn, doors, allowed, on_ready=lambda: _show_doors(doors))
         else:
             conn.connect(CONNECT_TIMEOUT)
             log.info("connected; %s", "sending" if sending else "receiving")
@@ -272,6 +348,24 @@ def _wait_for_peer(conn: Connection):
 def _pipe_stdio(conn: Connection):
     source = open(sys.stdin.fileno(), "rb", buffering=0, closefd=False)
     pipe(conn, source, _Stdout(), until_peer_ends=source.isatty())
+
+
+def _allow_many_files():
+    """Each connection needs one, and so do clipboard helpers. The usual limit is only 256
+    on macOS; it can be raised without special rights."""
+    if sys.platform != "win32":  # there is no such limit
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY and soft < MAX_FILES:
+            enough = MAX_FILES if hard == resource.RLIM_INFINITY else min(hard, MAX_FILES)
+            with contextlib.suppress(OSError, ValueError):
+                resource.setrlimit(resource.RLIMIT_NOFILE, (enough, hard))
+
+
+def _show_doors(doors: list[Door]):
+    for door in doors:
+        log.info("listening on %s", door)
+    log.info("ready; stop with Ctrl+C")
 
 
 class _Stdout:

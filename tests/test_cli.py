@@ -400,6 +400,106 @@ def test_listener_hints_at_a_wrong_password():
     finish_pipe(q, 0)
 
 
+def free_port():
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        return s.getsockname()[1]
+
+
+def until(p, text):
+    """Read messages until one contains ``text``."""
+    seen = []
+    while text not in (line := p.stdout.readline()):
+        assert line, seen
+        seen.append(line)
+    return line
+
+
+def test_forward():
+    b = Bench()
+    with socket.create_server(("127.0.0.1", 0)) as service:
+        service.settimeout(10)
+        target = f"127.0.0.1:{service.getsockname()[1]}"
+        port, proxy = free_port(), free_port()
+        q = b.cli("forward", "--listen", "--allow", target)
+        p = b.cli("forward", "-L", f"{port}:{target}", "-D", str(proxy))
+        until(p, "ready"); until(q, "ready")
+        with socket.create_connection(("127.0.0.1", port), 10) as program:
+            program.sendall(b"question")
+            served, _ = service.accept()
+            with served:
+                assert served.recv(8) == b"question"
+                served.sendall(b"answer")
+                assert program.recv(6) == b"answer"
+                until(q, f"opened {target}")
+                interrupt(p)
+                finish(p, 130, "interrupted")
+                finish(q, 1, "reset by peer: interrupted")
+                served.settimeout(5)
+                try:
+                    assert served.recv(1) != b"", "looks like a proper end"
+                except ConnectionError:
+                    pass
+
+
+def test_forward_raises_the_limit_on_open_files():
+    if WINDOWS:
+        return  # has none
+    import resource
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    b = Bench()
+    with socket.create_server(("127.0.0.1", 0)) as service:
+        service.settimeout(10)
+        target, port = f"127.0.0.1:{service.getsockname()[1]}", free_port()
+        limit = {"preexec_fn": lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))}
+        q = b.cli("forward", "--listen", "--allow", target, **limit)
+        p = b.cli("forward", "-L", f"{port}:{target}", **limit)
+        until(p, "ready")
+        programs = [socket.create_connection(("127.0.0.1", port), 10) for _ in range(100)]
+        for s in programs:
+            s.sendall(b"x")
+        for _ in programs:
+            assert service.accept()[0].recv(1) == b"x"
+        interrupt(p)
+        finish(p, 130)
+        finish(q, 1)
+        for s in programs:
+            s.close()
+
+
+def test_forward_with_something_else_on_the_other_side():
+    b = Bench()
+    q = b.pipe("--listen", source=subprocess.PIPE)
+    p = b.cli("forward", "--allow", "a:1")
+    q.stdin.write(b"some data")
+    q.stdin.flush()
+    finish(p, 1, "`clipstream forward` has to run on both sides")
+    finish_pipe(q, 1, "reset by peer: `clipstream forward` has to run on both sides")
+
+
+def test_forward_fails_before_connecting():
+    b = Bench()
+    for opt in ([], ["-L", "80"], ["-L", "80:a"], ["-L", "0:a:80"], ["-L", "80:a:x"],
+                ["-D", "x"], ["-D", "00000199999"], ["-D", "127.0.0.1:1080"],
+                ["--allow", "a"], ["--allow", "a*:80"]):
+        finish(b.cli("forward", *opt), 2, "clipstream forward: error:" if opt else "needs -L")
+    finish(b.cli("forward", "-D", "1080", "-L", "1080:a:80"), 2, "a port of its own")
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        port = s.getsockname()[1]
+        finish(b.cli("forward", "-D", str(port)), 1, f"can't listen on port {port}")
+    assert not os.path.exists(b.path("clip"))
+
+
+def test_forward_warns_if_anyone_can_connect_to_everything():
+    b = Bench()
+    warning = "warning: without a password"
+    for opt, warns in ((["--allow-all"], True), (["--allow", "*:*"], True),
+                       (["--allow-all", "--password", ""], True), (["--allow", "*:443"], False),
+                       (["--allow-all", "--password", "x"], False)):
+        p = b.cli("forward", *opt, connect=0.2)
+        out, _ = p.communicate(timeout=10)
+        assert (warning in out) == warns, (opt, out)
+
+
 def test_unsafe_entries_reported():
     b = Bench()
     os.mkdir(b.path("tree"))
