@@ -16,20 +16,13 @@ from .frame import (
     F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN,
     Frame, OPT_SERVICE, ROLE_ACTIVE, ROLE_PASSIVE, pack_options, unpack_options,
 )
+from .pacing import AckDelay, FrameSpacing, RewriteLimit
 from .timer import RetransmitTimer
 
 ANSWER_TIMEOUT = 30.0        # stop repeating a SYN-ACK nobody answers after this
 SMALL = 4096                 # payload of a frame that arrives about as fast as an ACK
 TOO_LARGE = 10.0             # a frame that takes longer than this to arrive may never do
 HOLD_PROBE = 2.0             # probe a full peer after this long without news
-REPLY_WAIT = 0.01            # hold back an ACK this long for the app's answer
-FREE_REWRITES = 8            # of replaced frames at once, if the peer stays silent
-FIRST_PAUSE = 0.01           # before the next one. Then it doubles each time
-STUCK = 3.0                  # losses alone rarely delay a frame this long, if a round trip
-                             # is much shorter. A hung read of the clipboard does: it is
-                             # only given up after 5 s
-PROMPT = 3                   # so many such frames in a row that arrived in time mean that
-                             # the next one that doesn't was just lost
 MAX_SERVICE = 64             # bytes of the name of a service
 REPLACED = 16                # timeouts, after ``io_timeout``, that a peer which may have
                              # restarted has to answer our probe
@@ -76,25 +69,16 @@ class Protocol:
         self._keepalive = min(10.0, idle_timeout / 4) if idle_timeout else None
         self._linger = linger
         self._io_timeout = io_timeout    # how long the peer's clipboard may be busy
-        self._rewrite_pause = rewrite_pause
+        self._ack_delay = AckDelay()
+        self._rewrites = RewriteLimit(rewrite_pause)
+        self._spacing = FrameSpacing()
 
         # what we owe the peer
         self._owe_now = active           # write a frame at once (SYN, ACK, ...)
         self._owe_later = False          # ... when the retransmit timer fires
 
-        self._clobbered = False          # foreign content replaced a frame, and we are
-                                         # still waiting for an answer
-        self._rewrites = 0               # written because of that, since the peer's last frame
-        self._rewrite_from = 0.0         # don't write only because of that before then
-
         self._largest = SMALL            # payload that is known to arrive
         self._echo = 0                   # the newest frame of ours that the peer has read
-        self._hasty_tx = 0               # one with data that replaced another too soon,
-        self._hasty_at = 0.0             # and when; not read yet
-        self._prompt = 0                 # such frames in a row that didn't get stuck
-        self._pause = 0.0                # leave this much time in between, as such a
-                                         # frame got stuck
-
         self._tx = 0                     # number of the last frame we built
         self._peer_tx = 0                # ... and of the newest from the peer
         self._last_heard = 0.0
@@ -105,11 +89,6 @@ class Protocol:
         self._closed_at: Optional[float] = None
         self._repeat_gap = 0.0           # longest wait for a repeated frame since
         self._fin_after_eof = False      # every frame with our FIN acks theirs
-        self._accepted_at: Optional[float] = None  # when the newest segment came
-        self._queued_at = 0.0            # when the app last added data to send
-        self._replies = 2                # segments in a row that the app answered
-                                         # completely within REPLY_WAIT
-        self._ack_by = 0.0               # until then, an ACK may wait for app data
 
     # -- status ---------------------------------------------------------------
     @property
@@ -145,7 +124,7 @@ class Protocol:
 
     def data_queued(self, now: float):
         """The app has something, or more, to send."""
-        self._queued_at = now
+        self._ack_delay.data_queued(now)
         self.send.data_added(now)
 
     def data_read(self) -> bool:
@@ -193,8 +172,7 @@ class Protocol:
                 self._probed_at = now
         else:
             self._owe_now = True  # clipboard busy: try again next poll
-            if self._hasty_tx == f.tx:
-                self._hasty_tx = 0
+            self._spacing.not_written(f.tx)
 
     # -- inbound --------------------------------------------------------------
     def wants_data(self, f: Frame) -> bool:
@@ -242,7 +220,7 @@ class Protocol:
                 self._peer_tx = f.tx
                 self._syn_at = now
                 self._owe_now = True
-                self._rewrites, self._rewrite_from = 0, 0.0
+                self._rewrites.peer_heard()
         elif self.state == State.ESTABLISHED and not same_peer:
             # Our peer may have restarted. But this can also be an old frame, or
             # someone else who can't know of us, so see if ours still answers.
@@ -286,7 +264,7 @@ class Protocol:
         self.state = State.ESTABLISHED
         self._heard(f, now)
         self._owe_now = True  # third leg of the handshake
-        self._ack_by = now + REPLY_WAIT  # can go with the first data
+        self._ack_delay.connected(now)
         self.timer.frame_answered(f.echo, now)
 
     def _on_peer_frame(self, f: Frame, data: Optional[bytes], now: float):
@@ -319,12 +297,7 @@ class Protocol:
             elif f.seq == self.recv.next_seq:
                 self.recv.accept(data, fin=bool(f.flags & F_FIN))
                 self._owe_now = True
-                if self._accepted_at is not None:  # how was it the last time?
-                    took = self._queued_at - self._accepted_at
-                    self._replies = self._replies + 1 if 0 <= took <= REPLY_WAIT else 0
-                self._accepted_at = now
-                likely = self._replies >= 2 or self.recv.eof    # the app may close as well
-                self._ack_by = now + REPLY_WAIT if likely else 0.0
+                self._ack_delay.segment_accepted(now, last=self.recv.eof)
             elif f.seq < self.recv.next_seq:
                 self._on_duplicate(now)
 
@@ -356,16 +329,8 @@ class Protocol:
         self._last_heard = now
         self._rival, self._probed_at = False, None
         self._echo = f.echo
-        if 0 < self._hasty_tx <= f.echo:
-            srtt = self.timer.srtt or 0.0
-            stuck = now - self._hasty_at > max(STUCK, 4 * srtt)
-            if stuck and self._prompt < PROMPT:
-                # Half a round trip is enough if both directions take as long. Don't let the
-                # pause follow srtt: that includes the peer's pauses, and its follow ours.
-                self._pause = min(self._pause + srtt / 2, srtt)
-            self._prompt = 0 if stuck else self._prompt + 1
-            self._hasty_tx = 0
-        self._rewrites, self._rewrite_from = 0, 0.0
+        self._spacing.peer_heard(f.echo, self.timer.srtt or 0.0, now)
+        self._rewrites.peer_heard()
         self.timer.reset_backoff()
 
     def _set_closed(self, now: float):
@@ -380,34 +345,24 @@ class Protocol:
 
     # -- outbound -------------------------------------------------------------
     def reply_wait(self, now: float) -> float:
-        """How long to hold back the ACK of the segment just received, as the app may
-        answer it at once and one frame can carry both. The same goes for the end of the
-        handshake, as most apps that connect have something to send, and after the end
-        of the peer's stream, as the app may then close too.
-
-        Otherwise only if the app did so the last two times, and completely: if a part
-        comes later, as when a shell echoes a command before its output, it does better
-        if the ACK goes first. Then all of the answer fits in the next frame. With the
-        first part in this one, the rest would have to wait for a round trip. (Twice,
-        because of the one that gets such an answer: it replies to every other frame, the
-        last part.)"""
+        """How long to hold back the ACK of the segment just received, or the end of the
+        handshake, for the app to add something. See `AckDelay`."""
         s = self.send
         if (self.state != State.ESTABLISHED or self.error is not None
                 or s.closing or s.peer_hold or s.current is not None or s.has_unsent):
             return 0.0
-        return max(0.0, self._ack_by - now)
+        return self._ack_delay.left(now)
 
     def _too_soon(self, now: float, pause: float) -> bool:
         """True if a frame written now replaces one we wrote less than ``pause`` ago, which
-        the peer may be reading. It loses nothing, but on some links such a read hangs for
-        seconds: with RDP, the text is only fetched when a program asks for it."""
+        the peer may be reading. It loses nothing, but see `FrameSpacing`."""
         return self._echo < self._tx and 0 <= now - self.timer.wrote_at < pause
 
     def segment_due(self, ahead: bool, now: float) -> bool:
         """See `SendBuffer.segment_due`."""
         if self.state != State.ESTABLISHED or self.error is not None:
             return False
-        if not ahead and self._too_soon(now, self._pause):
+        if not ahead and self._too_soon(now, self._spacing.pause):
             return False  # it can still grow
         return self.send.segment_due(ahead, now, hurry=self._owe_now)
 
@@ -420,8 +375,7 @@ class Protocol:
 
     def frame_due(self, now: float, clobbered: bool) -> Due:
         """``clobbered``: foreign content has replaced a frame on the clipboard since
-        the last call. Then rewrite it at once, but not all the time if a program does
-        that to every frame and the peer doesn't answer any more."""
+        the last call. See `RewriteLimit`."""
         if self.error is not None:
             return Due.NOTHING
         if self._refusal is not None:
@@ -435,10 +389,9 @@ class Protocol:
         cur = self.send.current
         waiting = (cur is not None or self._owe_later or self._ping_due(now)
                    or self.state in (State.SYN_SENT, State.SYN_RCVD))
-        self._clobbered = waiting and (self._clobbered or clobbered)
+        self._rewrites.replaced = waiting and (self._rewrites.replaced or clobbered)
         news = self._owe_now or (cur is not None and not cur.first_tx)
-        if (news and not self._too_soon(now, self._pause)
-                or self._clobbered and now >= self._rewrite_from):
+        if news and not self._too_soon(now, self._spacing.pause) or self._rewrites.due(now):
             return Due.NOW
         return Due.REPEAT if waiting and self.timer.expired(now) else Due.NOTHING
 
@@ -448,17 +401,10 @@ class Protocol:
             return self._build_refusal(self._refusal)
         if due == Due.REPEAT:
             self.timer.back_off()
-        elif (not self._hasty_tx and not self._clobbered
-                and self.send.current is not None
+        elif (self.send.current is not None and not self._rewrites.replaced
                 and self._too_soon(now, self.timer.srtt or 0.0)):
-            self._hasty_tx, self._hasty_at = self._tx + 1, now
-        if self._clobbered:
-            self._clobbered = False
-            self._rewrites += 1
-            extra = self._rewrites - FREE_REWRITES
-            if extra >= 0:
-                self._rewrite_from = now + min(FIRST_PAUSE * 2 ** min(extra, 30),
-                                               self._rewrite_pause)
+            self._spacing.hasty_frame(self._tx + 1, now)
+        self._rewrites.frame_built(now)
         self._tx += 1
         self._owe_now = self._owe_later = False
         flags, seq, payload = F_ACK, 0, b""

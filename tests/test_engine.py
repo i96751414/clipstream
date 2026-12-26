@@ -436,13 +436,13 @@ def test_healthy_links_rarely_make_us_wait():
             random.seed(seed)
             a, b = RdpEnd(True, delay=delay), RdpEnd(False, delay=delay)
             _requests(a, b, n, 0.03, lost=lambda: random.random() < loss)
-            learned += a.p._pause > 0 or b.p._pause > 0
+            learned += a.p._spacing.pause > 0 or b.p._spacing.pause > 0
         assert learned <= (loss > 0), (delay, learned)
 
 
 def test_what_waits_between_frames():
     a, b = _connected()
-    b._pause, now = 0.1, 10.0
+    b._spacing.pause, now = 0.1, 10.0
 
     def ack_a_request():
         nonlocal now
@@ -510,7 +510,7 @@ def test_what_counts_as_stuck():
         write(10.02)
         if second:
             _queue(b, second, 9.0)
-        b._pause, b._prompt = before, prompt
+        b._spacing.pause, b._spacing.prompt = before, prompt
         write(10.05 + before, clobbered, ok=not busy)
         hasty = b._tx
         if crossing:
@@ -520,7 +520,7 @@ def test_what_counts_as_stuck():
         if again:
             write(13.05)
         read(b._tx, 10.05 + before + silent)
-        return b._pause
+        return b._spacing.pause
 
     assert pause() == 0.05
     assert pause(before=0.05) == 0.1    # that wasn't enough

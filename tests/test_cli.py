@@ -131,7 +131,7 @@ def test_poll_interval_depends_on_the_platform():
 def test_rewrite_pause_option():
     def pause(*options):
         args = cli._parser().parse_args(["pipe", *options])
-        return cli._make_conn(args, Backend(), active=True)._protocol._rewrite_pause
+        return cli._make_conn(args, Backend(), active=True)._protocol._rewrites.longest
 
     assert [pause(), pause("--rewrite-pause", "3"), pause("--rewrite-pause", "0")] == [0.1, 3, 0]
 
