@@ -14,7 +14,7 @@ from typing import Optional
 from .buffers import ReceiveBuffer, SendBuffer
 from .frame import (
     F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN,
-    Frame, ROLE_ACTIVE, ROLE_PASSIVE,
+    Frame, OPT_SERVICE, ROLE_ACTIVE, ROLE_PASSIVE, pack_options, unpack_options,
 )
 from .timer import RetransmitTimer
 
@@ -30,6 +30,7 @@ STUCK = 3.0                  # losses alone rarely delay a frame this long, if a
                              # only given up after 5 s
 PROMPT = 3                   # so many such frames in a row that arrived in time mean that
                              # the next one that doesn't was just lost
+MAX_SERVICE = 64             # bytes of the name of a service
 REPLACED = 16                # timeouts, after ``io_timeout``, that a peer which may have
                              # restarted has to answer our probe
 
@@ -55,13 +56,18 @@ class Protocol:
 
     def __init__(self, active: bool, send: SendBuffer, recv: ReceiveBuffer,
                  timer: RetransmitTimer, idle_timeout: Optional[float], linger: float,
-                 io_timeout: float, rewrite_pause: float):
+                 io_timeout: float, rewrite_pause: float,
+                 service: str = "", expects: str = ""):
         self.role = ROLE_ACTIVE if active else ROLE_PASSIVE
         # high half: the active peer's nonce; low half: the passive peer's
         self.session = (secrets.randbelow(0xFFFFFFFF) + 1) << 32 if active else 0
         self.state = State.SYN_SENT if active else State.LISTEN
         self.error: Optional[str] = None
         self.rst_reason: Optional[str] = None
+        self._options = pack_options({OPT_SERVICE: service.encode()} if service else {})
+        self._expects = expects
+        self.refused: Optional[str] = None   # why we refused a peer, if we did
+        self._refusal: Optional[Frame] = None  # its SYN, until we have told it
 
         self.send = send
         self.recv = recv
@@ -175,7 +181,10 @@ class Protocol:
         return True
 
     def frame_written(self, f: Frame, ok: bool, now: float):
-        if ok:
+        if f.flags & F_RST:  # a refusal
+            if ok:
+                self._refusal = None
+        elif ok:
             # Once the peer has ended its stream, it only waits a moment for a repeat of
             # our FIN, and it can't know our timeout. See linger_time().
             self.timer.frame_sent(f.tx, now, prompt=bool(f.flags & F_FIN) and self.recv.eof)
@@ -217,6 +226,12 @@ class Protocol:
         # until the peer proves it is alive by answering our SYN-ACK, any newer
         # SYN replaces the session, and nothing but a SYN can start one.
         if self.state in (State.LISTEN, State.SYN_RCVD):
+            if why := self._misfit(f):
+                # Go on listening: it may only be left behind, or a mistake that the user
+                # is about to correct.
+                self.refused, self._refusal = why, f
+                return
+            self._refusal = None
             if self.state == State.LISTEN or not same_peer:
                 self.session = f.session | (secrets.randbelow(0xFFFFFFFF) + 1)
                 self.state = State.SYN_RCVD
@@ -234,6 +249,16 @@ class Protocol:
                 self._rival = True
                 self._owe_now = True
                 self.timer.reset_backoff()
+
+    def _misfit(self, f: Frame) -> Optional[str]:
+        """What is wrong with the service of the peer that sent this SYN or SYN-ACK, to be
+        read on either side."""
+        theirs = unpack_options(f.payload).get(OPT_SERVICE)
+        if not (theirs and self._expects) or theirs == self._expects.encode():
+            return None  # one that gives no name is an older version, or doesn't care
+        name = "".join(c if c.isprintable() else "?"
+                       for c in theirs[:MAX_SERVICE].decode("utf-8", "replace"))
+        return f"expected '{self._expects}' on the other side, but found '{name}'"
 
     def _on_refused(self, f: Frame):
         if self.role == ROLE_PASSIVE and f.session != self.session:
@@ -254,6 +279,9 @@ class Protocol:
 
     def _on_syn_ack(self, f: Frame, now: float):
         self.session = f.session
+        if why := self._misfit(f):
+            self.fail(why)
+            return
         self.state = State.ESTABLISHED
         self._heard(f, now)
         self._owe_now = True  # third leg of the handshake
@@ -393,7 +421,11 @@ class Protocol:
         """``clobbered``: foreign content has replaced a frame on the clipboard since
         the last call. Then rewrite it at once, but not all the time if a program does
         that to every frame and the peer doesn't answer any more."""
-        if self.error is not None or self.state == State.LISTEN:
+        if self.error is not None:
+            return Due.NOTHING
+        if self._refusal is not None:
+            return Due.NOW
+        if self.state == State.LISTEN:
             return Due.NOTHING
         if self.state == State.SYN_RCVD and now - self._syn_at > ANSWER_TIMEOUT:
             # Probably left by a peer that died: leave the clipboard alone. But a
@@ -411,6 +443,8 @@ class Protocol:
 
     def build_frame(self, due: Due, now: float) -> Frame:
         """The frame to write now. It says everything the peer needs to know."""
+        if self._refusal is not None:
+            return self._build_refusal(self._refusal)
         if due == Due.REPEAT:
             self.timer.back_off()
         elif (not self._hasty_tx and not self._clobbered
@@ -428,9 +462,9 @@ class Protocol:
         self._owe_now = self._owe_later = False
         flags, seq, payload = F_ACK, 0, b""
         if self.state == State.SYN_SENT:
-            flags = F_SYN
+            flags, payload = F_SYN, self._options
         elif self.state == State.SYN_RCVD:
-            flags |= F_SYN
+            flags, payload = F_SYN | F_ACK, self._options
         else:
             cur = self.send.current
             if cur is not None:
@@ -449,6 +483,11 @@ class Protocol:
         self._tx += 1
         return self._frame(F_RST | F_ACK, 0,
                            (self.rst_reason or "").encode("utf-8", "replace")[:500])
+
+    def _build_refusal(self, syn: Frame) -> Frame:
+        self._tx += 1
+        return Frame(flags=F_RST | F_ACK, src=self.role, session=syn.session, tx=self._tx,
+                     echo=syn.tx, payload=(self.refused or "").encode())
 
     def _frame(self, flags: int, seq: int, payload: bytes) -> Frame:
         return Frame(flags=flags, src=self.role, session=self.session, seq=seq,

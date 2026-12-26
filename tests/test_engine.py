@@ -5,7 +5,7 @@ from _util import FAST, Slot, main
 
 from clipstream.buffers import ReceiveBuffer, SendBuffer
 from clipstream.frame import (
-    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame,
+    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame, OPT_SERVICE, pack_options,
 )
 from clipstream.protocol import Due, Protocol, State
 from clipstream.stream import Connection
@@ -13,10 +13,10 @@ from clipstream.timer import RetransmitTimer
 from clipstream.transport import SharedSlot
 
 
-def _protocol(active, timeout):
+def _protocol(active, timeout, **kw):
     return Protocol(active, SendBuffer(100, 1000, 2000, max_delay=0.01),
                     ReceiveBuffer(50), RetransmitTimer(timeout, 8.0, 0.01),
-                    idle_timeout=60, linger=1.0, io_timeout=15, rewrite_pause=0.5)
+                    idle_timeout=60, linger=1.0, io_timeout=15, rewrite_pause=0.5, **kw)
 
 
 def _tell(src, dst, now, due=Due.NOW):
@@ -84,6 +84,61 @@ def test_peer_that_leaves_at_once():
             assert b.error and "no permission" in b.error
         else:
             assert b.state == State.LISTEN and b.error is None
+
+
+def _wants(active, service, expects):
+    return _protocol(active, 1.0, service=service, expects=expects)
+
+
+def test_peer_with_another_service_is_refused():
+    b = _wants(False, "recv", "send")
+    right = _wants(True, "send", "recv")
+    for now in (1.0, 2.0):                            # e.g. left behind, and a new one
+        wrong = _wants(True, "pipe", "pipe")
+        _tell(wrong, b, now)
+        b.frame_written(b.build_frame(Due.NOW, now), False, now)   # clipboard busy
+        f = _tell(b, wrong, now + 0.1)
+        assert f.flags & F_RST and wrong.rst_reason is None
+        assert "'send'" in wrong.error and "'pipe'" in wrong.error and b.refused in wrong.error
+        assert b.state == State.LISTEN and b.error is None
+        assert b.frame_due(now + 0.2, True) == Due.NOTHING
+
+    _tell(right, b, 3.0)                              # one that fits still connects,
+    b.frame_written(b.build_frame(Due.NOW, 3.0), True, 3.0)
+    late = _wants(True, "pipe", "pipe")
+    _tell(late, b, 3.1)                               # whoever else asks meanwhile
+    assert _tell(b, late, 3.1).flags & F_RST and late.error
+    assert b.state == State.SYN_RCVD
+    _tell(b, right, 5.0, Due.REPEAT)
+    _tell(right, b, 5.1)
+    assert right.state == b.state == State.ESTABLISHED
+
+
+def test_which_services_fit():
+    def connects(a, b):
+        _tell(a, b, 1.0)
+        _tell(b, a, 1.1)
+        if a.rst_reason:
+            b.on_frame(a.build_rst(), None, 1.2)
+        assert (a.error is None) == (a.state == State.ESTABLISHED)
+        return a.error is None
+
+    for service, expects in (("x", "y"), ("", "y"), ("x", ""), ("", "")):
+        # An older peer says nothing, and a program with a protocol of its own may not either.
+        assert connects(_wants(True, service, expects), _wants(False, "", ""))
+        assert connects(_wants(True, "", ""), _wants(False, service, expects))
+        assert connects(_wants(True, service, expects), _wants(False, expects, service))
+    assert not connects(_wants(True, "x", ""), _wants(False, "", "y"))
+    b = _wants(False, "x", "")
+    assert not connects(_wants(True, "", "y"), b)     # only the active side knows
+    assert "'y'" in b.error or b.state == State.LISTEN
+
+
+def test_name_of_the_peers_service_is_safe_to_show():
+    b = _wants(False, "", "send")
+    b.on_frame(Frame(flags=F_SYN, session=7 << 32, tx=1, payload=pack_options(
+        {OPT_SERVICE: b"\x1b[31m\xff\n" + b"x" * 5000})), None, 1.0)
+    assert b.refused.isprintable() and len(b.refused) < 300
 
 
 def test_late_answer_still_connects():

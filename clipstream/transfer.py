@@ -10,6 +10,7 @@ traversal from a crafted archive.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import secrets
@@ -24,6 +25,10 @@ from .stream import Connection, ConnectionTimeout
 log = logging.getLogger("clipstream")
 
 ProgressCB = Optional[Callable[[int], None]]
+
+MAX_SKIPPED = 1000           # that the sender is told of one by one
+MAX_REASON = 500             # characters
+MAX_RESULT = 16 * MAX_SKIPPED * MAX_REASON  # bytes; JSON takes up to 12 for a character
 
 
 class _ConnWriter:
@@ -112,7 +117,8 @@ def check_extraction_support():
 
 
 def send_path(conn: Connection, path: str, progress: ProgressCB = None,
-              arcname: Optional[str] = None):
+              arcname: Optional[str] = None,
+              on_skip: Optional[Callable[[str], None]] = None):
     """Send a file or directory over an established connection.
 
     If ``path`` is a symlink, what it points to is sent, under the link's name.
@@ -120,6 +126,8 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
 
     Returns the number of bytes sent once the receiver has *extracted*
     everything (it closes its side only then); raises if that isn't confirmed.
+    Entries that it has left out, as they are unsafe, are described to ``on_skip``; without
+    that they raise `RuntimeError`, at the end. (Before version 3.1 it didn't tell.)
     ``progress`` gets the bytes acknowledged by the peer, not merely queued. On
     any failure the peer is told, so it doesn't wait for the rest."""
     try:
@@ -144,12 +152,39 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
         while not conn.wait_sent(timeout=0.25):
             if progress:
                 progress(conn.bytes_acked)
-        while conn.recv():
-            pass
-        return writer.n
+        skipped = _read_result(conn)
     except BaseException as e:
         conn.abort(_reason(e))
         raise
+    for why in skipped:
+        if on_skip is None:
+            raise RuntimeError(f"the receiver left out unsafe entries, such as: {why}")
+        on_skip(why)
+    return writer.n
+
+
+def _write_result(conn: Connection, skipped: list[str]):
+    """Tell the sender what became of its files: a JSON object, of which it ignores what it
+    doesn't know. Versions before 3.1 send none, and ignore all of it."""
+    more = len(skipped) - MAX_SKIPPED
+    shown = [why[:MAX_REASON] for why in skipped[:MAX_SKIPPED]]
+    conn.send(json.dumps({"skipped": shown + [f"... and {more} more"] * (more > 0)}).encode())
+
+
+def _read_result(conn: Connection) -> list[str]:
+    """-> what was left out. This is up to the end of the stream."""
+    data = bytearray()
+    while chunk := conn.recv():
+        data += chunk
+        if len(data) > MAX_RESULT:
+            raise RuntimeError("invalid answer from the receiver")
+    try:
+        skipped = json.loads(data).get("skipped", []) if data else []
+        if not all(isinstance(why, str) for why in skipped):
+            raise ValueError
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        raise RuntimeError("invalid answer from the receiver") from None
+    return ["".join(c if c.isprintable() else "?" for c in why) for why in skipped]
 
 
 def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
@@ -162,6 +197,7 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
     replaced one by one, each once it has been received completely."""
     try:
         check_extraction_support()
+        skipped = []
 
         def safe(member, dest_path):
             try:
@@ -170,6 +206,7 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
                 if on_skip is None:
                     raise
                 on_skip(str(e))
+                skipped.append(str(e))
                 return None
 
         os.makedirs(dest, exist_ok=True)
@@ -177,6 +214,7 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
         with _TarFile.open(fileobj=reader, mode="r|") as tar:  # type: ignore[call-overload]
             tar.extractall(dest, filter=safe)
         reader.read()  # up to EOF: the sender finished without an error
+        _write_result(conn, skipped)
         try:
             conn.close(timeout=10.0)
         except ConnectionTimeout:

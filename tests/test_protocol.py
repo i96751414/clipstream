@@ -463,6 +463,22 @@ def test_send_that_times_out_says_how_much_it_took():
     assert got == data
 
 
+def test_wrong_service_is_explained_and_the_listener_goes_on():
+    slot = SharedSlot()
+    b = Connection(Slot(slot), active=False, service="recv", expects="send", **FAST)
+    a = Connection(Slot(slot), active=True, service="pipe", expects="pipe", **FAST)
+    b.start()
+    assert "'send'" in str(raises(ConnectionError, a.connect, 5))
+    assert "'pipe'" in str(raises(ConnectionTimeout, b.connect, 0.1))
+    a = Connection(Slot(slot), active=True, service="send", expects="recv", **FAST)
+    a.connect(5)
+    b.connect(5)
+    a.send(b"x")
+    assert b.recv(timeout=5) == b"x"
+    a.abort(); b.abort()
+    raises(ValueError, Connection, Slot(slot), active=True, service="x" * 65)
+
+
 def test_close_before_connect():
     a = Connection(Slot(SharedSlot()), active=True, **FAST)
     raises(ConnectionError, a.close)

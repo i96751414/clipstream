@@ -468,12 +468,24 @@ def test_forward_raises_the_limit_on_open_files():
 
 def test_forward_with_something_else_on_the_other_side():
     b = Bench()
-    q = b.pipe("--listen", source=subprocess.PIPE)
-    p = b.cli("forward", "--allow", "a:1")
-    q.stdin.write(b"some data")
-    q.stdin.flush()
-    finish(p, 1, "`clipstream forward` has to run on both sides")
-    finish_pipe(q, 1, "reset by peer: `clipstream forward` has to run on both sides")
+    q = b.pipe("--listen", source=b"some data")
+    finish(b.cli("forward", "--allow", "a:1"), 1, "expected 'pipe'", "found 'forward'")
+    finish_pipe(b.pipe(source=b"more"), 0)              # it goes on listening
+    assert finish_pipe(q, 0) == b"more"
+
+
+def test_commands_that_do_not_fit_together():
+    b = Bench()
+    b.make(1000)
+    for listen, wrong, right in (
+            (["recv", "--dest", b.dst], ["pipe"], ["send", b.src]),
+            (["pipe", "--listen"], ["send", b.src], ["pipe"]),
+            (["send", b.src, "--role", "passive"], ["send", b.src],
+             ["recv", "--dest", b.dst, "--role", "active"])):
+        q = b.cli(*listen, stdin=subprocess.DEVNULL)
+        finish(b.cli(*wrong, stdin=subprocess.DEVNULL), 1, "expected", "found " + repr(wrong[0]))
+        finish(b.cli(*right, stdin=subprocess.DEVNULL), 0)
+        finish(q, 0)
 
 
 def test_forward_fails_before_connecting():
@@ -507,7 +519,8 @@ def test_unsafe_entries_reported():
     with open(b.path("tree/ok.txt"), "w") as fh:
         fh.write("ok")
     r = b.cli("recv", "--dest", b.dst)
-    finish(b.cli("send", b.path("tree")), 0)
+    # Both sides have to know.
+    finish(b.cli("send", b.path("tree")), 1, "sent:", "NOT extracted", "tree/python")
     finish(r, 1, "NOT extracted", "tree/python")
     assert os.listdir(b.path("out/tree")) == ["ok.txt"]
 
