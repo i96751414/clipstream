@@ -121,7 +121,8 @@ class Stream:
 
     # -- for both -------------------------------------------------------------
     def send(self, data: bytes, timeout: Optional[float] = None):
-        """Queue ``data``, blocking while the peer doesn't keep up."""
+        """Queue ``data``, blocking while the peer doesn't keep up. For a timeout see
+        `Connection.send`."""
         deadline = None if timeout is None else time.monotonic() + timeout
         with memoryview(data).cast("B") as mv, self._cond:
             off = 0
@@ -129,7 +130,9 @@ class Stream:
                 left = None if deadline is None else deadline - time.monotonic()
                 if not _wait(self._cond, lambda: self._error or self._closing
                              or len(self._unsent) < SEND_BUFFER, left):
-                    raise ConnectionTimeout("send timed out (backpressure)")
+                    timed_out = ConnectionTimeout("send timed out (backpressure)")
+                    timed_out.sent = off
+                    raise timed_out
                 self._check()
                 if self._closing:
                     raise StreamError("send side already closed")

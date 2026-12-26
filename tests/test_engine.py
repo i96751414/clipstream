@@ -572,6 +572,66 @@ def test_full_receiver_pauses_the_sender():
     assert a.next_raw(False, 2.4) is None and a.send.current is not None
 
 
+def test_sender_that_ignores_our_pause_gets_no_ack():
+    a, b = _connected()
+    _queue(a, bytes(60))
+    _tell(a, b, 2.0)
+    first = _tell(b, a, 2.1)
+    a.send.peer_hold = False                          # it doesn't care
+    _queue(a, b"more")
+    for now in (2.2, 2.4):
+        f = a.build_frame(Due.NOW, now)
+        a.frame_written(f, True, now)
+        b.on_frame(f, f.payload, now)
+        answer = _tell(b, a, now + 0.1)               # not left without an answer
+        assert answer.flags & F_HOLD and answer.ack == first.ack
+        assert len(b.recv.unread) == 60
+    b.recv.take(None)                                 # and nothing is lost
+    assert b.data_read()
+    f = a.build_frame(Due.NOW, 3.0)
+    b.on_frame(f, f.payload, 3.0)
+    assert b.recv.take(None) == b"more"
+
+
+def test_segment_that_crosses_our_pause_is_taken():
+    """The peer can't know yet that we are full."""
+    a, b = _connected()
+    _queue(a, bytes(40))
+    _tell(a, b, 2.0)
+    _tell(b, a, 2.1)
+    _queue(a, bytes(40))
+    b.recv.put_back(bytearray(20))                    # full, and nobody was told
+    _tell(a, b, 2.2)
+    assert len(b.recv.unread) == 100
+
+
+def test_large_frame_that_never_arrives_is_explained():
+    """Some links drop large texts, while small ones still pass."""
+    def lose(payload, seconds, acked=0, seen=False, reset=b"no response"):
+        a, b = _connected()
+        if acked:
+            a.add_segment(0, bytes(acked), F_DATA)
+            _tell(a, b, 1.5)
+            b.recv.take(None)
+            _tell(b, a, 1.6)
+        a.add_segment(0, bytes(payload), F_DATA)
+        f = a.build_frame(Due.NOW, 3.0)
+        a.frame_written(f, True, 3.0)
+        if reset is None:
+            a.check_alive(3.0 + seconds)
+        else:
+            a.on_frame(Frame(flags=F_RST | F_ACK, session=b.session, tx=99, payload=reset,
+                             echo=f.tx if seen else f.tx - 1), None, 3.0 + seconds)
+        return a.error
+
+    for reset in (None, b"no response"):
+        assert "mtu" in lose(100_000, 61, reset=reset)
+        assert "mtu" not in lose(100, 61, reset=reset)     # as small as an ACK
+        assert "mtu" not in lose(100_000, 61, acked=100_000, reset=reset)  # one did arrive
+    assert "mtu" not in lose(100_000, 61, seen=True)
+    assert "mtu" not in lose(100_000, 2)                   # it may still be on its way
+
+
 def test_request_from_another_peer():
     """It only ends the connection if our peer no longer answers."""
     a, b = _connected()

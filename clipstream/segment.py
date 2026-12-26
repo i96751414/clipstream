@@ -15,7 +15,7 @@ MAX_INFLATE = MAX_MTU        # most a received segment may decompress to
 
 
 class Segment:
-    __slots__ = ("seq", "flags", "payload", "raw_len", "first_tx")
+    __slots__ = ("seq", "flags", "payload", "raw_len", "first_tx", "first_at")
 
     def __init__(self, seq: int, flags: int, payload: bytes, raw_len: int):
         self.seq = seq
@@ -23,6 +23,7 @@ class Segment:
         self.payload = payload
         self.raw_len = raw_len
         self.first_tx = 0  # tx of the first frame that carried it; 0 = unsent
+        self.first_at = 0.0  # when that was built
 
 
 class SegmentPacker:
