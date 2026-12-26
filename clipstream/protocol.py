@@ -144,8 +144,9 @@ class Protocol:
                 self.rst_reason = msg
 
     def data_queued(self, now: float):
-        """The app has added to the send buffer."""
+        """The app has something, or more, to send."""
         self._queued_at = now
+        self.send.data_added(now)
 
     def data_read(self) -> bool:
         """The app has read from the receive buffer -> True if the peer should
@@ -402,13 +403,13 @@ class Protocol:
         seconds: with RDP, the text is only fetched when a program asks for it."""
         return self._echo < self._tx and 0 <= now - self.timer.wrote_at < pause
 
-    def next_raw(self, ahead: bool, now: float) -> Optional[bytes]:
-        """See `SendBuffer.next_raw`."""
+    def segment_due(self, ahead: bool, now: float) -> bool:
+        """See `SendBuffer.segment_due`."""
         if self.state != State.ESTABLISHED or self.error is not None:
-            return None
+            return False
         if not ahead and self._too_soon(now, self._pause):
-            return None  # it can still grow
-        return self.send.next_raw(ahead, now, hurry=self._owe_now)
+            return False  # it can still grow
+        return self.send.segment_due(ahead, now, hurry=self._owe_now)
 
     def add_segment(self, used: int, payload: bytes, flags: int):
         # If the peer's stream has ended, it soon stops listening. Until then our FIN may

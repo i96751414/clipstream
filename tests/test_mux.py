@@ -236,9 +236,9 @@ def test_refused_stream():
 
 
 def test_small_streams_are_not_held_up_by_a_bulk_one():
-    """A fair turn is not enough: the connection sends in order, so little may be queued."""
-    slot = SharedSlot()
-    conns = connect(Slot(slot, op=0.01), Slot(slot, op=0.01), mtu=16 * 1024)
+    """A fair turn is not enough: the connection sends in order, so nothing may be queued."""
+    slot, mtu = SharedSlot(), 16 * 1024
+    conns = connect(Slot(slot, op=0.01), Slot(slot, op=0.01), mtu=mtu)
     a, b = muxes(conns)
 
     def handle(s):
@@ -256,37 +256,130 @@ def test_small_streams_are_not_held_up_by_a_bulk_one():
     start(send)
     small = a.open(b"small")
     wait_for(lambda: conns[0].bytes_acked > 200_000, 20)
-    queued = a._pacer._sent - conns[0].bytes_acked
-    assert queued <= 200_000, queued  # of the 8 MiB that the connection would take
-    small.send(b"hello")
     acked = conns[0].bytes_acked
+    small.send(b"hello")
     assert small.recv(timeout=20) == b"hello"
-    assert conns[0].bytes_acked - acked < 400_000
+    # The frame on its way, the one with this, and at most two before the answer comes.
+    assert conns[0].bytes_acked - acked <= 4 * mtu
 
 
-def test_pacer():
-    p = mux._Pacer()
-    sent = acked = 0
+class Held:
+    """A connection that takes nothing unless told to, and only gives what it is told."""
 
-    def round_trip(frame, busy=True):
-        """The connection takes up to ``frame`` bytes at a time."""
-        nonlocal sent, acked
-        while busy and (room := p.room(acked)) > 0:
-            p.sent(room); sent += room
-        take = min(frame, sent - acked)
-        acked += take
-        p.room(acked)
+    def __init__(self):
+        self.said, self.told, self.end = [], threading.Condition(), False
 
-    for frame in (256 * 1024, 1024 * 1024, 70 * 1024):
-        for _ in range(60):
-            round_trip(frame)
-        # Enough to fill the next frame, but not many more.
-        assert 2 * frame <= p.limit <= max(5 * frame, mux.MIN_QUEUED), (frame, p.limit)
-    before = p.limit
-    for _ in range(50):  # small requests say nothing about the size of a frame
-        p.sent(10); sent += 10
-        round_trip(1 << 20, busy=False)
-    assert p.limit <= 2 * before
+    def send_from(self, source):
+        pass
+
+    def data_waiting(self):
+        pass
+
+    def send_eof(self):
+        self.end = True
+
+    def wait_sent(self, timeout):
+        pass
+
+    def recv(self, n, timeout=None):
+        with self.told:
+            self.told.wait_for(lambda: self.said)
+            return self.said.pop(0)
+
+    def say(self, data):
+        with self.told:
+            self.said.append(data)
+            self.told.notify_all()
+
+
+def test_what_the_connection_takes():
+    m = Mux(Held())
+    assert m.waiting == len(HELLO) and m.take(3) + m.take(100) == HELLO
+    assert m.waiting == 0 and m.take(100) == b""
+    bulk, small = m.open(b"bulk"), m.open(b"small")
+    bulk.send(bytes(100_000))
+    small.send(b"hello")
+    small.send_eof()
+    opens = chunk(OPEN | BY_SENDER, 1, b"bulk") + chunk(OPEN | BY_SENDER, 2, b"small")
+    assert len(opens) + 100_005 <= m.waiting < len(opens) + 100_100
+
+    # What is urgent comes first, in pieces if it has to. Then they take turns.
+    got = b"".join(m.take(5) for _ in range(20))
+    assert got.startswith(opens)
+    got += m.take(40_000)
+    assert chunk(DATA | BY_SENDER, 2, b"hello") + chunk(END | BY_SENDER, 2) in got
+    s = m.open(b"late")
+    s.send(b"!")
+    got += m.take(3 * mux.MAX_CHUNK)            # not behind all that bulk sends
+    assert chunk(OPEN | BY_SENDER, 3, b"late") in got
+    assert chunk(DATA | BY_SENDER, 3, b"!") in got and bulk._unsent
+
+    bulk.reset("enough")                        # withdraws the rest
+    s.reset("and this")
+    while m.waiting:
+        got += (piece := m.take(1000))
+        assert piece
+    assert got.endswith(chunk(mux.RESET | BY_SENDER, 3, b"\0and this"))
+    assert m.take(1000) == b"" and not m._offered and not m._urgent_size
+    off = 0                                     # nothing but whole chunks
+    while off < len(got):
+        off += HEADER.size + HEADER.unpack_from(got, off)[2]
+    assert off == len(got)
+
+
+def test_nothing_is_taken_beyond_the_window():
+    m = Mux(conn := Held())
+    s = m.open(b"x")
+    start(lambda: raises(mux.StreamError, s.send, bytes(2_000_000)))
+    total = 0
+    while total < mux.MIN_WINDOW:
+        total += len(m.take(50_000))
+    wait_for(lambda: s._unsent)
+    total += len(m.take(50_000))
+    assert not m.waiting
+    assert mux.MIN_WINDOW < total < mux.MIN_WINDOW + 1000 and s._unsent
+    conn.say(HELLO)
+    conn.say(chunk(WINDOW_UPDATE, 1, struct.pack(">I", 5)))
+    wait_for(lambda: m.waiting)
+    assert m.waiting == 5 and m.take(1000) == chunk(DATA | BY_SENDER, 1, bytes(5))
+    assert not m.waiting
+    s.reset("enough")
+
+
+def test_buffer_grows_for_a_stream_that_fills_frames_within_a_total():
+    m = Mux(Held())
+    streams = [m.open(b"x") for _ in range(3)]
+    for s in streams:
+        s._credit = 1 << 40
+        start(lambda s=s: raises(mux.StreamError, s.send, bytes(100_000_000)))
+
+    def drain():
+        wait_for(lambda: all(len(s._unsent) == s._capacity for s in streams))
+        m.take(1 << 30)
+    m._extra_buffer = mux.EXTRA_BUFFER - 2 * mux.MAX_BUFFER
+    for _ in range(8):
+        drain()
+    assert m._extra_buffer <= mux.EXTRA_BUFFER
+    assert mux.MAX_BUFFER in [s._capacity for s in streams]
+    assert max(s._capacity for s in streams) == mux.MAX_BUFFER
+    for s in streams:
+        s.reset("enough")
+    assert m._extra_buffer == mux.EXTRA_BUFFER - 2 * mux.MAX_BUFFER
+
+    s = m.open(b"interactive")                  # small writes need no more
+    for _ in range(100):
+        s.send(bytes(1000))
+        m.take(1 << 30)
+    assert s._capacity == mux.MIN_BUFFER
+
+
+def test_connection_that_has_a_mux_takes_no_other_data():
+    a, b = muxes(conns := pair())
+    raises(ConnectionError, conns[0].send, b"x")
+    raises(ConnectionError, Mux, conns[0])
+    s, t = opened(a, b)
+    s.send(b"fine")
+    assert t.recv(timeout=5) == b"fine"
 
 
 # -- windows -------------------------------------------------------------------
@@ -505,7 +598,7 @@ def test_too_many_streams():
 
 def test_flood_of_requests_is_not_buffered():
     """Each needs an answer, but the peer doesn't take any."""
-    a, b = pair(recv_buffer=1000)
+    a, b = pair(recv_buffer=1000, compress=False)  # or all answers fit in one frame
     m = Mux(a)
     b.send(HELLO)
     n = 100_000
@@ -515,7 +608,7 @@ def test_flood_of_requests_is_not_buffered():
     assert len(m._urgent) <= mux.MAX_URGENT
     b.abort("gone")  # which we notice, though we are not reading
     wait_for(lambda: m._over)
-    wait_for(lambda: not m._reader.is_alive() and not m._writer.is_alive())
+    wait_for(lambda: not m._reader.is_alive())
     raises(ConnectionError, m.accept)
     assert not m._streams
 

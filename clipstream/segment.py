@@ -3,15 +3,30 @@
 from __future__ import annotations
 
 import zlib
-from typing import Optional
+from typing import Optional, Protocol
 
 from .frame import F_DATA, F_ZLIB
 
 MIN_MTU = 128
 MAX_MTU = 64 * 1024 * 1024
 MAX_RAW = 4 * 1024 * 1024    # most uncompressed data we pack in one segment
+CHUNK = 64 * 1024            # compressed at a time
 RAW_FACTOR = 16              # ... and at most this many times the MTU
 MAX_INFLATE = MAX_MTU        # most a received segment may decompress to
+
+
+class Source(Protocol):
+    """Where the bytes to send come from. They are taken only when a frame is made, and as
+    many as fit in it once compressed. So nobody has to know beforehand how many that is."""
+
+    @property
+    def waiting(self) -> int:
+        """How many bytes there are to take, roughly, but 0 only if there are none. Asked
+        with the connection's lock held, so it must not wait for another."""
+
+    def take(self, n: int) -> bytes:
+        """The next bytes, up to ``n``; none if there are none any more. Called by the
+        engine's thread, without the connection's lock."""
 
 
 class Segment:
@@ -34,34 +49,42 @@ class SegmentPacker:
         self.compress = compress
         self.raw_max = max(mtu, min(MAX_RAW, mtu * RAW_FACTOR))
 
-    def pack(self, raw: bytes) -> tuple[int, bytes, int]:
-        """Pack as much of ``raw`` as fits in one MTU -> (used, payload, flags).
+    def pack(self, source: Source) -> tuple[int, bytes, int]:
+        """Fill a segment with bytes from ``source``, and leave those that don't fit there
+        -> (used, payload, flags).
 
         A round trip costs about the same however full the frame is, so the MTU
         limits the *compressed* size. Flushing after each chunk tells us exactly
         how much room is left; the next chunk is sized to fit even if it turns
         out to be incompressible."""
-        plain = min(len(raw), self.mtu)
+        raw: list[bytes] = []
+        used = 0
         if self.compress:
             z = zlib.compressobj(6)
-            parts, size, used = [], 0, 0
-            while used < len(raw):
+            parts: list[bytes] = []
+            size = 0
+            while True:
                 room = self.mtu - size - 32
-                chunk = min(65536, room - room // 1024, len(raw) - used)
-                if chunk < min(max(64, self.mtu // 32), len(raw) - used):
+                chunk = min(CHUNK, room - room // 1024, self.raw_max - used)
+                if chunk <= 0 or chunk < min(max(64, self.mtu // 32), source.waiting):
                     break
-                part = z.compress(raw[used:used + chunk]) + z.flush(zlib.Z_SYNC_FLUSH)
-                if not used and len(part) > 0.97 * chunk:
+                if not (data := source.take(chunk)):
+                    break
+                raw.append(data)
+                used += len(data)
+                part = z.compress(data) + z.flush(zlib.Z_SYNC_FLUSH)
+                if not parts and len(part) > 0.97 * len(data):
                     break  # incompressible
                 parts.append(part)
                 size += len(part)
-                used += chunk
-            if used:
-                parts.append(z.flush())
-                payload = b"".join(parts)
-                if len(payload) <= self.mtu and len(payload) < used:
+            if parts:
+                payload = b"".join(parts) + z.flush()
+                if used > self.mtu or len(payload) < used:
                     return used, payload, F_DATA | F_ZLIB
-        return plain, raw[:plain], F_DATA
+        while used < self.mtu and (data := source.take(self.mtu - used)):
+            raw.append(data)
+            used += len(data)
+        return used, b"".join(raw), F_DATA if used else 0
 
 
 def unpack(payload: bytes, flags: int) -> Optional[bytes]:

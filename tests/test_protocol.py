@@ -6,6 +6,7 @@ from _util import (FAST, LOSSY, Slot, connect, main, one_way, pair, raises, rand
                    synced_pair, wait_for)
 
 from clipstream import protocol
+from clipstream.buffers import SendQueue
 from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, F_ZLIB, Frame)
 from clipstream.protocol import State
 from clipstream.segment import SegmentPacker
@@ -316,7 +317,7 @@ def test_dead_peer_detected():
     assert "no response" in str(e)
     a, b = pair(idle_timeout=0.4)
     _kill(b)
-    raises(ConnectionError, a.send, bytes(10 * a._send.capacity))
+    raises(ConnectionError, a.send, bytes(10 * a._queue.capacity))
 
 
 def test_idle_connection_stays_up():
@@ -546,7 +547,10 @@ def test_segments_fill_but_never_exceed_mtu():
         for name, src in dict(text=text, mixed=mixed, zeros=bytes(5 << 20),
                               rand=rand_bytes(600_000), tiny=b"hello").items():
             raw = src[:packer.raw_max]
-            used, payload, flags = packer.pack(raw)
+            source = SendQueue(threading.RLock(), len(raw))
+            source.add(memoryview(raw))
+            used, payload, flags = packer.pack(source)
+            assert source.take(len(raw)) == raw[used:]  # the rest stays there
             assert 0 < len(payload) <= mtu, (name, mtu, len(payload))
             back = zlib.decompress(payload) if flags & F_ZLIB else payload
             assert back == raw[:used], (name, mtu)

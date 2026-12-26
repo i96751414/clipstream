@@ -1,29 +1,60 @@
 """The two directions of a stream: what is still to be sent, what to be read.
 
-Plain bookkeeping without I/O or locking: `Connection` calls these with its
-lock held."""
+Plain bookkeeping without I/O: `Connection` calls these with its lock held, apart from
+`Source.take`."""
 
 from __future__ import annotations
 
+import threading
 from typing import Optional
 
 from .frame import F_DATA, F_FIN
-from .segment import Segment
+from .segment import Segment, Source
+
+
+class SendQueue:
+    """The `Source` for what the app sends itself. ``lock`` is the connection's."""
+
+    def __init__(self, lock: threading.RLock, capacity: int):
+        self.capacity = capacity
+        self._lock = lock
+        self._data = bytearray()
+
+    @property
+    def waiting(self) -> int:
+        return len(self._data)
+
+    @property
+    def has_room(self) -> bool:
+        return len(self._data) < self.capacity
+
+    def add(self, data: memoryview) -> int:
+        """Take as much of ``data`` as there is room for -> bytes taken."""
+        n = min(self.capacity - len(self._data), len(data))
+        self._data += data[:n]
+        return n
+
+    def take(self, n: int) -> bytes:
+        with self._lock:
+            out = bytes(self._data[:n])
+            del self._data[:n]
+            return out
 
 
 class SendBuffer:
-    """App bytes on their way out, and the segments made from them.
+    """The segments made from the bytes of ``source``.
 
     At most one segment is in flight (``current``); the next one may be built
-    ahead of time so it is ready when the ACK arrives."""
+    ahead of time so it is ready when the ACK arrives. Not if ``late``: then its
+    bytes are chosen as late as possible."""
 
-    def __init__(self, mtu: int, raw_max: int, capacity: int, max_delay: float):
-        self.capacity = capacity
+    def __init__(self, mtu: int, raw_max: int, source: Source, max_delay: float):
+        self.source = source
+        self.late = False
         self._mtu = mtu
         self._raw_max = raw_max
         self._max_delay = max_delay      # how long to hold back a tiny segment
-        self._pending = bytearray()      # not yet in a segment
-        self._pending_since = 0.0        # when _pending last became non-empty
+        self._waiting_since: Optional[float] = None  # when source last became non-empty
         self.current: Optional[Segment] = None  # in flight
         self._next: Optional[Segment] = None    # built ahead of time
         self._unacked = 0                # first unacked segment
@@ -34,12 +65,8 @@ class SendBuffer:
         self.bytes_acked = 0             # app bytes confirmed by the peer
 
     @property
-    def has_room(self) -> bool:
-        return len(self._pending) < self.capacity
-
-    @property
     def has_unsent(self) -> bool:
-        return self._next is not None or bool(self._pending)
+        return self._next is not None or self._fin_seq is None and self.source.waiting > 0
 
     @property
     def has_undelivered(self) -> bool:
@@ -51,45 +78,46 @@ class SendBuffer:
     def fin_acked(self) -> bool:
         return self._fin_seq is not None and self._unacked > self._fin_seq
 
-    def add(self, data: memoryview, now: float) -> int:
-        """Take as much of ``data`` as there is room for -> bytes taken."""
-        take = min(self.capacity - len(self._pending), len(data))
-        if not self._pending:
-            self._pending_since = now
-        self._pending += data[:take]
-        return take
+    def data_added(self, now: float):
+        """There is something, or more, in the source."""
+        if self._waiting_since is None:
+            self._waiting_since = now
 
-    def next_raw(self, ahead: bool, now: float, hurry: bool = False) -> Optional[bytes]:
-        """Data for the next segment if one should be built now, else None. An
-        empty result asks for a bare FIN. Answer with `add_segment`.
+    def segment_due(self, ahead: bool, now: float, hurry: bool = False) -> bool:
+        """Should the next segment be built now? Then answer with `add_segment`, without
+        data if the source has none: that is for a bare FIN.
 
         ``ahead`` selects between building the segment to send now and the one
         after it. ``hurry`` if a frame is about to be written anyway."""
         self.promote()
-        if self._next is not None or (self.current is not None) != ahead:
-            return None
-        n = len(self._pending)
-        if n:
-            # Building early freezes the segment's size, so only do it once
-            # it can't grow any more. Otherwise give a trickling writer one
-            # poll interval to fill up more than a tiny frame.
-            full = n >= self._raw_max or self.closing
-            if ahead and not full:
-                return None
-            if not (full or hurry or n >= self._mtu
-                    or now - self._pending_since >= self._max_delay):
-                return None
-        elif not self.closing or self._fin_seq is not None:
-            return None
-        return bytes(self._pending[:self._raw_max])
+        if (self._next is not None or self._fin_seq is not None
+                or (self.current is not None) != ahead):
+            return False
+        n = self.source.waiting
+        if not n:
+            return self.closing
+        if self.late and (ahead or self.peer_hold):
+            return False
+        # Building early freezes the segment's size, so only do it once
+        # it can't grow any more. Otherwise give a trickling writer one
+        # poll interval to fill up more than a tiny frame.
+        full = n >= self._raw_max or self.closing
+        if ahead or full:
+            return full
+        since = now if self._waiting_since is None else self._waiting_since
+        return hurry or n >= self._mtu or now - since >= self._max_delay
 
     def add_segment(self, used: int, payload: bytes, flags: int,
                     fin_apart: bool = False) -> bool:
-        """Queue a segment holding the first ``used`` pending bytes. The app may
-        have added more since `next_raw`. ``fin_apart`` if our FIN must not go along with
-        them, but follow in a segment of its own. -> whether it carries our FIN."""
-        del self._pending[:used]
-        fin = self.closing and not self._pending and not fin_apart
+        """Queue a segment holding ``used`` bytes that were taken from the source.
+        ``fin_apart`` if our FIN must not go along with them, but follow in a segment of
+        its own. -> whether it carries our FIN."""
+        left = self.source.waiting > 0
+        if not left:
+            self._waiting_since = None
+        fin = self.closing and not left and not fin_apart
+        if not payload and not fin:
+            return False  # what was there has been withdrawn
         if fin:
             flags |= F_FIN
             self._fin_seq = self.next_seq
