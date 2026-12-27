@@ -1,26 +1,38 @@
 """Do the tests notice when changed code is wrong? .venv/bin/python tools/mutate.py
 
-Makes small errors ("mutants") in the lines of `clipstream/` that differ from a base
+Makes small errors ("mutants") in the code of `clipstream/` that differs from a base
 commit, one at a time, and runs the tests of that module against each. Exits with 1 if
 too many go unnoticed: then the tests run that code, or not even that, but don't check
-what it does. Works on a copy, with mutmut. Not on Windows, as that can't fork.
+what it does.
+
+mutmut makes the errors, in a copy of the project: it writes all of them into the module,
+and an environment variable selects one. Not on Windows, for lack of process groups.
 """
 import argparse
-import json
+import ast
+import concurrent.futures
+import contextlib
+import difflib
+import io
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import tokenize
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MIN_CAUGHT = 0.8  # some mutants change nothing that matters, such as a wait of 0.01 s
 
-# module -> the tests that have to notice. All of them run once before the first mutant.
-ENGINE = ["engine", "frame", "stream", "protocol"]
+# module -> the tests that have to notice, the fastest first: the next only run if those
+# before them don't.
+ENGINE = ["frame", "engine", "stream", "protocol"]
 TESTS = {
-    "frame": ["frame", "engine"],
+    "frame": ENGINE,
     "secure": ["frame", "stream"],
     "buffers": ENGINE,
     "link": ENGINE,
@@ -38,29 +50,58 @@ TESTS = {
     "socks": ["forward"],
     "forward": ["forward"],
 }
-# Their tests run them in other processes, where mutmut can't see which test runs what.
 SKIPPED = {"__init__", "__main__", "bootstrap", "cli"}
 
 CONFIG = """
 [tool.mutmut]
-source_paths = {sources}
-also_copy = ["clipstream"]
-pytest_add_cli_args_test_selection = {tests}
-pytest_add_cli_args_stats_run = ["-n", "auto"]
-pytest_add_cli_args_clean_run = ["-n", "auto"]
+source_paths = ["clipstream"]
 disable_mutation_types = ["string"]
-timeout_multiplier = 2.0
-timeout_constant = 10.0
 """
 
 
+# -- what has changed ------------------------------------------------------------
 def git(*args: str) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, check=True, stdout=subprocess.PIPE,
                           text=True).stdout
 
 
+def statements(source: str) -> list[tuple[str, int, int]]:
+    """-> (code, first line, last line) of each statement, or the head of one that has a
+    body. The code leaves out comments, annotations and how it is spread over lines."""
+    notes = [((note.lineno, note.col_offset), (note.end_lineno, note.end_col_offset))
+             for node in ast.walk(ast.parse(source))
+             for note in (getattr(node, "annotation", None), getattr(node, "returns", None))
+             if note is not None]
+    starts = {start for start, _ in notes}
+    found, words, first = [], [], (0, 0)
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        if tok.type in (tokenize.COMMENT, tokenize.NL, tokenize.INDENT, tokenize.DEDENT):
+            continue
+        if tok.type == tokenize.NEWLINE:
+            found.append((" " * first[1] + " ".join(words), first[0], tok.start[0]))
+            words = []
+            continue
+        if tok.start in starts:
+            words.pop()  # the colon or arrow before it
+        if any(start <= tok.start < end for start, end in notes):
+            continue
+        if not words:
+            first = tok.start
+        words.append(tok.string)
+    return found
+
+
+def changed_statements(old: str, new: str) -> set[int]:
+    """-> numbers of the lines of all statements in ``new`` that aren't in ``old``"""
+    before, after = statements(old), statements(new)
+    match = difflib.SequenceMatcher(None, [s[0] for s in before], [s[0] for s in after],
+                                    autojunk=False)
+    return {line for kind, _, _, start, end in match.get_opcodes() if kind != "equal"
+            for _, first, last in after[start:end] for line in range(first, last + 1)}
+
+
 def changed_lines(base: str) -> dict[str, set[int]]:
-    """-> {module: numbers of the lines that are new or different since ``base``}"""
+    """-> {module: numbers of the lines that are new or do something else since ``base``}"""
     found: dict[str, set[int]] = {}
     lines: set[int] = set()
     for line in git("diff", "-U0", "--no-ext-diff", base, "--", "clipstream").splitlines():
@@ -68,65 +109,128 @@ def changed_lines(base: str) -> dict[str, set[int]]:
             lines = found.setdefault(m[1], set())
         elif m := re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line):
             lines.update(range(int(m[1]), int(m[1]) + int(m[2] or 1)))
+    there = set(git("ls-tree", "--name-only", base, "clipstream/").splitlines())
+    for module in found:
+        path = f"clipstream/{module}.py"
+        if path in there:
+            with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
+                found[module] &= changed_statements(git("show", f"{base}:{path}"), fh.read())
     for path in git("ls-files", "-o", "--exclude-standard", "clipstream/*.py").splitlines():
         with open(os.path.join(ROOT, path), encoding="utf-8") as fh:
             found[os.path.basename(path)[:-3]] = set(range(1, len(fh.readlines()) + 1))
     return found
 
 
-def mutants(module: str, lines: set[int]) -> dict[str, int]:
-    """-> {name of a mutant that changes one of the ``lines``: its first line}"""
+# -- the mutants -----------------------------------------------------------------
+class Mutant:
+    def __init__(self, module: str, name: str, line: int, change: list[str]) -> None:
+        self.module, self.name, self.line, self.change = module, name, line, change
+
+
+def make_mutants(module: str, lines: set[int]) -> list[Mutant]:
+    """Put all mutants into the module -> those that change one of the ``lines``."""
+    from mutmut.mutation.diff_apply import get_diff_for_mutant
     from mutmut.mutation.file_mutation import mutate_file_contents
     path = f"clipstream/{module}.py"
     with open(path, encoding="utf-8") as fh:
-        spans = mutate_file_contents(path, fh.read()).source_span_by_mutant_name
-    return {f"clipstream.{module}.{name}": span.start_line for name, span in spans.items()
-            if not lines.isdisjoint(range(span.start_line, span.end_line + 1))}
+        mutated = mutate_file_contents(path, fh.read())
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(mutated.code)
+    found = []
+    for short, span in mutated.source_span_by_mutant_name.items():
+        if not lines.isdisjoint(range(span.start_line, span.end_line + 1)):
+            name = f"clipstream.{module}.{short}"
+            diff = get_diff_for_mutant(name, source=mutated.code, path=path).splitlines()
+            found.append(Mutant(module, name, span.start_line, [
+                s for s in diff if s[:1] in ("+", "-") and s[:3] not in ("+++", "---")]))
+    return found
 
 
-def run(work: str, changed: dict[str, set[int]], workers: int) -> int:
-    """Test the mutants of the ``changed`` lines in ``work``, a copy of the project."""
-    tests = sorted({f"tests/test_{t}.py" for m in changed for t in TESTS[m]})
+# -- the tests -------------------------------------------------------------------
+class Tests:
+    """Runs test files in processes of their own. They end at the first failure, with all
+    that they have started: broken code may leave many busy threads behind."""
+
+    def __init__(self) -> None:
+        self.stopped = threading.Event()
+        self.limits: dict[str, float] = {}  # test -> seconds
+
+    def run(self, test: str, mutant: str, limit: float) -> str:
+        """-> "passed", "failed" or "too slow". Prints the output if there is no mutant."""
+        with (tempfile.TemporaryDirectory(dir="tmp", ignore_cleanup_errors=True) as tmp,
+              tempfile.TemporaryFile() as out):
+            p = subprocess.Popen(
+                [sys.executable, f"tests/test_{test}.py"], stdout=out,
+                stderr=subprocess.STDOUT, start_new_session=True,
+                env={**os.environ, "MUTANT_UNDER_TEST": mutant, "TMPDIR": os.path.abspath(tmp)})
+            end = time.monotonic() + limit
+            try:
+                while p.poll() is None:
+                    if mutant and re.search(rb"^FAIL  ", self._read(out), re.M):
+                        return "failed"
+                    if time.monotonic() > end or self.stopped.wait(0.05):
+                        return "too slow"
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+            if p.returncode and not mutant:
+                print(self._read(out).decode(errors="replace"), flush=True)
+            return "failed" if p.returncode else "passed"
+
+    @staticmethod
+    def _read(out) -> bytes:
+        # Without moving the position, which the process shares.
+        return os.pread(out.fileno(), 10_000_000, 0)
+
+    def try_without_mutant(self, test: str) -> bool:
+        """They have to pass. Also finds out how long that takes."""
+        start = time.monotonic()
+        ok = self.run(test, "", 300) == "passed"
+        self.limits[test] = 2 * (time.monotonic() - start) + 10
+        return ok
+
+    def try_mutant(self, mutant: Mutant) -> str:
+        for test in TESTS[mutant.module]:
+            result = self.run(test, mutant.name, self.limits[test])
+            if result != "passed":
+                return result
+        return "passed"
+
+
+def check(changed: dict[str, set[int]], workers: int) -> int:
+    """Test the mutants of the ``changed`` lines, in the current directory: a copy."""
     with open("pyproject.toml", "a", encoding="utf-8") as fh:
-        fh.write(CONFIG.format(sources=json.dumps([f"clipstream/{m}.py" for m in changed]),
-                               tests=json.dumps(tests)))
-    wanted = {name: (module, line) for module, lines in changed.items()
-              for name, line in mutants(module, lines).items()}
-    if not wanted:
-        print("Nothing in the changed lines that can be mutated.")
-        return 0
-    print(f"{len(wanted)} mutants in {', '.join(changed)}", flush=True)
-
+        fh.write(CONFIG)
     os.mkdir("tmp")
-    env = {**os.environ, "TMPDIR": os.path.join(work, "tmp")}
-    mutmut = [sys.executable, "-W", "ignore", "-m", "mutmut"]
-    p = subprocess.run([*mutmut, "run", "--max-children", str(workers), *wanted], env=env,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    codes: dict[str, int | None] = {}
-    for module in changed:
-        meta = f"mutants/clipstream/{module}.py.meta"
-        if os.path.exists(meta):
-            with open(meta, encoding="utf-8") as fh:
-                codes.update(json.load(fh)["exit_code_by_key"])
-    untested = [name for name in wanted if codes.get(name) in (None, 2)]
-    if p.returncode or untested:
-        print(p.stdout[-5000:])
-        print(f"mutmut failed, with {len(untested)} mutants left. Do the tests pass?")
-        return 2
+    mutants = [m for module, lines in changed.items() for m in make_mutants(module, lines)]
+    if not mutants:
+        print("Nothing in the changed code that can be mutated.")
+        return 0
+    print(f"{len(mutants)} mutants in {', '.join(sorted({m.module for m in mutants}))}",
+          flush=True)
 
-    # What mutmut calls these: survived, and no tests (5, 33). Any other code is a failure.
-    missed = [name for name in wanted if codes[name] in (0, 5, 33)]
-    for name in missed:
-        module, line = wanted[name]
-        how = "no error in the tests" if codes[name] == 0 else "not run by the tests"
-        diff = subprocess.run([*mutmut, "show", name], env=env, stdout=subprocess.PIPE,
-                              text=True).stdout
-        changes = [s for s in diff.splitlines()
-                   if s[:1] in "+-" and s[:3] not in ("+++", "---")]
-        print(f"\nclipstream/{module}.py:{line}: {how}", *changes, sep="\n  ")
-    caught = 1 - len(missed) / len(wanted)
-    print(f"\n{len(wanted) - len(missed)} of {len(wanted)} mutants caught: {caught:.0%}, "
-          f"at least {MIN_CAUGHT:.0%} needed")
+    tests = Tests()
+    names = sorted({test for m in mutants for test in TESTS[m.module]})
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        try:
+            if not all(list(pool.map(tests.try_without_mutant, names))):
+                print("The tests have to pass without a mutant first.")
+                return 2
+            results = list(pool.map(tests.try_mutant, mutants))
+        except BaseException:
+            tests.stopped.set()
+            pool.shutdown(cancel_futures=True)
+            raise
+
+    for mutant, result in zip(mutants, results, strict=True):
+        if result == "passed":
+            print(f"\nclipstream/{mutant.module}.py:{mutant.line}: the tests don't notice",
+                  *mutant.change, sep="\n  ")
+    caught = 1 - results.count("passed") / len(results)
+    print(f"\n{len(results) - results.count('passed')} of {len(results)} mutants caught: "
+          f"{caught:.0%}, at least {MIN_CAUGHT:.0%} needed. "
+          f"{results.count('too slow')} of them only took too long.")
     return int(caught < MIN_CAUGHT)
 
 
@@ -145,18 +249,18 @@ def main() -> int:
         print(f"Add the tests of {', '.join(sorted(unknown))} to TESTS in {__file__}")
         return 2
     if not changed:
-        print("No changed lines to mutate.")
+        print("No changed code to mutate.")
         return 0
-    with tempfile.TemporaryDirectory(prefix="clipstream_mutate_") as tmp:
-        work = os.path.join(os.path.realpath(tmp), "clipstream")
+    with tempfile.TemporaryDirectory(prefix="clipstream_mutate_",
+                                     ignore_cleanup_errors=True) as tmp:
         for path in git("ls-files", "-co", "--exclude-standard", "clipstream", "tests",
                         "pyproject.toml").splitlines():
             if os.path.exists(os.path.join(ROOT, path)):
-                os.makedirs(os.path.dirname(os.path.join(work, path)), exist_ok=True)
-                shutil.copy(os.path.join(ROOT, path), os.path.join(work, path))
-        os.chdir(work)
+                os.makedirs(os.path.dirname(os.path.join(tmp, path)), exist_ok=True)
+                shutil.copy(os.path.join(ROOT, path), os.path.join(tmp, path))
+        os.chdir(tmp)
         try:
-            return run(work, changed, args.workers)
+            return check(changed, args.workers)
         finally:
             os.chdir(ROOT)
 

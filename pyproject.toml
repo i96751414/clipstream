@@ -22,7 +22,7 @@ version = { attr = "clipstream.__version__" }
 # Development tools only: pip install --group dev (pip 25.1+)
 [dependency-groups]
 dev = ["ruff==0.17.8", "mypy==2.5.0", "coverage==7.18.1", { include-group = "mutation" }]
-mutation = ["mutmut==3.10.0", "pytest==9.2.0", "pytest-xdist==3.9.0"]
+mutation = ["mutmut==3.10.0"]
 
 [tool.ruff]
 line-length = 100
