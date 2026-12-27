@@ -508,7 +508,7 @@ class Mux:
     def _read(self):
         try:
             self._read_all()
-        except Exception as e:  # surfaced to callers
+        except Exception as e:  # noqa: BLE001 - surfaced to callers
             error = e if isinstance(e, ConnectionError) else ConnectionError(
                 f"{type(e).__name__}: {e}")
             with self._lock:

@@ -163,12 +163,12 @@ class WindowsBackend(Backend):
 # POSIX back ends: shell out to the usual helpers.
 # --------------------------------------------------------------------------
 class _CommandBackend(Backend):
-    copy_cmd: list = []
-    paste_cmd: list = []
-    list_cmd: list = []   # shows the available formats, if paste_cmd may fail for lack
-                          # of text
+    copy_cmd: list[str] = []
+    paste_cmd: list[str] = []
+    list_cmd: list[str] = []   # shows the available formats, if paste_cmd may fail for
+                               # lack of text
 
-    def _run(self, cmd, **kw):
+    def _run(self, cmd: list[str], **kw) -> subprocess.CompletedProcess[bytes]:
         try:
             return subprocess.run(cmd, check=False, timeout=HELPER_TIMEOUT, **kw)
         except FileNotFoundError:

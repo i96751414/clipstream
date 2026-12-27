@@ -21,21 +21,76 @@ version = { attr = "clipstream.__version__" }
 
 # Development tools only: pip install --group dev (pip 25.1+)
 [dependency-groups]
-dev = ["ruff==0.17.8", "mypy==2.5.0"]
+dev = ["ruff==0.17.8", "mypy==2.5.0", "coverage==7.18.1", { include-group = "mutation" }]
+mutation = ["mutmut==3.10.0", "pytest==9.2.0", "pytest-xdist==3.9.0"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "B", "UP", "PERF"]
-ignore = ["UP045"]  # Optional[X] is used throughout
+select = [
+    "E", "F", "W", "B", "UP", "PERF",
+    "ARG",       # unused arguments
+    "BLE",       # `except Exception` that may hide lost data
+    "C90",       # complexity
+    "ERA",       # commented-out code
+    "G", "LOG",  # logging
+    "PGH", "RUF100",  # suppressions that are too broad, or not needed
+    "PLE", "PLW",
+    "S",         # security
+    "T20",       # print: see CLAUDE.md
+]
+ignore = [
+    "UP045",  # Optional[X] is used throughout
+    "S101",   # an assert states what the type checker can't know
+    "S311",   # `random` is only used for timing and test data; keys come from `secrets`
+    "S603",   # flags every subprocess call. S602 and S604 to S606 catch those with a shell
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 20  # what `cli.main` has. Only ever lower it
 
 [tool.ruff.lint.per-file-ignores]
 # Tests set sys.path before importing, and favour compact setup lines.
-"tests/*" = ["E402", "E702", "B023", "B904"]
+"tests/*" = ["E402", "E702", "B023", "B904", "ARG", "BLE", "LOG", "PLW", "S", "T20"]
+"{benchmarks,tools,.claude}/**" = ["PLW1510", "S607", "T20"]
 
 [tool.mypy]
 files = ["clipstream"]
 python_version = "3.11"
 check_untyped_defs = true
+disallow_untyped_defs = true
+disallow_any_generics = true
+extra_checks = true
+strict_equality = true
+warn_redundant_casts = true
+warn_return_any = true
+warn_unused_ignores = true
+
+# Modules with functions still to be annotated. Only ever remove entries.
+[[tool.mypy.overrides]]
+module = [
+    "clipstream.buffers", "clipstream.cli", "clipstream.clipboard", "clipstream.console",
+    "clipstream.forward", "clipstream.frame", "clipstream.link", "clipstream.mux",
+    "clipstream.pacing", "clipstream.pipe", "clipstream.protocol", "clipstream.socks",
+    "clipstream.stream", "clipstream.timer", "clipstream.transfer", "clipstream.transport",
+]
+disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+module = "clipstream.clipboard"
+warn_unused_ignores = false  # some are only needed on Windows, or only elsewhere
+
+[tool.coverage.run]
+branch = true
+parallel = true
+source_pkgs = ["clipstream"]
+patch = ["_exit", "subprocess"]  # how the tests end, and how they run the CLI
+disable_warnings = ["module-not-imported", "no-data-collected"]  # run_all.py itself
+
+[tool.coverage.report]
+omit = ["**/clipstream_test_*/**"]  # copies of the package that tests make
+show_missing = true
+skip_covered = true
+fail_under = 94  # on Linux. Only ever raise it

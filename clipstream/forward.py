@@ -427,7 +427,8 @@ def _not_taken(sock: socket.socket) -> int:
     if sys.platform == "linux":
         import fcntl
         import termios
-        return struct.unpack("i", fcntl.ioctl(sock, termios.TIOCOUTQ, bytes(4)))[0]
+        unsent: int = struct.unpack("i", fcntl.ioctl(sock, termios.TIOCOUTQ, bytes(4)))[0]
+        return unsent
     if sys.platform == "darwin":
         return sock.getsockopt(socket.SOL_SOCKET, SO_NWRITE)
     return 0

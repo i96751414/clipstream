@@ -23,6 +23,39 @@ jobs:
       - run: mypy
       - run: mypy --platform win32
 
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install --group dev
+      - run: coverage run tests/run_all.py
+      - run: coverage combine --quiet && coverage report
+
+  mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # to compare with the base
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install --group mutation
+      # What the pull request or the push changes. A new or rewritten branch has no
+      # commit before it that we know: then its last commit.
+      - env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git cat-file -e "$BASE^{commit}" || BASE=HEAD^
+          python tools/mutate.py --against "$(git merge-base "$BASE" HEAD)"
+
   test:
     strategy:
       fail-fast: false

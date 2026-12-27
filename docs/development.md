@@ -5,13 +5,13 @@ for people and coding agents alike.
 
 ## Setup
 
-The runtime is standard library only, and stays that way. Lint and type checks need two development
-tools. On Debian and Ubuntu, install `python3-venv` first:
+The runtime is standard library only, and stays that way, and so are the tests. The gates below need
+development tools. On Debian and Ubuntu, install `python3-venv` first:
 
 ```bash
 python -m venv .venv && .venv/bin/pip install --upgrade pip
 .venv/bin/pip install --group dev
-.venv/bin/ruff check . && .venv/bin/mypy
+python tools/check.py
 ```
 
 ## Tests
@@ -32,6 +32,33 @@ real clipboard of one machine. CI runs it on macOS and Windows.
 
 What has only been checked by hand, or not at all, is listed under
 [Where it has been tried](../README.md#where-it-has-been-tried).
+
+## Gates
+
+Most of this code is written by coding agents, so what can be checked by a machine is.
+
+| gate | catches | runs |
+|---|---|---|
+| `ruff` | likely bugs, security problems, `except` clauses that are too broad, leftovers, functions that are too complex | on each edit by Claude, `check.py`, CI |
+| `mypy` | wrong types, for Linux and Windows. Only modules that aren't listed in `pyproject.toml` must be fully annotated | `check.py`, CI |
+| tests | wrong behaviour, forbidden imports, new `# noqa` and the like | `check.py`, CI on three systems |
+| `coverage` | code that no test runs: at least 94% of lines and branches, on Linux | `check.py`, CI |
+| `mutmut` | changed code that the tests run but don't check | `mutate.py`, CI |
+
+```bash
+python tools/check.py              # all but the last, ~25 s
+.venv/bin/python tools/mutate.py   # the last, for what differs from origin/main
+```
+
+Claude Code runs `check.py` by itself before it finishes, if code has changed: see
+[`.claude/hooks/check.py`](../.claude/hooks/check.py). Its output goes back to the agent.
+
+`mutate.py` puts small errors into the changed lines, such as `<` for `<=`, and runs the tests of
+that module against each. At least 80% have to make a test fail; some
+errors make no difference. It lists the others. That takes one minute for a small change, and five
+for 125 errors in the engine, on 16 processors. It can't judge `cli` and `bootstrap`, whose tests
+run them in other processes, nor constants outside functions, nor functions with a decorator such
+as `@property`.
 
 ## Benchmarks
 
