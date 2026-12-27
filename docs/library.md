@@ -36,6 +36,10 @@ So that nobody connects two programs that don't fit, give each a name: with `ser
 `expects="restore"` on one side, and the reverse on the other. A peer with another name is refused and told why.
 If the passive side does that, it goes on waiting. A peer that gives no name is accepted.
 
+An idle connection still writes to the clipboard every 10 s or so, to see if the peer is there. With
+`keep_copy=600` on both sides, it leaves alone what a user copies, for up to 10 minutes. But then a lost peer goes
+unnoticed for so much longer, also while you wait for its answer, unless you send something.
+
 ## Several streams
 
 `Mux` runs many independent streams over one connection, each with its own end, errors and flow control. Both

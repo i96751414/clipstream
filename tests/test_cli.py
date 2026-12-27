@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 
-from _util import main, rand_bytes, wait_for
+from _util import copy, main, raises, rand_bytes, wait_for
 
 from clipstream import cli
 from clipstream.clipboard import Backend, WindowsBackend
@@ -439,6 +439,58 @@ def test_forward():
                     assert served.recv(1) != b"", "looks like a proper end"
                 except ConnectionError:
                     pass
+
+
+def test_idle_forward_leaves_the_clipboard_to_the_user():
+    b = Bench()
+
+    def patiently(fn, *args):
+        while True:
+            try:
+                return fn(*args)
+            except PermissionError:  # Windows, while someone else uses it
+                time.sleep(0.001)
+
+    class Clipboard:
+        def read(self):
+            with patiently(open, b.path("clip")) as fh:
+                return fh.read()
+
+        def write(self, text):
+            with open(b.path("copied"), "w") as fh:
+                fh.write(text)
+            patiently(os.replace, b.path("copied"), b.path("clip"))
+
+    with socket.create_server(("127.0.0.1", 0)) as service:
+        service.settimeout(10)
+        target, port = f"127.0.0.1:{service.getsockname()[1]}", free_port()
+        q = b.cli("forward", "--listen", "--allow", target, "--idle-timeout", "1")
+        p = b.cli("forward", "-L", f"{port}:{target}", "--idle-timeout", "1")
+        until(p, "ready"); until(q, "ready")
+        copy("the user's text", Clipboard())
+        time.sleep(2.2)
+        assert Clipboard().read() == "the user's text"
+        with socket.create_connection(("127.0.0.1", port), 10) as program:
+            program.sendall(b"x")
+            with service.accept()[0] as served:
+                assert served.recv(1) == b"x"
+    interrupt(p)
+    finish(p, 130, "interrupted")
+    finish(q, 1, "reset by peer: interrupted")
+
+
+def test_keep_copy_option():
+    def keep(cmd, *opt):
+        args = cli._parser().parse_args([*cmd, *opt])
+        return cli._make_conn(args, Backend(), active=True)._protocol._keep_copy
+
+    forward = ["forward", "-D", "1080"]
+    assert [keep(forward), keep(forward, "--keep-copy", "5"), keep(forward, "--keep-copy", "0"),
+            keep(forward, "--keep-copy", "none")] == [600, 5, 0, float("inf")]
+    assert keep(["pipe"]) == keep(["recv"]) == keep(["send", "x"]) == 0
+    for wrong in ("-1", "nan", "inf", "x", ""):
+        raises(SystemExit, keep, forward, "--keep-copy", wrong)
+    raises(SystemExit, keep, ["pipe"], "--keep-copy", "5")   # they could wait for ever
 
 
 def test_forward_raises_the_limit_on_open_files():

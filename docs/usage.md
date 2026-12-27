@@ -85,7 +85,7 @@ These work with `send`, `recv`, [`pipe`](pipe.md) and [`forward`](forward.md), u
 |---|---|---|
 | `--mtu KIB` | 256 | max data per clipboard write, after compression. The clipboard text is a third larger. See [choosing it](performance.md#choosing---mtu) |
 | `--poll S` | 0.005 on Windows and macOS, else 0.03 | clipboard poll interval; small writes are also held back this long, to go in one frame |
-| `--idle-timeout S` | 60 | give up when the peer is silent this long |
+| `--idle-timeout S` | 60 | give up when the peer is silent this long. With `forward`, that can take [longer after you copy something](forward.md#copying-and-pasting-meanwhile) |
 | `--rewrite-pause S` | 0.1 | if another program keeps replacing our frames and the peer is silent, wait up to this long before writing them again; 0 = never wait |
 | `--no-compress` | off | skip zlib (use for already-compressed data) |
 | `--password PW` | none | encrypt with this password. It may show in the process list, so prefer one of the next two |

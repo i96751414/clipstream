@@ -40,6 +40,8 @@ from .segment import MAX_MTU, MIN_MTU, SegmentPacker, Source, unpack
 from .timer import RetransmitTimer
 from .transport import Transport
 
+YIELD_PAUSE = 5              # while yielding, pause this many times as long as a read takes
+MAX_YIELD_PAUSE = 0.5
 RST_LINGER = 1.0             # keep defending our RST against overwrites
 REWRITE_PAUSE = 0.1          # default for ``rewrite_pause``
 MAX_WAIT = 0.25              # Windows holds back Ctrl+C until a lock wait returns
@@ -79,6 +81,11 @@ class Connection:
                   Give it on the passive side, which then goes on waiting; if only the active
                   one refuses, both fail. A peer that gives none is accepted, as older
                   versions don't
+    keep_copy     while there is nothing to send, leave alone for so many seconds what someone
+                  copies, instead of replacing it to see if the peer is still there. 0 =
+                  don't, None = for ever. Needed on both sides; the shorter time counts. A
+                  peer that is lost goes unnoticed for so much longer, also by who waits
+                  for its answer, unless you send something
     """
 
     def __init__(
@@ -99,6 +106,7 @@ class Connection:
         rewrite_pause: float = REWRITE_PAUSE,
         service: str = "",
         expects: str = "",
+        keep_copy: Optional[float] = 0,
     ):
         if not MIN_MTU <= mtu <= MAX_MTU:
             raise ValueError(f"mtu must be between {MIN_MTU} and {MAX_MTU} bytes")
@@ -106,6 +114,8 @@ class Connection:
             raise ValueError("poll must be positive")
         if not rewrite_pause >= 0:
             raise ValueError("rewrite_pause must not be negative")
+        if keep_copy is not None and not keep_copy >= 0:
+            raise ValueError("keep_copy must not be negative")
         if max(len(service.encode()), len(expects.encode())) > MAX_SERVICE:
             raise ValueError(f"the name of a service can't have more than {MAX_SERVICE} bytes")
         cipher = None
@@ -123,7 +133,8 @@ class Connection:
         self._recv = ReceiveBuffer(recv_buffer)
         self._protocol = Protocol(active, self._send, self._recv,
                                   RetransmitTimer(rtx_base, rtx_cap, poll),
-                                  idle_timeout, linger, io_timeout, rewrite_pause, service, expects)
+                                  idle_timeout, linger, io_timeout, rewrite_pause, service, expects,
+                                  keep_copy)
         self._link = FrameLink(transport, self._protocol.role, cipher, io_timeout)
 
         self._stop = threading.Event()
@@ -175,7 +186,7 @@ class Connection:
                 if self._send.source is not self._queue:
                     raise ConnectionError("the connection takes its data from elsewhere")
                 off += self._queue.add(mv[off:])
-                self._protocol.data_queued(time.monotonic())
+                self._data_queued()
 
     def send_from(self, source: Source):
         """From now on, take what to send from ``source`` instead of `send`, as late as
@@ -187,12 +198,17 @@ class Connection:
                 raise ConnectionError("the connection is in use")
             self._send.source, self._send.late = source, True
             if source.waiting:
-                self._protocol.data_queued(time.monotonic())
+                self._data_queued()
 
     def data_waiting(self):
         """For the source of `send_from`: it has something, or more, to send."""
         with self._cond:
-            self._protocol.data_queued(time.monotonic())
+            self._data_queued()
+
+    def _data_queued(self):
+        self._protocol.data_queued(time.monotonic())
+        if self._protocol.copied_at is not None:
+            self._wake.set()  # from a longer pause, see _pause()
 
     def recv(self, n: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
         """Return up to ``n`` bytes (all available if ``n`` is None). Returns
@@ -337,8 +353,9 @@ class Connection:
                 with self._lock:
                     if p.finished(time.monotonic()):
                         break
+                    pause = self._pause()
                 if p.rst_reason is None:
-                    self._wake.wait(self.poll)
+                    self._wake.wait(pause)
                 self._wake.clear()
         except Exception as e:  # surfaced to callers
             with self._cond:
@@ -347,6 +364,14 @@ class Connection:
             with self._cond:
                 p.state = State.CLOSED
                 self._cond.notify_all()
+
+    def _pause(self) -> float:
+        """How long to wait before looking at the clipboard again. What someone has copied may
+        stay for long, and without a change counter it is read each time: if that takes
+        long, as for large contents, do it less often."""
+        if not self._protocol.yielding(time.monotonic()):
+            return self.poll
+        return max(self.poll, min(YIELD_PAUSE * self._link.took, MAX_YIELD_PAUSE))
 
     def _step(self):
         self._receive()
@@ -394,6 +419,7 @@ class Connection:
         while True:
             with self._cond:
                 now = time.monotonic()
+                self._protocol.copied_at = self._link.copied_at
                 if not self._protocol.check_alive(now):
                     self._cond.notify_all()
                     return

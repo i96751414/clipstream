@@ -23,15 +23,16 @@ Now `http://localhost:8080` on the second machine is port 80 of the first.
 | `-D PORT` | run a [SOCKS proxy](#as-a-proxy) on this port |
 | `--allow HOST:PORT` | let the other side connect to this target. Host and port can be [patterns](#what-to-allow) |
 | `--allow-all` | let the other side connect to anything this machine can reach |
+| `--keep-copy S` | leave [what you copy](#copying-and-pasting-meanwhile) on the clipboard for this many seconds. Default 600; `0` = don't, `none` = no limit |
 | `--listen` | wait for the other side, which must run without it |
 
-- All but `--listen` can be given on either side, or on both, and all but `--listen` and `--allow-all`
-  more than once. The [options](usage.md#options) of `pipe` work too.
+- All but `--listen` can be given on either side, or on both. `-L`, `-D` and `--allow` can be given more than
+  once. The [options](usage.md#options) of `pipe` work too.
 - An IPv6 address needs brackets: `-L 8080:[::1]:80`.
 - `-L` and `-D` listen on `127.0.0.1` only. That still includes other users of the same machine.
 - Programs are refused until the other side is connected. On macOS they wait for it instead.
-- `forward` runs until you stop it with Ctrl+C on either side, and **keeps the clipboard busy** all that
-  time, also when nothing is being transferred.
+- `forward` runs until you stop it with Ctrl+C on either side. Meanwhile you can [copy and
+  paste](#copying-and-pasting-meanwhile), but only while nothing is being transferred.
 
 ## As a proxy
 
@@ -69,6 +70,33 @@ Nothing is allowed unless you say so, on the side that connects to the target.
   clipstream, that is [any program that can use the clipboard](security.md#forwarded-ports).
 
 Each target is logged when it is opened or refused.
+
+## Copying and pasting meanwhile
+
+What you copy stays on the clipboard for 10 minutes, unless a program sends or receives something, which replaces
+it. The time starts again whenever you copy something else.
+
+Normally `forward` checks every 10 s that the other side is still there, which replaces what is on the clipboard. While
+it leaves your copy alone, it can't. So **a lost connection may only be noticed about 11 minutes after you last copied
+something**, and until then, a program that waits for an answer just goes on waiting. As soon as a program sends
+something, the usual `--idle-timeout` applies.
+
+You can change the time with `--keep-copy`, in seconds. If the two sides differ, the shorter time counts.
+
+- `--keep-copy 0` replaces what you copy at the next check, and notices a lost connection within a minute.
+- `--keep-copy none` has no limit. Then a lost connection may go unnoticed until a program sends something.
+
+What you copy can still be lost early:
+
+- if you copy at the very moment of a check. Then just copy it again.
+- within about 10 s if one side is older than version 3.1, or if it doesn't reach the other machine's clipboard, such as
+  an image over a link that only passes on text.
+
+A program that keeps changing or clearing the clipboard counts as you copying, again and again. While it does, a lost
+connection may go unnoticed until a program sends something; use `--keep-copy 0` then.
+
+Copying the same thing again doesn't start the time again. On Windows and macOS, an empty clipboard counts as something
+copied. On Linux, the first request after you have copied something large can take about half a second longer.
 
 ## What to expect
 

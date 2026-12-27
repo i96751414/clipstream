@@ -1,13 +1,17 @@
 """The engine's parts on their own: no threads, no sleeping."""
 import random
+import struct
 import threading
+import time
 
 from _util import FAST, Slot, main
 
 from clipstream.buffers import ReceiveBuffer, SendBuffer, SendQueue
 from clipstream.frame import (
-    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame, OPT_SERVICE, pack_options,
+    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame, OPT_SERVICE, OPT_YIELD,
+    ROLE_ACTIVE, pack_options,
 )
+from clipstream.link import FrameLink
 from clipstream.protocol import Due, Protocol, State
 from clipstream.stream import Connection
 from clipstream.timer import RetransmitTimer
@@ -51,8 +55,9 @@ def _queue(p, data, now=0.0):
     assert _segment(p, now + 1) is not None
 
 
-def _connected(timeout=1.0):
-    a, b = _protocol(True, timeout), _protocol(False, timeout)
+def _connected(timeout=1.0, a_opts=None, b_opts=None):
+    a = _protocol(True, timeout, **(a_opts or {}))
+    b = _protocol(False, timeout, **(b_opts or {}))
     assert _tell(a, b, 1.0).flags == F_SYN
     assert _tell(b, a, 1.1).flags == F_SYN | F_ACK
     _tell(a, b, 1.2)
@@ -792,6 +797,150 @@ def test_silent_peer_and_reset():
     assert f.flags & F_RST
     b.on_frame(f, None, 62.0)
     assert "reset by peer: no response" in b.error and b.rst_reason is None
+
+
+KEEP = {"keep_copy": 600}
+
+
+def _writes(p, start, end, clobbered=False):
+    """Looks once a second -> the frames ``p`` writes meanwhile, which nobody answers."""
+    out = []
+    for now in range(start, end):
+        if not p.check_alive(now):
+            break
+        due = p.frame_due(now, clobbered and now == start)
+        if due != Due.NOTHING:
+            out.append(p.build_frame(due, now))
+            p.frame_written(out[-1], True, now)
+    return out
+
+
+def test_idle_connection_leaves_what_was_copied_alone_for_a_while():
+    for mine, theirs, until in ((600, 600, 602), (600, 5, 7), (5, 600, 7), (600, None, 602),
+                                (None, 5, 7), (0, 600, 2), (600, 0, 2)):
+        a, _ = _connected(a_opts={"keep_copy": mine}, b_opts={"keep_copy": theirs})
+        a.copied_at = 2.0
+        assert _writes(a, 2, until, clobbered=True) == []
+        assert _writes(a, until, until + 12)[0].flags & F_PING, (mine, theirs)
+        assert len(_writes(a, until + 12, until + 100)) > 1 and "no response" in a.error
+
+    a, _ = _connected(a_opts={"keep_copy": None}, b_opts={"keep_copy": None})
+    a.copied_at = 2.0
+    assert _writes(a, 2, 10**5, clobbered=True) == [] and a.error is None
+
+
+def test_invalid_time_to_keep_a_copy():
+    for value in (b"", b"1", bytes(9), struct.pack(">d", float("nan")), struct.pack(">d", -1)):
+        b = _protocol(False, 1.0, **KEEP)
+        b.on_frame(Frame(flags=F_SYN, session=7 << 32, tx=1, payload=pack_options(
+            {OPT_YIELD: value})), None, 1.0)
+        _tell(b, _protocol(True, 1.0), 1.0)
+        b.on_frame(Frame(flags=F_ACK, session=b.session, tx=2, echo=1), None, 1.1)
+        b.copied_at = 1.1
+        assert b.state == State.ESTABLISHED and not b.yielding(1.2), value
+
+
+def test_another_copy_is_kept_as_long():
+    a, _ = _connected(a_opts=KEEP, b_opts=KEEP)
+    for now in (2, 500, 1000):
+        a.copied_at = float(now)
+        assert _writes(a, now, now + 498, clobbered=True) == []
+    assert _writes(a, 1498, 1599) == [] and _writes(a, 1600, 1612)
+
+
+def test_nothing_yields_before_it_is_connected():
+    a, b = _protocol(True, 1.0, **KEEP), _protocol(False, 1.0, **KEEP)
+    _tell(a, b, 1.0)
+    b.copied_at = 1.0
+    assert b.state == State.SYN_RCVD and not b.yielding(2.0)
+
+
+def test_replaced_probe_is_not_written_again():
+    a, _ = _connected(a_opts=KEEP, b_opts=KEEP)
+    assert [f.flags & F_PING for f in _writes(a, 2, 13)] == [F_PING]
+    a.copied_at = 13.0
+    assert _writes(a, 13, 613, clobbered=True) == [] and a.error is None
+
+
+def test_lost_peer_is_noticed_once_nothing_copied_is_in_the_way():
+    a, _ = _connected(a_opts=KEEP, b_opts=KEEP)
+    assert len(_writes(a, 2, 100)) > 3 and "no response" in a.error  # as without it
+
+    for sends in (True, False):                # it has something to send; a frame is back
+        a, _ = _connected(a_opts=KEEP, b_opts=KEEP)
+        a.copied_at = 2.0
+        assert _writes(a, 2, 500) == []
+        if sends:
+            _queue(a, b"x", 500.0)
+        else:
+            a.copied_at = None
+        assert len(_writes(a, 501, 558)) > 3 and a.error is None   # gets its full time
+        _writes(a, 558, 570)
+        assert "no response" in a.error
+
+
+def test_what_has_to_be_said_replaces_what_was_copied():
+    def connected():
+        a, b = _connected(a_opts=KEEP, b_opts=KEEP)
+        a.copied_at = b.copied_at = 900.0
+        assert a.check_alive(1000.0) and b.check_alive(1000.0)
+        return a, b
+
+    a, b = connected()                          # data, and its ACK
+    _queue(a, b"x", 1000.0)
+    assert _tell(a, b, 1001.0).payload == b"x"
+    assert not _tell(b, a, 1001.1).flags & F_PING
+    assert _writes(a, 1002, 1100) == _writes(b, 1002, 1100) == []
+
+    a, b = connected()                          # an answer: the peer doesn't see the copy
+    b.copied_at = None
+    _tell(b, a, 1000.0 + 11, Due.REPEAT)
+    _tell(a, b, 1011.1)
+
+    a, b = connected()                          # the peer was full
+    a.send.peer_hold = True
+    _add(a, b"x", 1000.0)
+    assert _writes(a, 1000, 1001)[0].flags & F_PING       # it may have room by now
+    assert len(_writes(a, 1001, 1100)) > 3 and "no response" in a.error
+
+    a, b = connected()                          # someone else wants to connect
+    _tell(_protocol(True, 1.0), b, 1000.0)
+    assert _writes(b, 1000, 1100)[0].flags & F_PING and "restarted" in b.error
+
+    a, b = connected()                          # one side ends: we may be waited for
+    a.send.closing = True
+    assert _segment(a, 1001.0) is not None
+    _tell(a, b, 1001.0)
+    _tell(b, a, 1001.1)
+    for p in (a, b):
+        assert _writes(p, 1002, 1100)[0].flags & F_PING and "no response" in p.error
+
+
+def test_link_knows_since_when_there_is_something_copied():
+    for tokens in (True, False):
+        slot = SharedSlot()
+        link = FrameLink(Slot(slot, tokens=tokens), ROLE_ACTIVE, None, 15)
+        theirs = Frame(flags=F_ACK, src=1, session=7, tx=1).pack()
+        was = None
+        for text, copied, new in (
+                (None, False, False), ("copied", True, True), ("copied", True, False),
+                ("again", True, True), (theirs, False, False), ("again", True, True),
+                ("", True, True),                          # e.g. an image
+                ("CS3:garbage", False, False), ("copied", True, True)):
+            if text is not None:
+                slot.write(text)
+            time.sleep(0.001)
+            now = time.monotonic()
+            link.read()
+            assert (link.copied_at is not None) == copied, (text, tokens)
+            if copied:
+                assert link.copied_at >= now if new else link.copied_at == was, (text, tokens)
+            was = link.copied_at
+            link.read()
+            assert link.copied_at == was
+        assert link.write(Frame(flags=F_ACK, session=7, tx=1)) and link.copied_at is None
+        link.read()
+        assert link.copied_at is None
 
 
 def test_clobbered_frame_is_not_rewritten_twice():

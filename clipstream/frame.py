@@ -60,6 +60,7 @@ _CRC = struct.Struct(">I")
 # Options that a peer gives in the handshake. One that is unknown is ignored, so a new one
 # breaks nothing, and a peer that gives none may be an older version.
 OPT_SERVICE = 1  # what its app is: see `Connection`
+OPT_YIELD = 2    # how many seconds (a double) it leaves other content on the clipboard alone
 _OPTION = struct.Struct(">BH")  # number, length
 
 ROLE_ACTIVE = 0
