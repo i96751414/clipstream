@@ -62,6 +62,15 @@ def test_encrypted_roundtrip_and_auth():
     assert Frame.unpack(text) is None                    # no key on ciphertext
 
 
+def test_encrypted_data_cannot_be_changed():
+    """The checksum inside is no protection: who changes one can also adjust the other."""
+    cipher = Cipher(b"password")
+    sealed = cipher.encrypt(b"pay 100")
+    assert cipher.decrypt(sealed) == b"pay 100"
+    for i in range(len(sealed)):
+        assert cipher.decrypt(sealed[:i] + bytes([sealed[i] ^ 1]) + sealed[i + 1:]) is None, i
+
+
 if __name__ == "__main__":
     from _util import main
     main(globals())
