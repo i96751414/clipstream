@@ -23,6 +23,7 @@ version = { attr = "clipstream.__version__" }
 [dependency-groups]
 dev = [
     "ruff==0.17.8", "mypy==2.5.0", "coverage==7.18.1", "zizmor==1.33.1",
+    "hypothesis==6.179.0",
     { include-group = "mutation" },
 ]
 mutation = ["mutmut==3.10.0"]

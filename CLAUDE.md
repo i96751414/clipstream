@@ -12,13 +12,15 @@ features.
 ```bash
 python3 tests/run_all.py                         # everything, ~25 s
 python3 tests/test_protocol.py                   # one file
+.venv/bin/python tests/generated.py 10000        # look for inputs that break something
 python3 tools/check.py                           # all gates but the next one, ~25 s
 .venv/bin/python tools/mutate.py                 # do the tests check what I changed?
 python3 benchmarks/run.py --against origin/main  # speed against a commit
 ```
 
 Tests use a small runner in `tests/_util.py`, not pytest: a `test_*.py` file ends with
-`main(globals())` and is picked up by `run_all.py`.
+`main(globals())` and is picked up by `run_all.py`. `tests/generated.py` uses Hypothesis and
+is not: add to it what has to hold for any input, above all for what the peer sends.
 
 **Never run `python -m clipstream`, `tests/real_clipboard.py`, `wl-copy`, `xclip` and the
 like without asking.** They overwrite the user's real clipboard. Use the models in
