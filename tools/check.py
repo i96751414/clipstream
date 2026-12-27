@@ -34,11 +34,13 @@ def failures(*commands: list[str], **env: str) -> str:
 
 def main() -> int:
     ruff, mypy, coverage = tool("ruff"), tool("mypy"), tool("coverage")
+    zizmor = tool("zizmor")
     with tempfile.TemporaryDirectory(prefix="clipstream_check_") as tmp:
         gates = {
             "ruff": lambda: failures([ruff, "check", "--output-format", "concise", "."]),
             # One after the other, as they share a cache.
             "mypy": lambda: failures([mypy], [mypy, "--platform", "win32"]),
+            "zizmor": lambda: failures([zizmor, "--offline", "--quiet", ".github"]),
             "tests and coverage": lambda: failures(
                 [coverage, "run", os.path.join("tests", "run_all.py")],
                 [coverage, "combine", "--quiet"], [coverage, "report"],

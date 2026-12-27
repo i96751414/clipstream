@@ -17,10 +17,10 @@ def git(*args):
 
 
 def state():
-    """A hash of the Python files and the configuration, committed or not."""
+    """A hash of the Python files, the workflows and the configuration, committed or not."""
     h = hashlib.sha256()
     for path in sorted(set(git("ls-files", "-co", "--exclude-standard", "-z",
-                               "*.py", "pyproject.toml").split("\0")) - {""}):
+                               "*.py", "pyproject.toml", ".github").split("\0")) - {""}):
         try:
             with open(os.path.join(root, path), "rb") as fh:
                 content = hashlib.sha256(fh.read()).hexdigest()

@@ -12,7 +12,7 @@ features.
 ```bash
 python3 tests/run_all.py                         # everything, ~25 s
 python3 tests/test_protocol.py                   # one file
-python3 tools/check.py                           # lint, types, tests, coverage, ~25 s
+python3 tools/check.py                           # all gates but the next one, ~25 s
 .venv/bin/python tools/mutate.py                 # do the tests check what I changed?
 python3 benchmarks/run.py --against origin/main  # speed against a commit
 ```
