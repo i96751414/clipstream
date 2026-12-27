@@ -108,8 +108,8 @@ What each one catches, and how to set them up, is in `docs/development.md`. A ho
 
 - When a gate fails, fix the cause. Never weaken a test, a limit, a rule or a hook to get
   past one; if it is wrong, stop and tell the user.
-- Limits and lists of exceptions only ever get stricter: coverage, complexity, modules
-  without annotations, `ALLOWED` in `tests/test_suppressions.py`.
+- Limits and lists of exceptions only ever get stricter: coverage, complexity, `ALLOWED` in
+  `tests/test_suppressions.py`.
 - For each mutant that `mutate.py` shows as not caught, decide: a missing check, code that
   isn't needed, or a change that makes no difference. Write a test for the first, remove
   the second, and tell the user about the third. Don't test how the code is written just to

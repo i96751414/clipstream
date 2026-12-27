@@ -6,17 +6,17 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Optional
+from typing import Any, Optional
 
-from .frame import Frame, ROLE_ACTIVE, looks_like_frame
+from .frame import Frame, FrameCipher, ROLE_ACTIVE, looks_like_frame
 from .transport import Transport, TransportBusy
 
 log = logging.getLogger("clipstream")
 
 
 class FrameLink:
-    def __init__(self, transport: Transport, role: int, cipher,
-                 io_timeout: float):
+    def __init__(self, transport: Transport, role: int,
+                 cipher: Optional[FrameCipher], io_timeout: float) -> None:
         self.transport = transport
         self._role = role
         self._name = "active" if role == ROLE_ACTIVE else "passive"  # in the log
@@ -93,7 +93,7 @@ class FrameLink:
         was, self._clobbered = self._clobbered, False
         return was
 
-    def _io(self, name: str, *args):
+    def _io(self, name: str, *args: str) -> tuple[bool, Any]:
         """Run a transport operation -> (ok, value). A busy clipboard is
         tolerated until it has been unusable for ``io_timeout``."""
         try:

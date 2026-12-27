@@ -30,7 +30,9 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Optional
+from collections.abc import Callable
+from types import TracebackType
+from typing import Optional, Self
 
 from .buffers import ReceiveBuffer, SendBuffer, SendQueue
 from .frame import F_RST
@@ -107,7 +109,7 @@ class Connection:
         service: str = "",
         expects: str = "",
         keep_copy: Optional[float] = 0,
-    ):
+    ) -> None:
         if not MIN_MTU <= mtu <= MAX_MTU:
             raise ValueError(f"mtu must be between {MIN_MTU} and {MAX_MTU} bytes")
         if poll <= 0:
@@ -147,11 +149,11 @@ class Connection:
         """App bytes the peer has confirmed."""
         return self._send.bytes_acked
 
-    def start(self):
+    def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="clipstream", daemon=True)
         self._thread.start()
 
-    def connect(self, timeout: float = 30.0):
+    def connect(self, timeout: float = 30.0) -> None:
         if self._thread is None:
             self.start()
         with self._cond:
@@ -165,7 +167,7 @@ class Connection:
                                         and not self._protocol.closed_cleanly):
                 raise self._failure()
 
-    def send(self, data: bytes, timeout: Optional[float] = None):
+    def send(self, data: bytes, timeout: Optional[float] = None) -> None:
         """Queue ``data``, blocking while the send buffer is full. After a
         `ConnectionTimeout`, its ``sent`` says how many bytes of it will still be
         delivered: go on after those."""
@@ -188,7 +190,7 @@ class Connection:
                 off += self._queue.add(mv[off:])
                 self._data_queued()
 
-    def send_from(self, source: Source):
+    def send_from(self, source: Source) -> None:
         """From now on, take what to send from ``source`` instead of `send`, as late as
         possible: each time a frame is made. It has to call `data_waiting` whenever it gets
         something."""
@@ -200,12 +202,12 @@ class Connection:
             if source.waiting:
                 self._data_queued()
 
-    def data_waiting(self):
+    def data_waiting(self) -> None:
         """For the source of `send_from`: it has something, or more, to send."""
         with self._cond:
             self._data_queued()
 
-    def _data_queued(self):
+    def _data_queued(self) -> None:
         self._protocol.data_queued(time.monotonic())
         if self._protocol.copied_at is not None:
             self._wake.set()  # from a longer pause, see _pause()
@@ -251,7 +253,7 @@ class Connection:
             buf += chunk
         return bytes(buf)
 
-    def send_eof(self):
+    def send_eof(self) -> None:
         """Mark the end of our stream without waiting for delivery."""
         with self._cond:
             self._send.closing = True
@@ -272,7 +274,7 @@ class Connection:
                 raise self._failure("connection closed before all data was acknowledged")
             return True
 
-    def close(self, timeout: Optional[float] = None):
+    def close(self, timeout: Optional[float] = None) -> None:
         """Half-close: flush everything, send FIN and wait until the peer has
         acknowledged it. Raises if delivery could not be confirmed. Receiving
         still works afterwards; finish with `shutdown()`."""
@@ -283,7 +285,7 @@ class Connection:
         if not self.wait_sent(timeout):
             raise ConnectionTimeout("close timed out; delivery is not confirmed")
 
-    def shutdown(self, timeout: float = 5.0):
+    def shutdown(self, timeout: float = 5.0) -> None:
         """Stop the engine. After `close()` or `send_eof()` this first waits up to ``timeout``
         for the peer to close too; otherwise the peer is told we're gone."""
         t = self._thread
@@ -302,7 +304,7 @@ class Connection:
         t.join(timeout=self._protocol.linger_time() + RST_LINGER + 2.0)
         self._stop.set()
 
-    def abort(self, reason: str = "aborted"):
+    def abort(self, reason: str = "aborted") -> None:
         """Drop the connection and tell the peer why. No-op once closed."""
         with self._cond:
             self._protocol.abort(reason)
@@ -313,12 +315,13 @@ class Connection:
             t.join(timeout=RST_LINGER + 2.0)
         self._stop.set()
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         if self._thread is None:
             self.start()
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(self, exc_type: Optional[type[BaseException]], exc: Optional[BaseException],
+                 tb: Optional[TracebackType]) -> None:
         if exc_type is not None:
             # Never let the peer mistake a partial stream for a complete one.
             self.abort(exc_type.__name__)
@@ -329,7 +332,7 @@ class Connection:
             self.shutdown()
 
     # -- helpers (lock held) --------------------------------------------------
-    def _wait(self, pred, timeout: Optional[float]) -> bool:
+    def _wait(self, pred: Callable[[], object], timeout: Optional[float]) -> bool:
         end = None if timeout is None else time.monotonic() + timeout
         while True:
             left = MAX_WAIT if end is None else min(end - time.monotonic(), MAX_WAIT)
@@ -346,7 +349,7 @@ class Connection:
         return ConnectionError(self._protocol.error or default)
 
     # -- engine thread --------------------------------------------------------
-    def _run(self):
+    def _run(self) -> None:
         p = self._protocol
         try:
             while not self._stop.is_set():
@@ -377,7 +380,7 @@ class Connection:
             return self.poll
         return max(self.poll, min(YIELD_PAUSE * self._link.took, MAX_YIELD_PAUSE))
 
-    def _step(self):
+    def _step(self) -> None:
         self._receive()
         self._await_reply()
         self._fill_window(ahead=False)
@@ -385,7 +388,7 @@ class Connection:
         # While the peer is busy with this segment, get the next one ready.
         self._fill_window(ahead=True)
 
-    def _receive(self, force: bool = False):
+    def _receive(self, force: bool = False) -> None:
         f = self._link.read(force)
         if f is None:
             return
@@ -399,7 +402,7 @@ class Connection:
                 self._protocol.on_frame(f, data, time.monotonic())
             self._cond.notify_all()
 
-    def _await_reply(self):
+    def _await_reply(self) -> None:
         """Give the app a moment to answer what it got, or to start or close the stream,
         to save a frame for the ACK. All of that moment, as it may write several pieces."""
         with self._lock:
@@ -407,7 +410,7 @@ class Connection:
         if wait:
             self._stop.wait(wait)
 
-    def _fill_window(self, ahead: bool):
+    def _fill_window(self, ahead: bool) -> None:
         """Put the next segment in flight if the window is open; with ``ahead``,
         build the one after it so it's ready when the ACK arrives."""
         with self._cond:
@@ -418,7 +421,7 @@ class Connection:
             self._protocol.add_segment(used, payload, flags)
             self._cond.notify_all()
 
-    def _transmit(self):
+    def _transmit(self) -> None:
         rechecked = False
         while True:
             with self._cond:
@@ -441,7 +444,7 @@ class Connection:
         with self._lock:
             self._protocol.frame_written(f, ok, time.monotonic())  # the write may be slow
 
-    def _send_rst(self):
+    def _send_rst(self) -> None:
         """Tell the peer it's over, rewriting the RST if a frame the peer had
         already under way replaces it."""
         p = self._protocol

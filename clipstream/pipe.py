@@ -24,7 +24,7 @@ class Sink(Protocol):
     def close(self) -> None: ...
 
 
-def pipe(conn: Connection, source: Source, sink: Sink, until_peer_ends: bool = False):
+def pipe(conn: Connection, source: Source, sink: Sink, until_peer_ends: bool = False) -> None:
     """Send ``source`` to the peer and write what it sends to ``sink``.
 
     Each direction ends on its own: ``sink`` is closed when the peer's stream ends,
@@ -35,7 +35,7 @@ def pipe(conn: Connection, source: Source, sink: Sink, until_peer_ends: bool = F
     failed: list[Exception] = []
     sending = threading.Lock()
 
-    def forward():
+    def forward() -> None:
         try:
             while data := _read(source):
                 with sending:
@@ -76,7 +76,7 @@ def _read(source: Source) -> bytes:
     return data
 
 
-def _write(sink: Sink, data: bytes):
+def _write(sink: Sink, data: bytes) -> None:
     left = memoryview(data)
     while left:
         n = sink.write(left)

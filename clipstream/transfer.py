@@ -19,13 +19,14 @@ import shutil
 import tarfile
 import time
 from collections.abc import Callable
-from typing import Optional
+from typing import IO, Never, Optional, Self
 
 from .stream import Connection, ConnectionError
 
 log = logging.getLogger("clipstream")
 
 ProgressCB = Optional[Callable[[int], None]]
+AnyPath = str | bytes | os.PathLike[str] | os.PathLike[bytes]
 
 MAX_REASON = 200             # characters for an entry that was left out
 MAX_SHOWN = 3500             # bytes for all of them: the sender must get that in time
@@ -38,7 +39,7 @@ MAX_PADDING = 1024 * 1024    # zeros after the end of an archive. We send less t
 
 
 class _ConnWriter:
-    def __init__(self, conn: Connection, progress: ProgressCB = None):
+    def __init__(self, conn: Connection, progress: ProgressCB = None) -> None:
         self.conn = conn
         self.n = 0
         self.progress = progress
@@ -59,7 +60,7 @@ class _ConnWriter:
 
 
 class _ConnReader:
-    def __init__(self, conn: Connection, progress: ProgressCB = None):
+    def __init__(self, conn: Connection, progress: ProgressCB = None) -> None:
         self.conn = conn
         self.n = 0
         self.progress = progress
@@ -84,7 +85,7 @@ class _TarInfo(tarfile.TarInfo):
     malicious, and tarfile limits nothing."""
 
     @classmethod
-    def fromtarfile(cls, archive):
+    def fromtarfile(cls, archive: tarfile.TarFile) -> Self:
         try:
             info = super().fromtarfile(archive)
         except tarfile.EOFHeaderError:  # type: ignore[attr-defined]
@@ -96,7 +97,7 @@ class _TarInfo(tarfile.TarInfo):
             raise tarfile.ReadError(NOT_OURS)
         return info
 
-    def _proc_member(self, archive):
+    def _proc_member(self, archive: _TarFile) -> Self:
         # Meant to be overridden, says tarfile. It is called for each header.
         if self.type in (tarfile.XGLTYPE, tarfile.GNUTYPE_SPARSE):
             raise tarfile.ReadError(NOT_OURS)
@@ -105,9 +106,10 @@ class _TarInfo(tarfile.TarInfo):
             archive.header_size += abs(self.size)  # yes, it can be negative
             if archive.header_size > MAX_HEADER:
                 raise tarfile.ReadError("damaged archive: a header is too long")
-        return super()._proc_member(archive)  # type: ignore[misc]
+        info: Self = super()._proc_member(archive)  # type: ignore[misc]
+        return info
 
-    def _proc_gnusparse_10(self, *_):
+    def _proc_gnusparse_10(self, *_: object) -> Never:
         raise tarfile.ReadError(NOT_OURS)  # this would read a list of any length
 
 
@@ -118,7 +120,8 @@ NOT_OURS = "damaged archive: it has entries that clipstream never sends"
 class _TarWriter(tarfile.TarFile):
     """Leaves nothing out silently."""
 
-    def gettarinfo(self, name=None, arcname=None, fileobj=None):
+    def gettarinfo(self, name: Optional[AnyPath] = None, arcname: Optional[str] = None,
+                   fileobj: Optional[IO[bytes]] = None) -> tarfile.TarInfo:
         info = super().gettarinfo(name, arcname, fileobj)
         if info is None:
             # A socket, which an archive can't hold. Say that it is a named pipe: the
@@ -140,7 +143,7 @@ class _TarFile(tarfile.TarFile):
     _folders = 0                 # bytes that they take in memory
     _current = ""
 
-    def next(self):
+    def next(self) -> Optional[tarfile.TarInfo]:
         self.header_size = 0
         info = super().next()
         self.members.clear()  # type: ignore[attr-defined]
@@ -156,20 +159,21 @@ class _TarFile(tarfile.TarFile):
                                             "`recv --no-folder-limit` takes them")
         return info
 
-    def getmembers(self):
+    def getmembers(self) -> Never:
         """tarfile looks here for a file to copy, if it can't make a link to it. In a stream
         that file has passed, and searching for it would skip all that is still to come."""
         raise tarfile.ReadError(
             f"can't make the link {self._current!r}: it isn't allowed here, or what it "
             "links to is missing")
 
-    def finish(self):
+    def finish(self) -> None:
         """After the last entry: read up to the end of the stream."""
         rest = self.fileobj.read(MAX_PADDING + 1)
         if len(rest) > MAX_PADDING or any(rest):
             raise tarfile.ReadError("damaged archive: there is more after the end")
 
-    def makefile(self, tarinfo, targetpath):
+    def makefile(self, tarinfo: tarfile.TarInfo, targetpath: AnyPath) -> None:
+        assert isinstance(targetpath, str)  # extractall() has joined it with the name
         if os.path.islink(targetpath):
             targetpath = os.path.realpath(targetpath)  # keep the link, as open() would
         if os.path.isfile(targetpath) or os.path.isdir(targetpath):
@@ -198,7 +202,7 @@ class _TarFile(tarfile.TarFile):
             raise
 
 
-def check_extraction_support():
+def check_extraction_support() -> None:
     """Refuse to run where tar archives can't be extracted safely."""
     if not hasattr(tarfile, "data_filter"):
         raise RuntimeError(
@@ -213,7 +217,7 @@ def extraction_has_known_holes() -> bool:
     return not hasattr(tarfile, "LinkFallbackError")
 
 
-def check_destination(dest: str):
+def check_destination(dest: str) -> None:
     """Raise `OSError` if `recv_path` can't use ``dest``, as far as one can tell without
     making it."""
     if not dest:
@@ -231,7 +235,7 @@ def check_destination(dest: str):
 
 def send_path(conn: Connection, path: str, progress: ProgressCB = None,
               arcname: Optional[str] = None,
-              on_skip: Optional[Callable[[str], None]] = None):
+              on_skip: Optional[Callable[[str], None]] = None) -> int:
     """Send a file or directory over an established connection.
 
     If ``path`` is a symlink, what it points to is sent, under the link's name.
@@ -281,12 +285,12 @@ class SkipList:
     """Collects what is left out, for ``on_skip``: what fits in ``room`` bytes, and how many
     more there were."""
 
-    def __init__(self, room: int = MAX_LISTED):
+    def __init__(self, room: int = MAX_LISTED) -> None:
         self._room = room
         self._shown: list[str] = []
         self._more = 0
 
-    def add(self, why: str):
+    def add(self, why: str) -> None:
         if not self._more:
             self._room -= len(json.dumps(why))
             if self._room >= 0:
@@ -298,7 +302,7 @@ class SkipList:
         return self._shown + ([f"... and {self._more} more"] if self._more else [])
 
 
-def _write_result(conn: Connection, skipped: SkipList):
+def _write_result(conn: Connection, skipped: SkipList) -> None:
     """Tell the sender what became of its files: a JSON object, of which it ignores what it
     doesn't know. Versions before 3.1 send none, and ignore all of it."""
     conn.send(json.dumps({"skipped": skipped.lines()}).encode())
@@ -321,7 +325,7 @@ def _read_result(conn: Connection) -> list[str]:
 
 
 def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
-              on_skip: Optional[Callable[[str], None]] = None, limit_folders: bool = True):
+              on_skip: Optional[Callable[[str], None]] = None, limit_folders: bool = True) -> int:
     """Receive and extract into ``dest``. Returns the number of bytes received.
 
     Entries that would be unsafe to extract (absolute or escaping links,
@@ -338,7 +342,7 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
         check_extraction_support()
         skipped = SkipList(MAX_SHOWN)
 
-        def safe(member, dest_path):
+        def safe(member: tarfile.TarInfo, dest_path: str) -> Optional[tarfile.TarInfo]:
             try:
                 return tarfile.data_filter(member, dest_path)
             except tarfile.FilterError as e:
@@ -388,13 +392,13 @@ class RateMeter:
     """A progress callback that logs the throughput. Records made on the way have a
     ``progress`` attribute, so that a handler can redraw or drop them."""
 
-    def __init__(self, label: str, every: float = 0.5):
+    def __init__(self, label: str, every: float = 0.5) -> None:
         self.label = label
         self.every = every
         self.start = time.monotonic()
         self.last = 0.0
 
-    def __call__(self, n: int):
+    def __call__(self, n: int) -> None:
         now = time.monotonic()
         if now - self.last < self.every:
             return
@@ -404,6 +408,6 @@ class RateMeter:
         log.info("%s: %s  (%s/s)", self.label, human(n), human(rate),
                  extra={"progress": True})
 
-    def done(self, n: int):
+    def done(self, n: int) -> None:
         dt = max(1e-9, time.monotonic() - self.start)
         log.info("%s: %s in %.1fs (%s/s)", self.label, human(n), dt, human(n / dt))

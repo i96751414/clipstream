@@ -14,6 +14,8 @@ import sys
 import tarfile
 import time
 import warnings
+from collections.abc import Callable, Sequence
+from typing import Never, TypeVar
 
 from . import bootstrap
 from .clipboard import Backend, ClipboardTransport, FAST_POLL, get_backend
@@ -29,6 +31,8 @@ from .transport import TransportBusy
 
 log = logging.getLogger("clipstream")
 
+T = TypeVar("T")
+
 CONNECT_TIMEOUT = 30.0
 BUSY_TIMEOUT = 2.0  # for `bootstrap` to get hold of the clipboard
 MAX_FILES = 4096
@@ -39,7 +43,7 @@ STOP_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP")
                 if hasattr(signal, name)]  # no SIGHUP on Windows
 
 
-def _password(args) -> bytes | None:
+def _password(args: argparse.Namespace) -> bytes | None:
     given: str | None = args.password
     if given is not None:
         return given.encode("utf-8")
@@ -59,13 +63,13 @@ def _password(args) -> bytes | None:
     return env.encode("utf-8") if env else None
 
 
-def _has_password(args) -> bool:
+def _has_password(args: argparse.Namespace) -> bool:
     if args.password is not None:
         return bool(args.password != "")
     return bool(args.ask_password or os.environ.get("CLIPSTREAM_PASSWORD"))
 
 
-def _make_conn(args, backend: Backend, active: bool) -> Connection:
+def _make_conn(args: argparse.Namespace, backend: Backend, active: bool) -> Connection:
     return Connection(
         ClipboardTransport(backend),
         active=active,
@@ -120,14 +124,14 @@ def _pattern(text: str) -> str:
     return text
 
 
-def _checked(parse, text: str):
+def _checked(parse: Callable[[str], T], text: str) -> T:
     try:
         return parse(text)
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
-def _add_common(p):
+def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mtu", type=_mtu, default=256,
                    help="max data per clipboard write in KiB, after compression; "
                         "the clipboard text is a third larger (default 256)")
@@ -219,7 +223,7 @@ def _parser(pasted: bool = False) -> argparse.ArgumentParser:
     return ap
 
 
-def main(argv=None, pasted=False):
+def main(argv: Sequence[str] | None = None, pasted: bool = False) -> int:
     """``pasted``: this is the script that `bootstrap` makes, which can also `install`."""
     parser = _parser(pasted)
     args = parser.parse_args(argv)
@@ -312,7 +316,7 @@ def main(argv=None, pasted=False):
     return 0
 
 
-def _make_copy(args) -> int:
+def _make_copy(args: argparse.Namespace) -> int:
     """The commands that need no peer."""
     try:
         if args.cmd == "install":
@@ -342,7 +346,7 @@ def _make_copy(args) -> int:
     return 0
 
 
-def _to_clipboard(backend: Backend, text: str):
+def _to_clipboard(backend: Backend, text: str) -> None:
     give_up = time.monotonic() + BUSY_TIMEOUT
     while True:
         try:
@@ -353,7 +357,7 @@ def _to_clipboard(backend: Backend, text: str):
             time.sleep(0.05)
 
 
-def _show_messages(debug: bool):
+def _show_messages(debug: bool) -> None:
     handler = ConsoleHandler()
     when = " %(asctime)s.%(msecs)03d" if debug else ""
     handler.setFormatter(logging.Formatter(f"[clipstream{when}] %(message)s", "%H:%M:%S"))
@@ -361,7 +365,7 @@ def _show_messages(debug: bool):
     log.setLevel(logging.DEBUG if debug else logging.INFO)
 
 
-def _wait_for_peer(conn: Connection):
+def _wait_for_peer(conn: Connection) -> None:
     """Wait as long as it takes, but say so if there seems to be a problem."""
     said = "handshake timed out"  # nobody there yet, as expected
     while True:
@@ -373,12 +377,12 @@ def _wait_for_peer(conn: Connection):
                 log.warning("still waiting: %s", said)
 
 
-def _pipe_stdio(conn: Connection):
+def _pipe_stdio(conn: Connection) -> None:
     source = open(sys.stdin.fileno(), "rb", buffering=0, closefd=False)
     pipe(conn, source, _Stdout(), until_peer_ends=source.isatty())
 
 
-def _allow_many_files():
+def _allow_many_files() -> None:
     """Each connection needs one, and so do clipboard helpers. The usual limit is only 256
     on macOS; it can be raised without special rights."""
     if sys.platform != "win32":  # there is no such limit
@@ -390,7 +394,7 @@ def _allow_many_files():
                 resource.setrlimit(resource.RLIMIT_NOFILE, (enough, hard))
 
 
-def _show_doors(doors: list[Door]):
+def _show_doors(doors: list[Door]) -> None:
     for door in doors:
         log.info("listening on %s", door)
     log.info("ready; stop with Ctrl+C")
@@ -402,13 +406,13 @@ class _Stdout:
     Unbuffered: bytes are passed on as they come, and after an error there is
     nothing left to flush when we exit."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._file = open(os.dup(sys.stdout.fileno()), "wb", buffering=0)
         self.write = self._file.write
         with open(os.devnull, "wb") as null:  # leave no other copy open
             os.dup2(null.fileno(), sys.stdout.fileno())
 
-    def close(self):
+    def close(self) -> None:
         fd = self._file.fileno()
         if stat.S_ISSOCK(os.fstat(fd).st_mode):
             # Under socat or inetd it is stdin too, so closing it is not enough.
@@ -417,11 +421,11 @@ class _Stdout:
         self._file.close()
 
 
-def _tell_the_peer_when_stopped():
+def _tell_the_peer_when_stopped() -> None:
     """Treat `STOP_SIGNALS` like Ctrl+C, so that the peer hears of it and no temporary
     file stays behind: ssh hangs up on its ProxyCommand. Those set to be ignored, as by
     nohup, still are."""
-    def stop(*_):
+    def stop(*_: object) -> Never:
         _ignore_signals()
         raise KeyboardInterrupt
 
@@ -430,7 +434,7 @@ def _tell_the_peer_when_stopped():
             signal.signal(sig, stop)
 
 
-def _ignore_signals():
+def _ignore_signals() -> None:
     """Let us finish telling the peer, which takes a few seconds at most: a closed
     terminal sends more than one signal. (Not SIG_IGN, as clipboard helpers we
     start would inherit that.)"""
@@ -438,7 +442,7 @@ def _ignore_signals():
         signal.signal(sig, lambda *_: None)
 
 
-def _abort(conn: Connection | None, reason: str):
+def _abort(conn: Connection | None, reason: str) -> None:
     # Also replaces an unanswered SYN, so it can't confuse a later receiver.
     if conn is not None:
         conn.abort(reason)

@@ -15,7 +15,7 @@ from .segment import Segment, Source
 class SendQueue:
     """The `Source` for what the app sends itself. ``lock`` is the connection's."""
 
-    def __init__(self, lock: threading.RLock, capacity: int):
+    def __init__(self, lock: threading.RLock, capacity: int) -> None:
         self.capacity = capacity
         self._lock = lock
         self._data = bytearray()
@@ -48,7 +48,7 @@ class SendBuffer:
     ahead of time so it is ready when the ACK arrives. Not if ``late``: then its
     bytes are chosen as late as possible."""
 
-    def __init__(self, mtu: int, raw_max: int, source: Source, max_delay: float):
+    def __init__(self, mtu: int, raw_max: int, source: Source, max_delay: float) -> None:
         self.source = source
         self.late = False
         self._mtu = mtu
@@ -79,7 +79,7 @@ class SendBuffer:
     def fin_acked(self) -> bool:
         return self._fin_seq is not None and self._unacked > self._fin_seq
 
-    def data_added(self, now: float):
+    def data_added(self, now: float) -> None:
         """There is something, or more, in the source."""
         if self._waiting_since is None:
             self._waiting_since = now
@@ -132,7 +132,7 @@ class SendBuffer:
         self.promote()
         return fin
 
-    def promote(self):
+    def promote(self) -> None:
         """Put the prepared segment in flight if the window is open."""
         if (self.current is None and self._next is not None
                 and not (self.peer_hold and self._next.flags & F_DATA)):
@@ -152,7 +152,7 @@ class SendBuffer:
 class ReceiveBuffer:
     """Received bytes the app hasn't read yet."""
 
-    def __init__(self, limit: int):
+    def __init__(self, limit: int) -> None:
         self._limit = max(1, limit)
         self.unread = bytearray()
         self.next_seq = 0                # next segment index we expect
@@ -169,7 +169,7 @@ class ReceiveBuffer:
         was sent before that is welcome."""
         return self.told_hold and self.is_full
 
-    def accept(self, data: Optional[bytes], fin: bool):
+    def accept(self, data: Optional[bytes], fin: bool) -> None:
         """Add the segment with number ``next_seq``."""
         if data:
             self.unread += data
@@ -186,7 +186,7 @@ class ReceiveBuffer:
             del self.unread[:n]
         return out
 
-    def put_back(self, data: bytearray):
+    def put_back(self, data: bytearray) -> None:
         self.unread[:0] = data
 
     def reopened(self) -> bool:

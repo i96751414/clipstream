@@ -16,11 +16,11 @@ class ConsoleHandler(logging.Handler):
     If nobody can see the messages we go on: the peer may still have to be told
     something. That is why this handles a lost standard error, by setting it to None."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self._drawn = 0  # width of the progress shown on the current line
 
-    def emit(self, record: logging.LogRecord):
+    def emit(self, record: logging.LogRecord) -> None:
         err = sys.stderr
         progress = getattr(record, "progress", False)
         if err is None or progress and not err.isatty():

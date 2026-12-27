@@ -15,8 +15,8 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
-from typing import Optional
+from collections.abc import Callable, Iterator
+from typing import Any, Optional
 
 from .transport import Transport, TransportBusy, TransportError
 
@@ -49,7 +49,7 @@ class WindowsBackend(Backend):
     GMEM_MOVEABLE = 0x0002
     HWND_MESSAGE = -3  # as the parent: for a window that is never shown
 
-    def __init__(self):
+    def __init__(self) -> None:
         import ctypes
         from ctypes import wintypes
 
@@ -88,7 +88,7 @@ class WindowsBackend(Backend):
         self.k32.GlobalFree.argtypes = [wintypes.HGLOBAL]
         self.k32.GlobalFree.restype = wintypes.HGLOBAL
 
-    def _open(self, owner=None, tries=10):
+    def _open(self, owner: Optional[int] = None, tries: int = 10) -> bool:
         for _ in range(tries):
             if self.u32.OpenClipboard(owner):
                 return True
@@ -115,7 +115,7 @@ class WindowsBackend(Backend):
             self.u32.CloseClipboard()
 
     @contextlib.contextmanager
-    def _owner(self):
+    def _owner(self) -> Iterator[Optional[int]]:
         """A window to own the clipboard while we write: as documented, SetClipboardData
         fails if EmptyClipboard was called without one. (If we can't have one, try
         anyway.) It must not outlive the write: other programs that empty the
@@ -168,7 +168,7 @@ class _CommandBackend(Backend):
     list_cmd: list[str] = []   # shows the available formats, if paste_cmd may fail for
                                # lack of text
 
-    def _run(self, cmd: list[str], **kw) -> subprocess.CompletedProcess[bytes]:
+    def _run(self, cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
         try:
             return subprocess.run(cmd, check=False, timeout=HELPER_TIMEOUT, **kw)
         except FileNotFoundError:
@@ -239,7 +239,7 @@ class MacBackend(_CommandBackend):
     RECHECK = 0.5  # seconds after which token() changes in any case
     NO_TEXT = 0.1  # seconds without text until we believe it
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._empty_since: Optional[float] = None
         self._counter: Optional[Callable[[], Optional[int]]] = None
         with contextlib.suppress(OSError, AttributeError):
@@ -314,14 +314,14 @@ def get_backend() -> Backend:
 
 
 class ClipboardTransport(Transport):
-    def __init__(self, backend: Optional[Backend] = None):
+    def __init__(self, backend: Optional[Backend] = None) -> None:
         self.backend = backend or get_backend()
 
-    def read(self):
+    def read(self) -> Optional[str]:
         return self.backend.read()
 
-    def write(self, text):
+    def write(self, text: str) -> None:
         self.backend.write(text)
 
-    def token(self):
+    def token(self) -> Optional[int]:
         return self.backend.token()
