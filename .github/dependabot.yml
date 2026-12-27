@@ -1,0 +1,12 @@
+# The workflows name the exact commits of the actions they use. This proposes newer ones.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7  # a bad release is usually found by then
+    groups:
+      actions:
+        patterns: ["*"]

@@ -43,6 +43,7 @@ Most of this code is written by coding agents, so what can be checked by a machi
 | `mypy` | wrong types, for Linux and Windows, and functions without annotations | `check.py`, CI |
 | tests | wrong behaviour, forbidden imports, new `# noqa` and the like | `check.py`, CI on three systems |
 | `coverage` | code that no test runs: at least 94% of lines and branches, on Linux | `check.py`, CI |
+| `zizmor` | GitHub workflows that could be abused | `check.py`, CI |
 | `mutmut` | changed code that the tests run but don't check | `mutate.py`, CI |
 
 ```bash
@@ -64,6 +65,9 @@ Lines where only comments or annotations changed don't count. Text in quotes, co
 functions, and functions with a decorator such as `@property` are left out. It takes about a minute for
 a small change, and a bit over two for 165 errors in the engine and `cli`, on 16 processors. Changes
 to much of `cli` take longer, up to seven: its tests wait for real processes.
+
+Workflows name the exact commit of each action they use, as a tag can be moved to other code.
+Dependabot proposes newer ones monthly.
 
 ## Benchmarks
 
