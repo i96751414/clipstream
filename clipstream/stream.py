@@ -361,7 +361,7 @@ class Connection:
                 if p.rst_reason is None:
                     self._wake.wait(pause)
                 self._wake.clear()
-        except Exception as e:  # surfaced to callers
+        except Exception as e:  # noqa: BLE001 - surfaced to callers
             with self._cond:
                 p.fail(f"{type(e).__name__}: {e}", tell_peer=False)
         finally:

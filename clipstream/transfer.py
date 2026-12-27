@@ -165,7 +165,7 @@ class _TarFile(tarfile.TarFile):
 
     def finish(self):
         """After the last entry: read up to the end of the stream."""
-        rest = self.fileobj.read(MAX_PADDING + 1)  # type: ignore[union-attr]
+        rest = self.fileobj.read(MAX_PADDING + 1)
         if len(rest) > MAX_PADDING or any(rest):
             raise tarfile.ReadError("damaged archive: there is more after the end")
 
@@ -354,7 +354,7 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
             with _TarFile.open(  # type: ignore[call-overload]
                     fileobj=reader, mode="r|") as tar:
                 tar.limit_folders = limit_folders
-                tar.extractall(dest, filter=safe)
+                tar.extractall(dest, filter=safe)  # noqa: S202 - `safe` checks each entry
                 tar.finish()  # raises if the sender didn't finish without an error
         except (ValueError, OverflowError, RecursionError) as e:
             # From tarfile, or from Python for a name or a time that can't be.

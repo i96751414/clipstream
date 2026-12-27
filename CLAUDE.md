@@ -12,8 +12,9 @@ features.
 ```bash
 python3 tests/run_all.py                         # everything, ~25 s
 python3 tests/test_protocol.py                   # one file
+python3 tools/check.py                           # lint, types, tests, coverage, ~25 s
+.venv/bin/python tools/mutate.py                 # do the tests check what I changed?
 python3 benchmarks/run.py --against origin/main  # speed against a commit
-.venv/bin/ruff check . && .venv/bin/mypy         # setup: docs/development.md
 ```
 
 Tests use a small runner in `tests/_util.py`, not pytest: a `test_*.py` file ends with
@@ -100,9 +101,24 @@ operation. So, in this order:
 Never claim or assume a speedup: use the `perf-check` skill, and quote its numbers.
 Do not make code harder to read for a gain the benchmark cannot show.
 
+## Gates
+
+What each one catches, and how to set them up, is in `docs/development.md`. A hook runs
+`tools/check.py` when you stop, if code has changed since it last ran.
+
+- When a gate fails, fix the cause. Never weaken a test, a limit, a rule or a hook to get
+  past one; if it is wrong, stop and tell the user.
+- Limits and lists of exceptions only ever get stricter: coverage, complexity, modules
+  without annotations, `ALLOWED` in `tests/test_suppressions.py`.
+- For each mutant that `mutate.py` shows as not caught, decide: a missing check, code that
+  isn't needed, or a change that makes no difference. Write a test for the first, remove
+  the second, and tell the user about the third. Don't test how the code is written just to
+  catch one.
+
 ## Definition of done
 
-- `run_all.py`, `ruff check` and `mypy` pass. A bug fix comes with a test that failed before.
+- `tools/check.py` passes, and so does `tools/mutate.py` if anything in `clipstream/` but
+  `cli` and `bootstrap` changed. A bug fix comes with a test that failed before.
 - Changes to anything but `cli`: benchmarked, no regression.
 - `README.md` and `docs/` updated if behaviour, flags, limits or quoted figures changed.
   Speed figures are in both the README and `docs/performance.md`.

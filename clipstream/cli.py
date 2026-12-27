@@ -40,8 +40,9 @@ STOP_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP")
 
 
 def _password(args) -> bytes | None:
-    if args.password is not None:
-        return args.password.encode("utf-8")
+    given: str | None = args.password
+    if given is not None:
+        return given.encode("utf-8")
     if args.ask_password:
         with warnings.catch_warnings():
             if args.cmd == "pipe" or sys.stdin is None:
@@ -60,8 +61,8 @@ def _password(args) -> bytes | None:
 
 def _has_password(args) -> bool:
     if args.password is not None:
-        return args.password != ""
-    return args.ask_password or bool(os.environ.get("CLIPSTREAM_PASSWORD"))
+        return bool(args.password != "")
+    return bool(args.ask_password or os.environ.get("CLIPSTREAM_PASSWORD"))
 
 
 def _make_conn(args, backend: Backend, active: bool) -> Connection:

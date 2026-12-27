@@ -41,7 +41,7 @@ def pipe(conn: Connection, source: Source, sink: Sink, until_peer_ends: bool = F
                 with sending:
                     conn.send(data)
             conn.send_eof()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - raised by the caller
             failed.append(e)
             conn.abort(str(e) or type(e).__name__)
 
