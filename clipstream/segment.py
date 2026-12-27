@@ -34,7 +34,7 @@ class Source(Protocol):
 class Segment:
     __slots__ = ("seq", "flags", "payload", "raw_len", "first_tx", "first_at")
 
-    def __init__(self, seq: int, flags: int, payload: bytes, raw_len: int):
+    def __init__(self, seq: int, flags: int, payload: bytes, raw_len: int) -> None:
         self.seq = seq
         self.flags = flags
         self.payload = payload
@@ -46,7 +46,7 @@ class Segment:
 class SegmentPacker:
     """Fills segments of at most ``mtu`` payload bytes."""
 
-    def __init__(self, mtu: int, compress: bool = True):
+    def __init__(self, mtu: int, compress: bool = True) -> None:
         self.mtu = mtu
         self.compress = compress
         self.raw_max = max(mtu, min(MAX_RAW, mtu * RAW_FACTOR))

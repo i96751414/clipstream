@@ -56,7 +56,7 @@ class Protocol:
     def __init__(self, active: bool, send: SendBuffer, recv: ReceiveBuffer,
                  timer: RetransmitTimer, idle_timeout: Optional[float], linger: float,
                  io_timeout: float, rewrite_pause: float,
-                 service: str = "", expects: str = "", keep_copy: Optional[float] = 0):
+                 service: str = "", expects: str = "", keep_copy: Optional[float] = 0) -> None:
         self.role = ROLE_ACTIVE if active else ROLE_PASSIVE
         # high half: the active peer's nonce; low half: the passive peer's
         self.session = (secrets.randbelow(0xFFFFFFFF) + 1) << 32 if active else 0
@@ -131,13 +131,13 @@ class Protocol:
         return self._fin_after_eof or now - self._closed_at > self.linger_time()
 
     # -- events ---------------------------------------------------------------
-    def fail(self, msg: str, tell_peer: bool = True):
+    def fail(self, msg: str, tell_peer: bool = True) -> None:
         if self.error is None:
             self.error = msg
             if tell_peer:
                 self.rst_reason = msg
 
-    def data_queued(self, now: float):
+    def data_queued(self, now: float) -> None:
         """The app has something, or more, to send."""
         self.send.data_added(now)
         if not self.send.filling:  # else the app only makes up for what is being taken
@@ -151,13 +151,13 @@ class Protocol:
         self._owe_now = True  # window update
         return True
 
-    def abort(self, reason: str):
+    def abort(self, reason: str) -> None:
         """Drop the connection because our side says so."""
         if self.state != State.CLOSED and self.error is None:
             self.error = f"connection aborted: {reason}"
             self.rst_reason = reason
 
-    def shut_down(self):
+    def shut_down(self) -> None:
         """Tell the peer we're leaving, unless everything is done already."""
         if self.state != State.CLOSED and self.rst_reason is None:
             self.rst_reason = "peer shut down"
@@ -191,7 +191,7 @@ class Protocol:
         """How long the peer has been silent although it should have said something."""
         return now - max(self._last_heard, self._yielded_at)
 
-    def frame_written(self, f: Frame, ok: bool, now: float):
+    def frame_written(self, f: Frame, ok: bool, now: float) -> None:
         if f.flags & F_RST:  # a refusal
             if ok:
                 self._refusal = None
@@ -211,7 +211,7 @@ class Protocol:
         return (bool(f.flags & F_DATA) and f.seq == self.recv.next_seq
                 and f.session == self.session)
 
-    def on_frame(self, f: Frame, data: Optional[bytes], now: float):
+    def on_frame(self, f: Frame, data: Optional[bytes], now: float) -> None:
         """Handle a frame from the peer; ``data`` is its unpacked segment if
         `wants_data`."""
         if self.error is not None:
@@ -231,7 +231,7 @@ class Protocol:
             self._on_peer_frame(f, data, now)
         # else: another connection, or an old frame resurfacing
 
-    def _on_syn(self, f: Frame, same_peer: bool, now: float):
+    def _on_syn(self, f: Frame, same_peer: bool, now: float) -> None:
         # A stale SYN can sit on the clipboard long after its author gave up. So
         # until the peer proves it is alive by answering our SYN-ACK, any newer
         # SYN replaces the session, and nothing but a SYN can start one.
@@ -261,7 +261,7 @@ class Protocol:
                 self._owe_now = True
                 self.timer.reset_backoff()
 
-    def _agree(self, f: Frame):
+    def _agree(self, f: Frame) -> None:
         """Do what the peer that sent this SYN or SYN-ACK does too."""
         value = unpack_options(f.payload).get(OPT_YIELD, b"")
         theirs = _SECONDS.unpack(value)[0] if len(value) == _SECONDS.size else 0.0
@@ -277,7 +277,7 @@ class Protocol:
                        for c in theirs[:MAX_SERVICE].decode("utf-8", "replace"))
         return f"expected '{self._expects}' on the other side, but found '{name}'"
 
-    def _on_refused(self, f: Frame):
+    def _on_refused(self, f: Frame) -> None:
         if self.role == ROLE_PASSIVE and f.session != self.session:
             self.state, self.session = State.LISTEN, 0  # it gave up waiting for us
             self._owe_now = False
@@ -294,7 +294,7 @@ class Protocol:
         return (f"; a frame with {len(cur.payload) // 1024} KiB of data, more than any before,"
                 " never arrived: if the link has a limit for texts, use a smaller mtu")
 
-    def _on_syn_ack(self, f: Frame, now: float):
+    def _on_syn_ack(self, f: Frame, now: float) -> None:
         self.session = f.session
         if why := self._misfit(f):
             self.fail(why)
@@ -306,7 +306,7 @@ class Protocol:
         self._ack_delay.connected(now)
         self.timer.frame_answered(f.echo, now)
 
-    def _on_peer_frame(self, f: Frame, data: Optional[bytes], now: float):
+    def _on_peer_frame(self, f: Frame, data: Optional[bytes], now: float) -> None:
         """A new frame of this connection, after the peer's handshake."""
         self._heard(f, now)
         if f.flags & F_RST:
@@ -343,7 +343,7 @@ class Protocol:
         if self.state != State.CLOSED and self.recv.eof and self.send.fin_acked:
             self._set_closed(now)
 
-    def _on_duplicate(self, now: float):
+    def _on_duplicate(self, now: float) -> None:
         # Our ACK was lost, or is still on its way if we wrote it less than a
         # round trip ago; then only repeat it if needed.
         if self.state != State.CLOSED and self.timer.answer_pending(now):
@@ -354,7 +354,7 @@ class Protocol:
             self._repeat_gap = max(self._repeat_gap, now - self._closed_at)
             self._closed_at = now  # peer still closing: keep lingering
 
-    def _on_rst(self, f: Frame, now: float):
+    def _on_rst(self, f: Frame, now: float) -> None:
         if self.state == State.CLOSED:
             return
         if self.recv.eof and not self.send.has_undelivered:
@@ -363,7 +363,7 @@ class Protocol:
         else:
             self.fail(self._rst_text(f) + self._size_hint(now), tell_peer=False)
 
-    def _heard(self, f: Frame, now: float):
+    def _heard(self, f: Frame, now: float) -> None:
         self._peer_tx = f.tx
         self._last_heard = now
         self._rival, self._probed_at = False, None
@@ -372,7 +372,7 @@ class Protocol:
         self._rewrites.peer_heard()
         self.timer.reset_backoff()
 
-    def _set_closed(self, now: float):
+    def _set_closed(self, now: float) -> None:
         self.state = State.CLOSED
         self._closed_at = now
 
@@ -405,7 +405,7 @@ class Protocol:
             return False  # it can still grow
         return self.send.segment_due(ahead, now, hurry=self._owe_now)
 
-    def add_segment(self, used: int, payload: bytes, flags: int):
+    def add_segment(self, used: int, payload: bytes, flags: int) -> None:
         # If the peer's stream has ended, it soon stops listening. Until then our FIN may
         # have to be repeated, and a big frame could just be taking long to arrive.
         fin_apart = self.recv.eof and len(payload) > SMALL

@@ -13,7 +13,7 @@ class RetransmitTimer:
     """``base``: timeout until a round trip has been measured; ``cap``: upper
     bound for the backed-off timeout; ``poll``: clipboard poll interval."""
 
-    def __init__(self, base: float, cap: float, poll: float):
+    def __init__(self, base: float, cap: float, poll: float) -> None:
         self._base = base
         self._min = min(base, 0.1)
         self._cap = cap
@@ -40,13 +40,13 @@ class RetransmitTimer:
     def expired(self, now: float) -> bool:
         return now >= self._deadline
 
-    def back_off(self):
+    def back_off(self) -> None:
         self._backoff *= 2
 
-    def reset_backoff(self):
+    def reset_backoff(self) -> None:
         self._backoff = 1.0
 
-    def frame_sent(self, tx: int, now: float, prompt: bool = False):
+    def frame_sent(self, tx: int, now: float, prompt: bool = False) -> None:
         """Frame number ``tx`` has been written: restart the timer. ``prompt`` if the
         peer will not wait for long: then leave no margin for unsteady round trips."""
         self.wrote_at = now
@@ -63,7 +63,7 @@ class RetransmitTimer:
         # Jitter, so two waiting peers don't keep colliding.
         self._deadline = now + wait * random.uniform(1.0, 1.3)
 
-    def frame_answered(self, tx: int, now: float):
+    def frame_answered(self, tx: int, now: float) -> None:
         """The peer just answered our frame number ``tx``."""
         if tx not in self._sent_at:
             return

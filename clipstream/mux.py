@@ -28,7 +28,9 @@ import collections
 import struct
 import threading
 import time
-from typing import Optional
+from collections.abc import Callable
+from types import TracebackType
+from typing import Optional, Self
 
 from .stream import Connection, ConnectionError, ConnectionTimeout
 
@@ -60,7 +62,7 @@ class StreamError(ConnectionError):
     """The stream was refused or reset, or the connection under it was lost. ``code`` is
     what the peer gave to `Stream.reset`, else 0."""
 
-    def __init__(self, reason: str, code: int = 0):
+    def __init__(self, reason: str, code: int = 0) -> None:
         super().__init__(reason)
         self.code = code
 
@@ -69,7 +71,7 @@ class Stream:
     """One stream of a :class:`Mux`. ``target`` is what it was opened for. Methods may be
     called from any thread, and raise `StreamError` once the stream has failed."""
 
-    def __init__(self, mux: Mux, ours: bool, number: int, target: bytes):
+    def __init__(self, mux: Mux, ours: bool, number: int, target: bytes) -> None:
         self.target = target
         self._mux = mux
         self._key = (ours, number)
@@ -95,7 +97,7 @@ class Stream:
         self._moved = 0.0            # when some was sent, or added to nothing
 
     # -- for the side that accepts --------------------------------------------
-    def confirm(self):
+    def confirm(self) -> None:
         """Tell the peer that the stream is open. Do it before sending anything. No error
         if the peer is gone but had ended the stream before: it can still be read."""
         with self._cond:
@@ -105,7 +107,7 @@ class Stream:
                 self._mux._urgent_chunk(self, OPENED)
 
     # -- for the side that opens ----------------------------------------------
-    def wait_opened(self, timeout: Optional[float] = None):
+    def wait_opened(self, timeout: Optional[float] = None) -> None:
         """Wait until the peer has accepted the stream. Not needed for sending."""
         with self._cond:
             if not _wait(self._cond, lambda: self._opened or self._error, timeout):
@@ -124,7 +126,7 @@ class Stream:
         return self._error is not None
 
     # -- for both -------------------------------------------------------------
-    def send(self, data: bytes, timeout: Optional[float] = None):
+    def send(self, data: bytes, timeout: Optional[float] = None) -> None:
         """Queue ``data``, blocking while the peer doesn't keep up. For a timeout see
         `Connection.send`."""
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -148,7 +150,7 @@ class Stream:
                 self._crowded = self._crowded or len(self._unsent) >= self._capacity
                 self._mux._schedule(self)
 
-    def send_eof(self):
+    def send_eof(self) -> None:
         """End our side of the stream, without waiting. Receiving still works."""
         with self._cond:
             self._check()
@@ -186,7 +188,7 @@ class Stream:
         with self._cond:
             return time.monotonic() if self._has_work else self._moved
 
-    def wait_ended(self):
+    def wait_ended(self) -> None:
         """Wait until both sides have ended the stream. That doesn't prove that the peer's
         app has read all of it; only an answer from it does."""
         with self._cond:
@@ -194,7 +196,7 @@ class Stream:
             if not self._finished:
                 self._check()
 
-    def reset(self, reason: str, code: int = 0, patience: Optional[float] = None):
+    def reset(self, reason: str, code: int = 0, patience: Optional[float] = None) -> None:
         """Drop the stream, with what hasn't been read, and tell the peer why, unless it is
         over already. Also to refuse it. ``code``: 0 to 255.
 
@@ -215,7 +217,7 @@ class Stream:
                 self._mux._release(self)
 
     # -- lock held ------------------------------------------------------------
-    def _wait_taken(self, patience: float):
+    def _wait_taken(self, patience: float) -> None:
         """Wait until what was sent, and the end if it was, is on its way, or the stream has
         failed, or the peer has made no room for more for ``patience`` seconds."""
         start = time.monotonic()
@@ -238,11 +240,11 @@ class Stream:
         """Bytes that may be sent now; at least 1 if there is work."""
         return min(len(self._unsent), self._credit) or int(self._has_work)
 
-    def _check(self):
+    def _check(self) -> None:
         if self._error is not None:
             raise StreamError(str(self._error), self._error.code)
 
-    def _fail(self, error: StreamError):
+    def _fail(self, error: StreamError) -> None:
         if self._error is None and not self._finished:
             self._error = error
             self._unsent.clear()
@@ -260,7 +262,7 @@ class Mux:
     Leaving a ``with`` block calls `close`, or aborts the connection after an exception.
     Closing ``conn`` itself is up to the caller."""
 
-    def __init__(self, conn: Connection):
+    def __init__(self, conn: Connection) -> None:
         self._conn = conn
         self._lock = threading.RLock()
         self._changed = threading.Condition(self._lock)  # state, or a stream to accept
@@ -289,7 +291,7 @@ class Mux:
         self._reader.start()
 
     # -- public API -----------------------------------------------------------
-    def wait_ready(self):
+    def wait_ready(self) -> None:
         """Wait until the peer has shown that it is a `Mux` too. Raises if it isn't. Not
         needed before opening streams."""
         with self._lock:
@@ -322,7 +324,7 @@ class Mux:
             self._check()
             return self._incoming.popleft() if self._incoming else None
 
-    def close(self):
+    def close(self) -> None:
         """End the connection's stream, once all that was sent on streams we ended is on
         its way. Raises if the peer has closed before that. Streams that either side hasn't
         ended yet are reset."""
@@ -339,30 +341,31 @@ class Mux:
             self._finish(None)
         self._conn.send_eof()
 
-    def abort(self, reason: str):
+    def abort(self, reason: str) -> None:
         """Drop everything, with the connection, and tell the peer why."""
         with self._lock:
             self._finish(ConnectionError(f"connection aborted: {reason}"))
         self._conn.abort(reason)
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(self, exc_type: Optional[type[BaseException]], exc: Optional[BaseException],
+                 tb: Optional[TracebackType]) -> None:
         if exc_type is None:
             self.close()
         else:
             self.abort(exc_type.__name__)
 
     # -- lock held ------------------------------------------------------------
-    def _check(self):
+    def _check(self) -> None:
         if self._error is not None:
             raise ConnectionError(str(self._error))
 
     def _count(self, ours: bool) -> int:
         return sum(key[0] == ours for key in self._streams)
 
-    def _finish(self, error: Optional[ConnectionError]):
+    def _finish(self, error: Optional[ConnectionError]) -> None:
         """The connection is over; ``error`` is None if properly so."""
         if self._over:
             return
@@ -381,10 +384,10 @@ class Mux:
         self._changed.notify_all()
         self._taken.notify_all()
 
-    def _count_waiting(self):
+    def _count_waiting(self) -> None:
         self._waiting = len(self._partial) + self._urgent_size + self._offered
 
-    def _offer(self, s: Stream):
+    def _offer(self, s: Stream) -> None:
         """Count what ``s`` could send now, and give it a turn if that is something."""
         self._offered += s._sendable - s._offered
         s._offered = s._sendable
@@ -392,7 +395,7 @@ class Mux:
             s._scheduled = True
             self._turns.append(s)
 
-    def _urgent_chunk(self, s: Stream, kind: int, payload: bytes = b""):
+    def _urgent_chunk(self, s: Stream, kind: int, payload: bytes = b"") -> None:
         if not self._over:
             chunk = _chunk(s, kind, payload)
             self._urgent.append(chunk)
@@ -400,14 +403,14 @@ class Mux:
             self._count_waiting()
             self._conn.data_waiting()
 
-    def _schedule(self, s: Stream):
+    def _schedule(self, s: Stream) -> None:
         """``s`` may have something, or more, to send."""
         self._offer(s)
         self._count_waiting()
         if s._offered:
             self._conn.data_waiting()
 
-    def _update_window(self, s: Stream):
+    def _update_window(self, s: Stream) -> None:
         """Let the peer send more once a good part of what it may send has been read."""
         if s._limit - s._window - len(s._unread) < s._limit // 4:
             return
@@ -418,7 +421,7 @@ class Mux:
         s._window += more
         self._urgent_chunk(s, WINDOW_UPDATE, struct.pack(">I", more))
 
-    def _forget(self, s: Stream):
+    def _forget(self, s: Stream) -> None:
         self._streams.pop(s._key, None)
         self._release(s)
         self._offer(s)
@@ -426,25 +429,25 @@ class Mux:
         self._extra_buffer -= s._capacity - MIN_BUFFER
         s._capacity = MIN_BUFFER
 
-    def _release(self, s: Stream):
+    def _release(self, s: Stream) -> None:
         """Let others have the larger window of ``s`` if it is over and nothing is left."""
         if s._key not in self._streams and not s._unread:
             self._extra -= s._limit - MIN_WINDOW
             s._limit = MIN_WINDOW
 
-    def _reset(self, s: Stream, reason: str, code: int):
+    def _reset(self, s: Stream, reason: str, code: int) -> None:
         payload = bytes([code]) + reason.encode("utf-8", "replace")[:MAX_REASON]
         self._urgent_chunk(s, RESET, payload)
         self._drop(s, StreamError(reason, code))
 
-    def _drop(self, s: Stream, error: StreamError):
+    def _drop(self, s: Stream, error: StreamError) -> None:
         s._fail(error)
         self._forget(s)
         if s in self._incoming:
             self._incoming.remove(s)
         self._taken.notify_all()  # `close` may have waited for it
 
-    def _drop_if_finished(self, s: Stream):
+    def _drop_if_finished(self, s: Stream) -> None:
         if s._finished:
             self._forget(s)
             s._cond.notify_all()
@@ -499,13 +502,13 @@ class Mux:
             self._drop_if_finished(s)
         return chunks
 
-    def _enlarge(self, s: Stream):
+    def _enlarge(self, s: Stream) -> None:
         if s._capacity < MAX_BUFFER and self._extra_buffer + s._capacity <= EXTRA_BUFFER:
             self._extra_buffer += s._capacity
             s._capacity *= 2
 
     # -- the thread -----------------------------------------------------------
-    def _read(self):
+    def _read(self) -> None:
         try:
             self._read_all()
         except Exception as e:  # noqa: BLE001 - surfaced to callers
@@ -515,7 +518,7 @@ class Mux:
                 self._finish(error)
             self._conn.abort(str(e))  # no-op if the connection caused it
 
-    def _read_all(self):
+    def _read_all(self) -> None:
         self._read_hello()
         buf = bytearray()
         while data := self._conn.recv(READ_SIZE):
@@ -539,7 +542,7 @@ class Mux:
             self._finish(None)
         self._conn.send_eof()
 
-    def _read_hello(self):
+    def _read_hello(self) -> None:
         got = b""
         deadline = time.monotonic() + HELLO_TIMEOUT
         while got != HELLO:
@@ -558,7 +561,7 @@ class Mux:
             self._changed.notify_all()
 
     # -- what the peer sent (lock held) ---------------------------------------
-    def _on_chunk(self, kind: int, number: int, payload: bytes):
+    def _on_chunk(self, kind: int, number: int, payload: bytes) -> None:
         ours = not kind & BY_SENDER
         kind &= ~BY_SENDER
         if kind == OPEN:
@@ -588,7 +591,7 @@ class Mux:
             raise ConnectionError("invalid data: unknown request")
         s._cond.notify_all()
 
-    def _on_open(self, ours: bool, number: int, target: bytes):
+    def _on_open(self, ours: bool, number: int, target: bytes) -> None:
         if ours or number != self._last[False] + 1 or len(target) > MAX_TARGET:
             raise ConnectionError("invalid data: bad request for a stream")
         while not _wait(self._taken, lambda: len(self._urgent) < MAX_URGENT or self._over,
@@ -617,7 +620,8 @@ def _printable(text: bytes) -> str:
                    for c in text[:MAX_REASON].decode("utf-8", "replace"))
 
 
-def _wait(cond: threading.Condition, pred, timeout: Optional[float]) -> bool:
+def _wait(cond: threading.Condition, pred: Callable[[], object],
+          timeout: Optional[float]) -> bool:
     end = None if timeout is None else time.monotonic() + timeout
     while not cond.wait_for(pred, MAX_WAIT if end is None else
                             max(0.0, min(end - time.monotonic(), MAX_WAIT))):

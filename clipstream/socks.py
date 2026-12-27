@@ -60,7 +60,7 @@ def read_request(sock: socket.socket) -> tuple[str, int]:
     return host, port
 
 
-def reply(sock: socket.socket, code: int):
+def reply(sock: socket.socket, code: int) -> None:
     # The address we are connected from is only known to the other side. Nobody needs it.
     sock.sendall(bytes([VERSION, code, 0, IPV4]) + bytes(6))
 

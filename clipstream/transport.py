@@ -50,34 +50,34 @@ class Transport:
 # semantics, modelling a real clipboard.
 # --------------------------------------------------------------------------
 class SharedSlot:
-    def __init__(self):
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._text = None
+        self._text: Optional[str] = None
         self._token = 0
 
-    def read(self):
+    def read(self) -> Optional[str]:
         with self._lock:
             return self._text
 
-    def write(self, text):
+    def write(self, text: str) -> None:
         with self._lock:
             self._text = text
             self._token += 1
 
-    def token(self):
+    def token(self) -> int:
         with self._lock:
             return self._token
 
 
 class InMemoryTransport(Transport):
-    def __init__(self, slot: SharedSlot):
+    def __init__(self, slot: SharedSlot) -> None:
         self.slot = slot
 
-    def read(self):
+    def read(self) -> Optional[str]:
         return self.slot.read()
 
-    def write(self, text):
+    def write(self, text: str) -> None:
         self.slot.write(text)
 
-    def token(self):
+    def token(self) -> int:
         return self.slot.token()

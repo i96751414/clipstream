@@ -40,7 +40,7 @@ Most of this code is written by coding agents, so what can be checked by a machi
 | gate | catches | runs |
 |---|---|---|
 | `ruff` | likely bugs, security problems, `except` clauses that are too broad, leftovers, functions that are too complex | on each edit by Claude, `check.py`, CI |
-| `mypy` | wrong types, for Linux and Windows. Only modules that aren't listed in `pyproject.toml` must be fully annotated | `check.py`, CI |
+| `mypy` | wrong types, for Linux and Windows, and functions without annotations | `check.py`, CI |
 | tests | wrong behaviour, forbidden imports, new `# noqa` and the like | `check.py`, CI on three systems |
 | `coverage` | code that no test runs: at least 94% of lines and branches, on Linux | `check.py`, CI |
 | `mutmut` | changed code that the tests run but don't check | `mutate.py`, CI |

@@ -68,16 +68,6 @@ warn_redundant_casts = true
 warn_return_any = true
 warn_unused_ignores = true
 
-# Modules with functions still to be annotated. Only ever remove entries.
-[[tool.mypy.overrides]]
-module = [
-    "clipstream.buffers", "clipstream.cli", "clipstream.clipboard", "clipstream.console",
-    "clipstream.forward", "clipstream.frame", "clipstream.link", "clipstream.mux",
-    "clipstream.pacing", "clipstream.pipe", "clipstream.protocol", "clipstream.socks",
-    "clipstream.stream", "clipstream.timer", "clipstream.transfer", "clipstream.transport",
-]
-disallow_untyped_defs = false
-
 [[tool.mypy.overrides]]
 module = "clipstream.clipboard"
 warn_unused_ignores = false  # some are only needed on Windows, or only elsewhere

@@ -36,7 +36,7 @@ import base64
 import re
 import struct
 import zlib
-from typing import Optional
+from typing import Optional, Protocol
 
 MAGIC = b"CST3"
 VERSION = 3
@@ -90,11 +90,19 @@ def unpack_options(payload: bytes) -> dict[int, bytes]:
     return options
 
 
+class FrameCipher(Protocol):
+    """What we need of `secure.Cipher`."""
+
+    def encrypt(self, blob: bytes) -> bytes: ...
+
+    def decrypt(self, data: bytes) -> Optional[bytes]: ...
+
+
 class Frame:
     __slots__ = ("flags", "src", "session", "seq", "ack", "tx", "echo", "payload")
 
-    def __init__(self, flags=0, src=0, session=0, seq=0, ack=0, payload=b"",
-                 tx=0, echo=0):
+    def __init__(self, flags: int = 0, src: int = 0, session: int = 0, seq: int = 0,
+                 ack: int = 0, payload: bytes = b"", tx: int = 0, echo: int = 0) -> None:
         self.flags = flags
         self.src = src
         self.session = session
@@ -105,7 +113,7 @@ class Frame:
         self.payload = payload
 
     # -- encoding -----------------------------------------------------------
-    def pack(self, cipher=None) -> str:
+    def pack(self, cipher: Optional[FrameCipher] = None) -> str:
         body = _HEADER.pack(
             MAGIC, VERSION, self.flags, self.src, self.session,
             self.seq, self.ack, self.tx, self.echo, len(self.payload),
@@ -116,7 +124,7 @@ class Frame:
         return TAG + base64.b64encode(blob).decode("ascii")
 
     @classmethod
-    def unpack(cls, text: str, cipher=None) -> Optional[Frame]:
+    def unpack(cls, text: str, cipher: Optional[FrameCipher] = None) -> Optional[Frame]:
         if not text or not text.startswith(TAG):
             return None
         try:
@@ -124,9 +132,10 @@ class Frame:
         except ValueError:
             return None
         if cipher is not None:
-            blob = cipher.decrypt(blob)
-            if blob is None:
+            plain = cipher.decrypt(blob)
+            if plain is None:
                 return None
+            blob = plain
         if len(blob) < _HEADER.size + _CRC.size:
             return None
         body, crc = blob[:-_CRC.size], blob[-_CRC.size:]
@@ -141,7 +150,7 @@ class Frame:
             return None
         return cls(flags, src, session, seq, ack, payload, tx, echo)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         bits = [n for n, b in (
             ("SYN", F_SYN), ("ACK", F_ACK), ("FIN", F_FIN), ("RST", F_RST),
             ("DATA", F_DATA), ("ZLIB", F_ZLIB), ("PING", F_PING),

@@ -34,7 +34,7 @@ def _xor(a: bytes, b: bytes) -> bytes:
 
 
 class Cipher:
-    def __init__(self, password: bytes):
+    def __init__(self, password: bytes) -> None:
         if isinstance(password, str):
             password = password.encode("utf-8")
         key = hashlib.pbkdf2_hmac("sha256", password, _SALT, _ITERS, dklen=64)

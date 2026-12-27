@@ -18,13 +18,16 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, TypeVar
 
 from . import socks
 from .mux import MAX_STREAMS, Mux, Stream, StreamError
 from .stream import Connection, ConnectionError
 
 log = logging.getLogger("clipstream")
+
+A = TypeVar("A")
+R = TypeVar("R")
 
 LOCAL = "127.0.0.1"
 CONNECT_TIMEOUT = 15.0       # for each address of a target
@@ -44,7 +47,7 @@ class Target(NamedTuple):
     host: str
     port: int
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"[{self.host}]:{self.port}" if ":" in self.host else f"{self.host}:{self.port}"
 
     @classmethod
@@ -60,7 +63,7 @@ class AllowList:
 
     They are compared with the target as it was requested, not with its address."""
 
-    def __init__(self, patterns: Iterable[str] = (), everything: bool = False):
+    def __init__(self, patterns: Iterable[str] = (), everything: bool = False) -> None:
         self._patterns = [self._parse(p) for p in patterns]
         self.everything = everything or ("*", None) in self._patterns
 
@@ -130,7 +133,7 @@ class Door:
     them, requests could pile up while we wait for the peer, and be carried out much later,
     when nobody expects that any more."""
 
-    def __init__(self, port: int, target: Optional[Target] = None):
+    def __init__(self, port: int, target: Optional[Target] = None) -> None:
         self.target = target
         self.sock = socket.socket()
         try:
@@ -142,18 +145,18 @@ class Door:
             raise OSError(f"can't listen on port {port}: {_why(e)}") from None
         self.port = self.sock.getsockname()[1]
 
-    def open(self):
+    def open(self) -> None:
         try:
             self.sock.listen(MAX_STREAMS)
         except OSError as e:
             raise OSError(f"can't listen on port {self.port}: {_why(e)}") from None
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{LOCAL}:{self.port} -> {self.target or 'any target (SOCKS5)'}"
 
 
 def forward(conn: Connection, doors: Sequence[Door], allowed: AllowList,
-            on_ready: Callable[[], None] = lambda: None):
+            on_ready: Callable[[], None] = lambda: None) -> None:
     """Serve ``doors``, and connect the peer to the targets that are ``allowed``. Calls
     ``on_ready`` once the peer has shown that it does the same.
 
@@ -175,14 +178,14 @@ def forward(conn: Connection, doors: Sequence[Door], allowed: AllowList,
         raise
 
 
-def _start(fn, *args):
+def _start(fn: Callable[..., None], *args: object) -> None:
     # Daemons, as nothing can interrupt some of what they wait for.
     threading.Thread(target=fn, args=args, name="clipstream-forward", daemon=True).start()
 
 
 # -- for our programs ----------------------------------------------------------
-def _serve_door(mux: Mux, door: Door, slots: threading.BoundedSemaphore):
-    def serve_program(sock: socket.socket):
+def _serve_door(mux: Mux, door: Door, slots: threading.BoundedSemaphore) -> None:
+    def serve_program(sock: socket.socket) -> None:
         try:
             with sock:
                 _serve_program(mux, door, sock)
@@ -211,7 +214,7 @@ def _serve_door(mux: Mux, door: Door, slots: threading.BoundedSemaphore):
             slots.release()
 
 
-def _serve_program(mux: Mux, door: Door, sock: socket.socket):
+def _serve_program(mux: Mux, door: Door, sock: socket.socket) -> None:
     if door.target is not None:
         target, stream = door.target, mux.open(str(door.target).encode())
     else:
@@ -249,10 +252,10 @@ def _serve_program(mux: Mux, door: Door, sock: socket.socket):
 
 
 # -- for the peer --------------------------------------------------------------
-def _serve_peer(mux: Mux, allowed: AllowList):
+def _serve_peer(mux: Mux, allowed: AllowList) -> None:
     slots = threading.BoundedSemaphore(MAX_STREAMS)
 
-    def serve_stream(stream: Stream, target: Target):
+    def serve_stream(stream: Stream, target: Target) -> None:
         try:
             _serve_stream(stream, target)
         finally:
@@ -283,7 +286,7 @@ def _serve_peer(mux: Mux, allowed: AllowList):
             slots.release()
 
 
-def _serve_stream(stream: Stream, target: Target):
+def _serve_stream(stream: Stream, target: Target) -> None:
     try:
         sock = socket.create_connection(target, CONNECT_TIMEOUT)
     except (OSError, ValueError) as e:  # ValueError: not a possible host name
@@ -316,13 +319,13 @@ def _code(e: Exception) -> int:
 
 
 # -- between the two -----------------------------------------------------------
-def _relay(sock: socket.socket, stream: Stream):
+def _relay(sock: socket.socket, stream: Stream) -> None:
     """Pass on data both ways until both have ended. Raises if either end fails; closing
     ``sock`` then resets its connection, so that nobody mistakes a part for the whole."""
     sending = threading.Lock()
     broken = False  # sending has failed
 
-    def send(data):
+    def send(data: memoryview) -> int:
         nonlocal broken
         with sending:
             try:
@@ -331,7 +334,7 @@ def _relay(sock: socket.socket, stream: Stream):
                 broken = not _is_ours(e)
                 raise
 
-    def upload():
+    def upload() -> None:
         try:
             while data := _when_ready(stream, sock.recv, CHUNK):
                 stream.send(data)
@@ -388,7 +391,8 @@ class _Stalled(StreamError):
     """The stream has failed, and the socket hasn't been ready for a while."""
 
 
-def _when_ready(stream: Stream, operation, arg, patience: float = 0.0):
+def _when_ready(stream: Stream, operation: Callable[[A], R], arg: A,
+                patience: float = 0.0) -> R:
     """Do a socket operation that may block for long. Nothing interrupts one on every
     platform, so look every now and then whether ``stream`` has failed, and then give up
     after ``patience``."""
@@ -406,7 +410,7 @@ def _when_ready(stream: Stream, operation, arg, patience: float = 0.0):
                     raise _Stalled("the other side is gone") from None
 
 
-def _wait_until_taken(sock: socket.socket):
+def _wait_until_taken(sock: socket.socket) -> None:
     """Wait until the system at the other end has all that we sent. A reset drops the rest,
     and that end only takes so much before its program reads it. Not for ever, if it doesn't."""
     least, give_up = None, 0.0
@@ -439,7 +443,7 @@ def _is_ours(e: OSError) -> bool:
     return isinstance(e, TimeoutError) and e.errno is None
 
 
-def _reset_on_close(sock: socket.socket, on: bool):
+def _reset_on_close(sock: socket.socket, on: bool) -> None:
     if sys.platform == "darwin" and on:
         # Else this can't be turned off once both directions have ended.
         sock.setsockopt(socket.SOL_SOCKET, SO_NP_EXTENSIONS,
@@ -448,7 +452,7 @@ def _reset_on_close(sock: socket.socket, on: bool):
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(kind, on, 0))
 
 
-def _hang_up(sock: socket.socket):
+def _hang_up(sock: socket.socket) -> None:
     """Close normally, after a refusal. If we left anything unread, that would be a reset,
     which could overtake our answer."""
     give_up = time.monotonic() + HANG_UP_TIMEOUT
