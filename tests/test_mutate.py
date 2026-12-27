@@ -1,0 +1,58 @@
+"""What tools/mutate.py takes for changed code: all that it leaves out goes unchecked."""
+import os
+import sys
+
+from _util import main
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "tools"))
+from mutate import changed_statements
+
+OLD = """\
+def wait(self, pred, timeout=5.0, *rest):
+    # until then
+    self.left = None
+    if pred():
+        return timeout
+    return self.left
+"""
+
+
+def _changed(*replacements):
+    new = OLD
+    for old, text in replacements:
+        assert old in new
+        new = new.replace(old, text)
+    return changed_statements(OLD, new)
+
+
+def test_annotations_comments_and_line_breaks_are_no_change():
+    assert not _changed()
+    assert not _changed(
+        ("(self, pred, timeout=5.0, *rest):",
+         "(self, pred: Callable[[], object],\n"
+         "         timeout: Optional[float] = 5.0, *rest: int) -> dict[str, int]:"),
+        ("# until then", "# until it is\n    # true"),
+        ("self.left = None", "self.left: Optional[int] = None  # seconds"))
+
+
+def test_changed_code_is_found_next_to_annotations():
+    # The default, on the second line of three
+    assert _changed(("(self, pred, timeout=5.0, *rest):",
+                     "(self, pred: object,\n         timeout: float = 6.0,\n"
+                     "         *rest: int) -> int:")) == {1, 2, 3}
+    assert _changed(("self.left = None", "self.left: int = 0")) == {3}
+    assert _changed(("if pred():", "if not pred():  # why")) == {4}
+    assert _changed(("pred, timeout=5.0", "timeout=5.0, pred=None")) == {1}
+
+
+def test_new_and_moved_code_is_found():
+    assert _changed(("    if pred():", "    self.n += 1\n    if pred():")) == {4}
+    assert _changed(("    return self.left", "        return self.left")) == {6}
+    assert _changed(("        return timeout\n    return self.left",
+                     "        return self.left\n    return timeout")) >= {5, 6}
+    assert changed_statements("", OLD) == {1, 3, 4, 5, 6}
+
+
+if __name__ == "__main__":
+    main(globals())
