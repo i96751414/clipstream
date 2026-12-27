@@ -464,7 +464,9 @@ def test_idle_connection_with_a_clipboard_each():
 
 
 def test_abort_reaches_peer_with_reason():
-    a, b = pair()
+    # Small frames that aren't compressed: `b` tells only for `RST_LINGER`, and a slow machine
+    # may need longer to pack 4 MB of zeros. Then that frame replaces what `b` has said.
+    a, b = pair(compress=False, mtu=1000)
     threading.Timer(0.05, b.abort, ("disk\x1b full",)).start()
     e = raises(ConnectionError, lambda: [a.send(bytes(100_000)) for _ in range(10**6)])
     assert "disk? full" in str(e)
