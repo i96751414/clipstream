@@ -53,12 +53,17 @@ python tools/check.py              # all but the last, ~25 s
 Claude Code runs `check.py` by itself before it finishes, if code has changed: see
 [`.claude/hooks/check.py`](../.claude/hooks/check.py). Its output goes back to the agent.
 
-`mutate.py` puts small errors into the changed code, such as `<` for `<=`, and runs the tests of that
-module against each, the fastest first. At least 80% have to make a test fail; some errors make no
-difference. It lists the others. Lines where only comments or annotations changed don't count. It
-takes about a minute for a small change, and a bit over two for 125 errors in the engine, on 16
-processors. It leaves out `cli` and `bootstrap`, constants outside functions, and functions with a
-decorator such as `@property`.
+`mutate.py` answers one question: would the tests notice if the changed code were wrong? It takes the
+code that differs from the base commit and puts one small error at a time into it, such as `<` for `<=`,
+each in its own copy of the project. Then it runs the tests of that module against the copy, the
+fastest first. An error is caught if a test fails or takes far longer than normal. At least 80% have to
+be caught; some errors make no difference. It lists the others: each is a change to the code that no
+test objects to.
+
+Lines where only comments or annotations changed don't count. Text in quotes, constants outside
+functions, and functions with a decorator such as `@property` are left out. It takes about a minute for
+a small change, and a bit over two for 165 errors in the engine and `cli`, on 16 processors. Changes
+to much of `cli` take longer, up to seven: its tests wait for real processes.
 
 ## Benchmarks
 
