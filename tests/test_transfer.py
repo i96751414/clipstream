@@ -485,6 +485,10 @@ def test_damaged_archive_is_no_success():
         got, _, failed = _receive(one, *rest)
         assert isinstance(got, tarfile.ReadError), (got, [len(r) for r in rest])
         assert failed is None or "archive" in str(failed), failed
+    # Nothing else shows that an empty file is missing, if it is the last
+    lost = b"X" + _member("lost", b"")[1:]
+    got, _, _ = _receive(one, lost, END)
+    assert isinstance(got, tarfile.ReadError) and "damaged" in str(got), got
 
 
 class _Script:

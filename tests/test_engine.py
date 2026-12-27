@@ -3,16 +3,18 @@ import random
 import struct
 import threading
 import time
+import zlib
 
 from _util import FAST, Slot, main
 
 from clipstream.buffers import ReceiveBuffer, SendBuffer, SendQueue
 from clipstream.frame import (
-    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame, OPT_SERVICE, OPT_YIELD,
-    ROLE_ACTIVE, pack_options,
+    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, F_ZLIB, Frame, OPT_SERVICE,
+    OPT_YIELD, ROLE_ACTIVE, pack_options,
 )
 from clipstream.link import FrameLink
 from clipstream.protocol import Due, Protocol, State
+from clipstream.segment import unpack
 from clipstream.stream import Connection
 from clipstream.timer import RetransmitTimer
 from clipstream.transport import SharedSlot
@@ -617,6 +619,32 @@ def test_old_and_duplicate_frames():
     assert not b.wants_data(f)
     b.on_frame(f, None, 9.0)
     assert bytes(b.recv.unread) == b"x" and b.frame_due(9.0, False) == Due.NOW
+
+
+def test_segment_after_a_missing_one_is_not_taken():
+    """Our peer never sends one before the last has arrived. If it did, we would lose that."""
+    _, b = _connected()
+    session, tx = b.session, b._peer_tx
+
+    def comes(seq, data, flags=F_ACK | F_DATA):
+        nonlocal tx
+        tx += 1
+        f = Frame(flags, session=session, seq=seq, payload=data, tx=tx)
+        b.on_frame(f, data if b.wants_data(f) else None, 2.0)
+
+    comes(1, b"two")
+    comes(1, b"two", F_ACK | F_DATA | F_FIN)
+    assert (b.recv.next_seq, b.recv.eof, b.recv.unread) == (0, False, b"")
+    comes(0, b"one ")
+    comes(1, b"two", F_ACK | F_DATA | F_FIN)
+    assert (b.recv.next_seq, b.recv.eof, b.recv.unread) == (2, True, b"one two")
+
+
+def test_compressed_segment_that_is_cut_off_is_invalid():
+    packed = zlib.compress(b"data" * 100)
+    assert unpack(packed, F_ZLIB) == b"data" * 100
+    for n in range(len(packed)):
+        assert unpack(packed[:n], F_ZLIB) is None, n
 
 
 def test_full_receiver_pauses_the_sender():

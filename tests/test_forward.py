@@ -810,6 +810,20 @@ def test_socks_failures():
             assert sock.recv(1) == b""
 
 
+def test_program_that_hangs_up_during_the_handshake():
+    request = b"\5\1\0\5\1\0" + by_name("host", 80)
+    for n in range(len(request) + 1):
+        ours, program = socket.socketpair()
+        with ours:
+            with program:
+                program.sendall(request[:n])
+                program.shutdown(socket.SHUT_WR)
+                if n == len(request):
+                    assert socks.read_request(ours) == ("host", 80)
+                else:
+                    raises(socks.SocksError, socks.read_request, ours)
+
+
 def test_refusal_reaches_a_program_that_already_sends():
     door = Door(0)
     Forwarding([door])
