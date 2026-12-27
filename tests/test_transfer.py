@@ -611,7 +611,8 @@ def test_entry_that_never_comes_is_not_waited_for():
     assert res == ["damaged archive: unexpected end of data"], res
 
 
-def test_an_archive_that_python_cannot_extract_is_a_tar_error():
+def test_an_archive_that_python_cannot_extract_is_an_error_like_others():
+    """One that the command line shows as a message, not a traceback."""
     one, two = _member("one"), _member("two")
     for what, bad in [
             ("missing link", _member("h", b"", type=tarfile.LNKTYPE, linkname="gone")),
@@ -620,7 +621,8 @@ def test_an_archive_that_python_cannot_extract_is_a_tar_error():
             ("sparse", _pax(GNU__sparse__map="x") + _member("s")),
             ("nested", _pax() * 2000 + _member("n"))]:
         got, _, failed = _receive(one, bad, two, END)
-        assert isinstance(got, tarfile.ReadError), (what, got)
+        # On Windows, the null is an OSError already.
+        assert isinstance(got, (tarfile.ReadError, OSError)), (what, got)
         assert failed is None or str(got) in str(failed), (what, failed)
 
 
