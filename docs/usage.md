@@ -95,6 +95,7 @@ These work with `send`, `recv`, [`pipe`](pipe.md) and [`forward`](forward.md), u
 | `--ask-password` | off | prompt for the password |
 | `--debug` | off | log every frame, and the time of each message |
 | `--dest DIR` | `.` | where to put what arrives (`recv` only) |
+| `--no-folder-limit` | off | receive [more than about 400,000 folders](security.md#what-arrives), which takes memory (`recv` only) |
 | `--role active\|passive` | sender=active | override who opens the connection (`send` and `recv`) |
 | `--listen` | off | wait for the other side (`pipe` and `forward`) |
 | `--print` | off | write to standard output instead of the clipboard (`bootstrap` only) |

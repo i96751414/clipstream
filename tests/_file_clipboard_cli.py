@@ -12,6 +12,7 @@ if sys.platform == "win32":  # the only one a test can send there
     signal.signal(signal.SIGBREAK, signal.default_int_handler)
 
 import clipstream.cli as cli
+import clipstream.transfer as transfer
 from clipstream.clipboard import Backend, TransportBusy
 from clipstream.stream import Connection
 
@@ -47,5 +48,8 @@ if wait:
 if os.environ.get("CLIPSTREAM_TEST_OLD_TAR"):
     with contextlib.suppress(AttributeError):
         del tarfile.LinkFallbackError
+limit = os.environ.get("CLIPSTREAM_TEST_FOLDER_LIMIT")
+if limit:
+    transfer.MAX_FOLDERS = int(limit)
 cli.get_backend = FileBackend
 sys.exit(cli.main())

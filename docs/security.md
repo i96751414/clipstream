@@ -41,16 +41,16 @@ also after decompression. Tar entries go through Python's `data` filter, which r
 would write outside the destination. An archive that is damaged, or goes on after its end, is an error.
 `recv` also refuses what `send` never produces and could fill the memory: more than 256 KiB of long names
 and the like for one entry, sparse files, and headers for the whole archive. It forgets files once they are
-extracted. Only folders are remembered until the end: up to 256 MiB, enough for some 400,000 of them. But it
-doesn't limit how much is written to the disk. And without a password, whoever can write to the clipboard can be the sender: look at what you received
-before you run it.
+extracted. Only folders are remembered until the end: up to 256 MiB, enough for some 400,000 of them, unless you give
+`--no-folder-limit`. But it doesn't limit how much is written to the disk. And without a password, whoever
+can write to the clipboard can be the sender: look at what you received before you run it.
 
 > [!WARNING]
 > **That filter has holes in older versions of Python**, through which a crafted archive can write
 > outside the destination: [CVE-2025-4517](https://nvd.nist.gov/vuln/detail/CVE-2025-4517) and others,
-> fixed in 3.11.13, 3.12.11 and 3.13.4. Some Linux distributions have fixed older versions too. `recv`
-> prints a warning if it runs on a version without the fix. Then update Python, or only receive from a
-> sender you trust, with a password.
+> fixed in 3.11.13, 3.12.11 and 3.13.4. Some Linux distributions have fixed older versions too. Without
+> a password, `recv` prints a warning if it runs on a version without the fix. Then update Python, or only
+> receive from a sender you trust, with a password.
 
 ## Forwarded ports
 

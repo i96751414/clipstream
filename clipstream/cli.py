@@ -162,6 +162,9 @@ def _parser(pasted: bool = False) -> argparse.ArgumentParser:
 
     pr = sub.add_parser("recv", help="receive a file or folder")
     pr.add_argument("--dest", default=".", help="destination directory")
+    pr.add_argument("--no-folder-limit", action="store_true",
+                    help="allow any number of folders, though all are kept in memory until "
+                         "the end (default: about 400,000)")
     _add_common(pr)
 
     for p in (ps, pr):
@@ -260,7 +263,7 @@ def main(argv=None, pasted=False):
         else:
             check_extraction_support()
             check_destination(args.dest)
-            if extraction_has_known_holes():
+            if extraction_has_known_holes() and not _has_password(args):
                 log.warning("warning: this Python has known security holes in how it extracts "
                             "archives: a malicious sender could write files outside the "
                             "destination. Update it (fixed in 3.11.13, 3.12.11 and 3.13.4), or "
@@ -286,7 +289,8 @@ def main(argv=None, pasted=False):
             if sending:
                 n = send_path(conn, args.path, progress=meter, on_skip=skipped.add)
             else:
-                n = recv_path(conn, args.dest, progress=meter, on_skip=skipped.add)
+                n = recv_path(conn, args.dest, progress=meter, on_skip=skipped.add,
+                              limit_folders=not args.no_folder_limit)
             meter.done(n)
         conn.shutdown()
     except KeyboardInterrupt:

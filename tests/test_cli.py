@@ -29,12 +29,14 @@ class Bench:
     def path(self, name):
         return os.path.join(self.dir, name)
 
-    def cli(self, *args, connect=None, old_tar=False, **popen):
+    def cli(self, *args, connect=None, old_tar=False, folder_limit=None, **popen):
         env = dict(os.environ, CLIPSTREAM_TEST_CLIP=self.path("clip"))
         if connect:
             env["CLIPSTREAM_TEST_CONNECT"] = str(connect)
         if old_tar:
             env["CLIPSTREAM_TEST_OLD_TAR"] = "1"
+        if folder_limit:
+            env["CLIPSTREAM_TEST_FOLDER_LIMIT"] = str(folder_limit)
         return subprocess.Popen(
             [sys.executable, os.path.join(HERE, "_file_clipboard_cli.py"), *args],
             env=env, **{
@@ -144,6 +146,9 @@ def test_receiver_warns_if_python_has_known_holes():
         # The Python that runs this may be an old one itself.
         old = old or transfer.extraction_has_known_holes()
         assert ("warning: this Python" in out) == old, out
+    out, _ = b.cli("recv", "--dest", b.dst, "--password", "pw", connect=0.2,
+                   old_tar=True).communicate(timeout=10)
+    assert "warning" not in out, out            # that is what it advises
     b.make(10)
     assert "warning" not in b.cli("send", b.src, connect=0.2,
                                   old_tar=True).communicate(timeout=10)[0]
@@ -342,6 +347,17 @@ def test_pipe_never_takes_the_password_from_the_data():
     p = shell_pipe(b, "seq 1 9999 | $PIPE --ask-password", start_new_session=True)
     finish_pipe(p, 1, "password", "CLIPSTREAM_PASSWORD", timeout=5)
     assert not os.path.exists(b.path("clip"))
+
+
+def test_number_of_folders_is_limited_unless_told_otherwise():
+    b = Bench()
+    for i in range(20):
+        os.makedirs(b.path(f"src.bin/{i}"))
+    for extra, code in (([], 1), (["--no-folder-limit"], 0)):
+        r = b.cli("recv", "--dest", b.dst, *extra, folder_limit=5000)
+        finish(b.cli("send", b.src), code, *["--no-folder-limit"] * code)
+        finish(r, code, *["too many folders", "--no-folder-limit"] * code)
+    assert len(os.listdir(os.path.join(b.dst, "src.bin"))) == 20
 
 
 def test_no_password_is_no_crash():

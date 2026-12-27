@@ -135,6 +135,7 @@ class _TarFile(tarfile.TarFile):
     Entries are forgotten once they are extracted, however many there are."""
 
     tarinfo = _TarInfo
+    limit_folders = True
     header_size = 0              # of the long names and the like of the current entry
     _folders = 0                 # bytes that they take in memory
     _current = ""
@@ -150,8 +151,9 @@ class _TarFile(tarfile.TarFile):
                 info.pax_headers = {}
                 info.linkname = info.uname = info.gname = ""
                 self._folders += FOLDER_SIZE + len(info.name)
-                if self._folders > MAX_FOLDERS:
-                    raise tarfile.ReadError("the archive has too many folders")
+                if self.limit_folders and self._folders > MAX_FOLDERS:
+                    raise tarfile.ReadError("the archive has too many folders; "
+                                            "`recv --no-folder-limit` takes them")
         return info
 
     def getmembers(self):
@@ -319,13 +321,16 @@ def _read_result(conn: Connection) -> list[str]:
 
 
 def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
-              on_skip: Optional[Callable[[str], None]] = None):
+              on_skip: Optional[Callable[[str], None]] = None, limit_folders: bool = True):
     """Receive and extract into ``dest``. Returns the number of bytes received.
 
     Entries that would be unsafe to extract (absolute or escaping links,
     device files, ...) raise `tarfile.FilterError`, or, if ``on_skip`` is given,
     are left out and described to it. On any failure the peer is told. Files are
     replaced one by one, each once it has been received completely.
+
+    Folders take up memory until the end. With more than `MAX_FOLDERS` bytes of them this
+    fails, unless ``limit_folders`` is false.
 
     Some versions of Python don't notice all unsafe entries: see
     `extraction_has_known_holes`."""
@@ -348,6 +353,7 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
         try:
             with _TarFile.open(  # type: ignore[call-overload]
                     fileobj=reader, mode="r|") as tar:
+                tar.limit_folders = limit_folders
                 tar.extractall(dest, filter=safe)
                 tar.finish()  # raises if the sender didn't finish without an error
         except (ValueError, OverflowError, RecursionError) as e:
