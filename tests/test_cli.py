@@ -107,8 +107,9 @@ def test_transfers_back_to_back_in_both_roles():
         out = b.path(f"out{i}")
         r = b.cli("recv", "--dest", out, *rr, *extra)
         s = b.cli("send", b.src, *sr, *extra)
-        finish(s, 0, "sent:")
-        finish(r, 0, "recv:")
+        roles = ("passive", "active") if rr else ("active", "passive")
+        finish(s, 0, f"backend=file role={roles[0]},", "connected; sending", "sent:")
+        finish(r, 0, f"backend=file role={roles[1]},", "connected; receiving", "recv:")
         assert same(b.src, os.path.join(out, "src.bin"))
 
 

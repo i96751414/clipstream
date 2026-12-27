@@ -117,8 +117,8 @@ What each one catches, and how to set them up, is in `docs/development.md`. A ho
 
 ## Definition of done
 
-- `tools/check.py` passes, and so does `tools/mutate.py` if anything in `clipstream/` but
-  `cli` and `bootstrap` changed. A bug fix comes with a test that failed before.
+- `tools/check.py` passes, and so does `tools/mutate.py` if anything in `clipstream/`
+  changed. A bug fix comes with a test that failed before.
 - Changes to anything but `cli`: benchmarked, no regression.
 - `README.md` and `docs/` updated if behaviour, flags, limits or quoted figures changed.
   Speed figures are in both the README and `docs/performance.md`.

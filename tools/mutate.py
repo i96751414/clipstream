@@ -5,8 +5,8 @@ commit, one at a time, and runs the tests of that module against each. Exits wit
 too many go unnoticed: then the tests run that code, or not even that, but don't check
 what it does.
 
-mutmut makes the errors, in a copy of the project: it writes all of them into the module,
-and an environment variable selects one. Not on Windows, for lack of process groups.
+mutmut makes the errors. Each is tested in a copy of the project of its own. Not on
+Windows, for lack of process groups.
 """
 import argparse
 import ast
@@ -49,8 +49,10 @@ TESTS = {
     "mux": ["mux"],
     "socks": ["forward"],
     "forward": ["forward"],
+    "bootstrap": ["bootstrap"],
+    "cli": ["options", "bootstrap", "cli"],
 }
-SKIPPED = {"__init__", "__main__", "bootstrap", "cli"}
+SKIPPED = {"__init__", "__main__"}  # they have no functions
 
 CONFIG = """
 [tool.mutmut]
@@ -123,26 +125,57 @@ def changed_lines(base: str) -> dict[str, set[int]]:
 
 # -- the mutants -----------------------------------------------------------------
 class Mutant:
-    def __init__(self, module: str, name: str, line: int, change: list[str]) -> None:
-        self.module, self.name, self.line, self.change = module, name, line, change
+    def __init__(self, module: str, line: int, before: str, source: str) -> None:
+        self.module, self.line, self.source = module, line, source  # of the whole module
+        diff = difflib.unified_diff(before.splitlines(), source.splitlines(), n=0, lineterm="")
+        self.change = [text for text in list(diff)[2:] if text[0] in "+-"]
+
+
+def functions(source: str) -> dict[str, tuple[int, int]]:
+    """-> {name as mutmut writes it: (first line, last line)}, with the decorators"""
+    found = {}
+    for node in ast.parse(source).body:
+        inside = node.body if isinstance(node, ast.ClassDef) else [node]
+        prefix = f"x\u01c1{node.name}\u01c1" if isinstance(node, ast.ClassDef) else "x_"
+        for f in inside:
+            if isinstance(f, ast.FunctionDef):
+                first = min([f.lineno, *(d.lineno for d in f.decorator_list)])
+                found[prefix + f.name] = first, f.end_lineno
+    return found
 
 
 def make_mutants(module: str, lines: set[int]) -> list[Mutant]:
-    """Put all mutants into the module -> those that change one of the ``lines``."""
-    from mutmut.mutation.diff_apply import get_diff_for_mutant
+    """-> those that change one of the ``lines``"""
     from mutmut.mutation.file_mutation import mutate_file_contents
     path = f"clipstream/{module}.py"
     with open(path, encoding="utf-8") as fh:
-        mutated = mutate_file_contents(path, fh.read())
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(mutated.code)
-    found = []
-    for short, span in mutated.source_span_by_mutant_name.items():
-        if not lines.isdisjoint(range(span.start_line, span.end_line + 1)):
-            name = f"clipstream.{module}.{short}"
-            diff = get_diff_for_mutant(name, source=mutated.code, path=path).splitlines()
-            found.append(Mutant(module, name, span.start_line, [
-                s for s in diff if s[:1] in ("+", "-") and s[:3] not in ("+++", "---")]))
+        source = fh.read()
+    # This has copies of each function, one for each mutant. Take them from there.
+    mutated = mutate_file_contents(path, source)
+    copies, original = mutated.code.splitlines(), source.splitlines()
+    places = functions(source)
+
+    def with_copy(name: str) -> str:
+        """The source with a copy instead of the function itself."""
+        span = mutated.line_span_by_function_name[name]
+        function = name.partition("__mutmut_")[0]
+        plain = function.removeprefix("x_").rpartition("\u01c1")[2]
+        text = [line.replace(name, plain) for line in copies[span.start - 1:span.end]]
+        while not text[0].strip() or text[0].lstrip().startswith("#"):
+            del text[0]  # what is above the function
+        first, last = places[function]
+        return "\n".join([*original[:first - 1], *text, *original[last:]]) + "\n"
+
+    found, checked = [], set()
+    for name, span in mutated.source_span_by_mutant_name.items():
+        if lines.isdisjoint(range(span.start_line, span.end_line + 1)):
+            continue
+        same = name.partition("__mutmut_")[0] + "__mutmut_orig"
+        if same not in checked:
+            if ast.dump(ast.parse(with_copy(same))) != ast.dump(ast.parse(source)):
+                raise RuntimeError(f"can't put copies of {same} into {path}")
+            checked.add(same)
+        found.append(Mutant(module, span.start_line, source, with_copy(name)))
     return found
 
 
@@ -155,14 +188,20 @@ class Tests:
         self.stopped = threading.Event()
         self.limits: dict[str, float] = {}  # test -> seconds
 
-    def run(self, test: str, mutant: str, limit: float) -> str:
+    def run(self, test: str, mutant: Mutant | None, limit: float) -> str:
         """-> "passed", "failed" or "too slow". Prints the output if there is no mutant."""
-        with (tempfile.TemporaryDirectory(dir="tmp", ignore_cleanup_errors=True) as tmp,
+        with (tempfile.TemporaryDirectory(dir="..", ignore_cleanup_errors=True) as tmp,
               tempfile.TemporaryFile() as out):
+            shutil.copytree(".", tmp, dirs_exist_ok=True)
+            if mutant:
+                with open(os.path.join(tmp, "clipstream", f"{mutant.module}.py"), "w",
+                          encoding="utf-8") as fh:
+                    fh.write(mutant.source)
+            os.mkdir(os.path.join(tmp, "tmp"))
             p = subprocess.Popen(
-                [sys.executable, f"tests/test_{test}.py"], stdout=out,
-                stderr=subprocess.STDOUT, start_new_session=True,
-                env={**os.environ, "MUTANT_UNDER_TEST": mutant, "TMPDIR": os.path.abspath(tmp)})
+                [sys.executable, os.path.join("tests", f"test_{test}.py")], cwd=tmp,
+                stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+                env={**os.environ, "TMPDIR": os.path.abspath(os.path.join(tmp, "tmp"))})
             end = time.monotonic() + limit
             try:
                 while p.poll() is None:
@@ -186,13 +225,13 @@ class Tests:
     def try_without_mutant(self, test: str) -> bool:
         """They have to pass. Also finds out how long that takes."""
         start = time.monotonic()
-        ok = self.run(test, "", 300) == "passed"
-        self.limits[test] = 2 * (time.monotonic() - start) + 10
+        ok = self.run(test, None, 300) == "passed"
+        self.limits[test] = 3 * (time.monotonic() - start) + 10
         return ok
 
     def try_mutant(self, mutant: Mutant) -> str:
         for test in TESTS[mutant.module]:
-            result = self.run(test, mutant.name, self.limits[test])
+            result = self.run(test, mutant, self.limits[test])
             if result != "passed":
                 return result
         return "passed"
@@ -202,7 +241,6 @@ def check(changed: dict[str, set[int]], workers: int) -> int:
     """Test the mutants of the ``changed`` lines, in the current directory: a copy."""
     with open("pyproject.toml", "a", encoding="utf-8") as fh:
         fh.write(CONFIG)
-    os.mkdir("tmp")
     mutants = [m for module, lines in changed.items() for m in make_mutants(module, lines)]
     if not mutants:
         print("Nothing in the changed code that can be mutated.")
@@ -238,9 +276,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--against", default="origin/main", metavar="COMMIT",
                     help="mutate what differs from this commit (default: %(default)s)")
-    ap.add_argument("--workers", type=int, default=2 * (os.cpu_count() or 4),
-                    help="mutants to test at the same time; most tests just wait "
-                         "(default: %(default)s)")
+    ap.add_argument("--workers", type=int, default=os.cpu_count() or 4,
+                    help="mutants to test at the same time. With more, tests may only fail "
+                         "because the machine is slow (default: %(default)s)")
     args = ap.parse_args()
 
     changed = {m: lines for m, lines in sorted(changed_lines(args.against).items())
@@ -253,12 +291,13 @@ def main() -> int:
         return 0
     with tempfile.TemporaryDirectory(prefix="clipstream_mutate_",
                                      ignore_cleanup_errors=True) as tmp:
+        work = os.path.join(tmp, "project")
         for path in git("ls-files", "-co", "--exclude-standard", "clipstream", "tests",
                         "pyproject.toml").splitlines():
             if os.path.exists(os.path.join(ROOT, path)):
-                os.makedirs(os.path.dirname(os.path.join(tmp, path)), exist_ok=True)
-                shutil.copy(os.path.join(ROOT, path), os.path.join(tmp, path))
-        os.chdir(tmp)
+                os.makedirs(os.path.dirname(os.path.join(work, path)), exist_ok=True)
+                shutil.copy(os.path.join(ROOT, path), os.path.join(work, path))
+        os.chdir(work)
         try:
             return check(changed, args.workers)
         finally:

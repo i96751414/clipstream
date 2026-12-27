@@ -1,0 +1,124 @@
+"""What the options mean, without connecting to anything."""
+import argparse
+import contextlib
+import io
+import os
+import re
+from unittest import mock
+
+from _util import main, raises
+
+from clipstream import cli
+from clipstream.clipboard import Backend
+
+
+def parse(*args):
+    return cli._parser().parse_args(args)
+
+
+def refuses(*args):
+    """-> what it says about them"""
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert raises(SystemExit, parse, *args).code == 2
+    return err.getvalue()
+
+
+def connection(*args):
+    """-> what the connection is made with"""
+    with mock.patch.object(cli, "Connection", lambda transport, **options: options):
+        return cli._make_conn(parse(*args), Backend(), active=True)
+
+
+def password(*args, env=None):
+    """-> (the password, whether we think there is one)"""
+    with (mock.patch.dict(os.environ), mock.patch("getpass.getpass", lambda _: "asked ü")):
+        os.environ.pop("CLIPSTREAM_PASSWORD", None)
+        if env is not None:
+            os.environ["CLIPSTREAM_PASSWORD"] = env
+        args = parse(*args)
+        return cli._password(args), cli._has_password(args)
+
+
+def test_password_is_used_wherever_it_comes_from():
+    """Or what is meant to be secret would be readable, without anyone noticing."""
+    for cmd in ("recv", "pipe"):
+        assert password(cmd) == (None, False)
+        assert password(cmd, env="") == (None, False)
+        assert password(cmd, env="env ü") == ("env ü".encode(), True)
+        assert password(cmd, "--ask-password") == ("asked ü".encode(), True)
+        assert password(cmd, "--password", "given ü") == ("given ü".encode(), True)
+        # The more explicit one counts
+        assert password(cmd, "--ask-password", env="env") == ("asked ü".encode(), True)
+        assert password(cmd, "--ask-password", "--password", "given", env="env") == \
+            (b"given", True)
+    with mock.patch.dict(os.environ, CLIPSTREAM_PASSWORD="env"):
+        assert connection("recv")["password"] == b"env"
+
+
+def test_defaults_are_those_in_the_docs():
+    made = connection("recv")
+    assert (made["mtu"], made["idle_timeout"], made["rewrite_pause"], made["compress"]) == \
+        (256 * 1024, 60, 0.1, True)
+
+
+def test_options_reach_the_connection():
+    made = connection("recv", "--mtu", "100", "--idle-timeout", "7", "--no-compress")
+    assert (made["mtu"], made["idle_timeout"], made["compress"]) == (100 * 1024, 7, False)
+
+
+def test_limits_of_numbers():
+    assert connection("recv", "--mtu", "1")["mtu"] == 1024
+    assert connection("recv", "--mtu", "65536")["mtu"] == 65536 * 1024
+    for wrong in ("0", "65537", "-1"):
+        assert "must be 1..65536\n" in refuses("recv", "--mtu", wrong)
+    for wrong in ("0", "-1", "inf", "nan"):
+        assert "must be positive" in refuses("recv", "--idle-timeout", wrong)
+
+
+def test_wrong_arguments_are_explained():
+    assert "'x' is not a port" in refuses("forward", "-D", "x")
+    assert "nowhere" in refuses("forward", "-L", "80:nowhere")
+    assert "invalid choice" in refuses("recv", "--role", "both")
+    assert "required" in refuses()
+    assert "invalid choice: 'install'" in refuses("install", "folder")
+
+
+def test_help_explains_every_command_and_option():
+    def check(parser):
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                explained = {a.dest: a.help for a in action._choices_actions}
+                for name, sub in action.choices.items():
+                    assert explained.get(name), name
+                    check(sub)
+            else:
+                assert action.help, (parser.prog, action.dest)
+
+    parser = cli._parser(pasted=True)
+    check(parser)
+    assert parser.description and "install" in parser.format_help()
+
+
+def messages(debug):
+    err = io.StringIO()
+    before = cli.log.handlers, cli.log.level
+    try:
+        with mock.patch("sys.stderr", err):
+            cli._show_messages(debug)
+            cli.log.info("hello")
+            cli.log.debug("detail")
+    finally:
+        cli.log.handlers = before[0]
+        cli.log.setLevel(before[1])
+    return err.getvalue()
+
+
+def test_debug_shows_more_and_when():
+    assert messages(debug=False) == "[clipstream] hello\n"
+    assert re.fullmatch(r"\[clipstream \d\d:\d\d:\d\d\.\d{3}\] hello\n"
+                        r"\[clipstream \d\d:\d\d:\d\d\.\d{3}\] detail\n", messages(debug=True))
+
+
+if __name__ == "__main__":
+    main(globals())

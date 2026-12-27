@@ -6,7 +6,7 @@ from _util import main
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 "tools"))
-from mutate import changed_statements
+from mutate import changed_statements, functions
 
 OLD = """\
 def wait(self, pred, timeout=5.0, *rest):
@@ -52,6 +52,21 @@ def test_new_and_moved_code_is_found():
     assert _changed(("        return timeout\n    return self.left",
                      "        return self.left\n    return timeout")) >= {5, 6}
     assert changed_statements("", OLD) == {1, 3, 4, 5, 6}
+
+
+def test_a_function_is_found_with_its_decorators():
+    # The lines that a mutant replaces: one too many or too few and it is another program
+    assert functions(
+        "N = 1\n"
+        "def f():\n"
+        "    def inner(): pass\n"
+        "    return inner\n"
+        "class A:\n"
+        "    n = 1\n"
+        "    @property\n"
+        "    @cache\n"
+        "    def f(self):\n"
+        "        return 1\n") == {"x_f": (2, 4), "x\u01c1A\u01c1f": (7, 10)}
 
 
 if __name__ == "__main__":
