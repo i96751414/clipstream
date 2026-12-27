@@ -7,6 +7,7 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .coverage*
+.hypothesis/
 *.egg-info/
 build/
 dist/

@@ -43,6 +43,7 @@ jobs:
       - run: python -m pip install --group dev
       - run: coverage run tests/run_all.py
       - run: coverage combine --quiet && coverage report
+      - run: python tests/generated.py
 
   mutation:
     runs-on: ubuntu-latest

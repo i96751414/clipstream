@@ -42,6 +42,7 @@ Most of this code is written by coding agents, so what can be checked by a machi
 | `ruff` | likely bugs, security problems, `except` clauses that are too broad, leftovers, functions that are too complex | on each edit by Claude, `check.py`, CI |
 | `mypy` | wrong types, for Linux and Windows, and functions without annotations | `check.py`, CI |
 | tests | wrong behaviour, forbidden imports, new `# noqa` and the like | `check.py`, CI on three systems |
+| Hypothesis | damaged, hostile or just unusual input that breaks something | `check.py`, CI |
 | `coverage` | code that no test runs: at least 94% of lines and branches, on Linux | `check.py`, CI |
 | `zizmor` | GitHub workflows that could be abused | `check.py`, CI |
 | `mutmut` | changed code that the tests run but don't check | `mutate.py`, CI |
@@ -65,6 +66,18 @@ Lines where only comments or annotations changed don't count. Text in quotes, co
 functions, and functions with a decorator such as `@property` are left out. It takes about a minute for
 a small change, and a bit over two for 165 errors in the engine and `cli`, on 16 processors. Changes
 to much of `cli` take longer, up to seven: its tests wait for real processes.
+
+[`tests/generated.py`](../tests/generated.py) says what has to hold whatever arrives: nothing received
+is ever wrong, no archive writes outside the destination, only what is allowed is connected to. Hypothesis
+makes up the input: messages in any order, lost and old frames, forged archives. As a gate it is the
+same input each time, or it could fail by chance. After a change to code that handles what the peer
+sends, look for more, with 10,000 new inputs for each test. That takes a few minutes:
+
+```bash
+.venv/bin/python tests/generated.py 10000
+```
+
+If that finds something, it shows the smallest input that does. Fix it, with a normal test for that input.
 
 Workflows name the exact commit of each action they use, as a tag can be moved to other code.
 Dependabot proposes newer ones monthly.
