@@ -17,7 +17,7 @@ python -m venv .venv && .venv/bin/pip install --upgrade pip
 ## Tests
 
 ```bash
-python tests/run_all.py        # everything, ~10 s
+python tests/run_all.py        # everything, ~25 s
 python tests/test_protocol.py  # one file
 ```
 

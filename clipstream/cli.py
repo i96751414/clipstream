@@ -22,7 +22,8 @@ from .forward import AllowList, Door, Target, forward
 from .pipe import pipe
 from .stream import Connection, ConnectionTimeout, MAX_MTU, REWRITE_PAUSE
 from .transfer import (
-    RateMeter, check_extraction_support, recv_path, send_path,
+    RateMeter, SkipList, check_destination, check_extraction_support,
+    extraction_has_known_holes, recv_path, send_path,
 )
 from .transport import TransportBusy
 
@@ -41,17 +42,18 @@ STOP_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP")
 def _password(args) -> bytes | None:
     if args.password is not None:
         return args.password.encode("utf-8")
-    if args.ask_password and args.cmd == "pipe":
-        # Without a terminal, getpass would warn and take it from the data.
+    if args.ask_password:
         with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
+            if args.cmd == "pipe" or sys.stdin is None:
+                # Without a terminal, getpass would warn and take it from the data, or crash.
+                warnings.simplefilter("error", getpass.GetPassWarning)
             try:
                 return getpass.getpass("Shared password: ").encode("utf-8")
             except getpass.GetPassWarning:
                 raise RuntimeError("no terminal to ask for the password; "
                                    "set CLIPSTREAM_PASSWORD instead") from None
-    if args.ask_password:
-        return getpass.getpass("Shared password: ").encode("utf-8")
+            except EOFError:  # Ctrl+D, or no input at all
+                raise RuntimeError("no password given") from None
     env = os.environ.get("CLIPSTREAM_PASSWORD")
     return env.encode("utf-8") if env else None
 
@@ -235,7 +237,7 @@ def main(argv=None, pasted=False):
     else:
         active = args.role == "active" if args.role else sending
     conn = None
-    skipped: list[str] = []
+    skipped = SkipList()
     doors: list[Door] = []
     allowed = AllowList()
     try:
@@ -257,6 +259,12 @@ def main(argv=None, pasted=False):
                             "including services that only listen on localhost")
         else:
             check_extraction_support()
+            check_destination(args.dest)
+            if extraction_has_known_holes():
+                log.warning("warning: this Python has known security holes in how it extracts "
+                            "archives: a malicious sender could write files outside the "
+                            "destination. Update it (fixed in 3.11.13, 3.12.11 and 3.13.4), or "
+                            "only receive from a sender you trust, with a password")
         backend = get_backend()
         conn = _make_conn(args, backend, active=active)
         log.info("backend=%s role=%s, waiting for peer...", backend.name,
@@ -276,9 +284,9 @@ def main(argv=None, pasted=False):
             log.info("connected; %s", "sending" if sending else "receiving")
             meter = RateMeter("sent" if sending else "recv")
             if sending:
-                n = send_path(conn, args.path, progress=meter, on_skip=skipped.append)
+                n = send_path(conn, args.path, progress=meter, on_skip=skipped.add)
             else:
-                n = recv_path(conn, args.dest, progress=meter, on_skip=skipped.append)
+                n = recv_path(conn, args.dest, progress=meter, on_skip=skipped.add)
             meter.done(n)
         conn.shutdown()
     except KeyboardInterrupt:
@@ -291,9 +299,9 @@ def main(argv=None, pasted=False):
         log.error("error: %s", e)
         _abort(conn, str(e))
         return 1
-    if skipped:
+    if left_out := skipped.lines():
         log.warning("warning: unsafe entries were NOT extracted:")
-        for why in skipped:
+        for why in left_out:
             log.warning("  %s", why)
         return 1
     return 0

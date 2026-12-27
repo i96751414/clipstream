@@ -10,7 +10,7 @@ features.
 ## Commands
 
 ```bash
-python3 tests/run_all.py                         # everything, ~10 s
+python3 tests/run_all.py                         # everything, ~25 s
 python3 tests/test_protocol.py                   # one file
 python3 benchmarks/run.py --against origin/main  # speed against a commit
 .venv/bin/ruff check . && .venv/bin/mypy         # setup: docs/development.md

@@ -1,7 +1,9 @@
 """The real CLI, with a file ($CLIPSTREAM_TEST_CLIP) as the clipboard."""
+import contextlib
 import os
 import signal
 import sys
+import tarfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # A shell may start background jobs with SIGINT ignored; undo that.
@@ -42,5 +44,8 @@ wait = os.environ.get("CLIPSTREAM_TEST_CONNECT")
 if wait:
     real = Connection.connect
     Connection.connect = lambda self, timeout: real(self, float(wait))
+if os.environ.get("CLIPSTREAM_TEST_OLD_TAR"):
+    with contextlib.suppress(AttributeError):
+        del tarfile.LinkFallbackError
 cli.get_backend = FileBackend
 sys.exit(cli.main())

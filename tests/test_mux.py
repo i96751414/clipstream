@@ -277,6 +277,14 @@ def test_send_that_times_out_says_how_much_it_took():
     assert read_all(t) == data
 
 
+def test_negative_size_is_not_the_end():
+    a, b = muxes()
+    s, t = opened(a, b)
+    s.send(b"a")
+    raises(ValueError, t.recv, -1)
+    assert t.recv(0) == b"" and t.recv(timeout=5) == b"a"
+
+
 def test_refused_stream():
     a, b = muxes()
     s = a.open(b"secret")
@@ -449,11 +457,25 @@ def test_buffer_grows_whatever_the_size_of_a_send():
     start(lambda: raises(mux.StreamError, send))
     for _ in range(8):
         wait_for(lambda: len(s._unsent) == s._capacity)
-        with m._lock:
-            m.take(100_000)
-            s._cond.wait(5)                     # until the app has made up for a part
         m.take(1 << 30)
     assert s._capacity > mux.MIN_BUFFER
+    s.reset("enough")
+
+
+def test_buffer_grows_if_it_was_full_since_it_was_last_empty():
+    m = Mux(Held())
+    s = m.open(b"x")
+    s._credit = 1 << 40
+    s.send(bytes(mux.MIN_BUFFER))
+    m.take(100_000)                             # an earlier frame takes a part of it,
+    s.send(bytes(1000))                         # and the app doesn't make up for that
+    assert 0 < len(s._unsent) < mux.MIN_BUFFER == s._capacity
+    m.take(1 << 30)
+    assert not s._unsent and s._capacity == 2 * mux.MIN_BUFFER
+    for _ in range(5):                          # but it has to be full again to grow again
+        s.send(bytes(1000))
+        m.take(1 << 30)
+    assert s._capacity == 2 * mux.MIN_BUFFER
     s.reset("enough")
 
 

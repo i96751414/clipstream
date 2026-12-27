@@ -24,7 +24,7 @@ fixed time.
 | data | frame size | 50 ms per op | 100 ms per op |
 |---|---|---:|---:|
 | incompressible | 256 KiB (default) | ~1.1 MiB/s | ~0.6 MiB/s |
-| | 1024 KiB (`--mtu 1024`) | ~3.2 MiB/s | ~2.2 MiB/s |
+| | 1024 KiB (`--mtu 1024`) | ~4.0 MiB/s | ~2.2 MiB/s |
 | source code | 256 KiB (default) | ~3.8 MiB/s | ~2.1 MiB/s |
 | | 1024 KiB (`--mtu 1024`) | ~12 MiB/s | ~6.2 MiB/s |
 

@@ -69,8 +69,10 @@ class AllowList:
         """Raises `ValueError`."""
         host, port = _split(text)
         if host.startswith("*."):
-            if ":" in _host(host[2:]):
+            domain = _host(host[2:])
+            if ":" in domain:
                 raise ValueError(f"{host!r} is not a valid host")
+            host = f"*.{domain}"
         elif host != "*":
             host = _host(host)
         return host.lower(), None if port == "*" else _port(port)

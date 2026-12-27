@@ -1,5 +1,6 @@
 """Two real CLI processes sharing a (file-backed) clipboard."""
 import os
+import select
 import signal
 import socket
 import subprocess
@@ -10,7 +11,7 @@ import time
 
 from _util import copy, main, raises, rand_bytes, wait_for
 
-from clipstream import cli
+from clipstream import cli, transfer
 from clipstream.clipboard import Backend, WindowsBackend
 from clipstream.frame import F_RST, Frame
 
@@ -28,10 +29,12 @@ class Bench:
     def path(self, name):
         return os.path.join(self.dir, name)
 
-    def cli(self, *args, connect=None, **popen):
+    def cli(self, *args, connect=None, old_tar=False, **popen):
         env = dict(os.environ, CLIPSTREAM_TEST_CLIP=self.path("clip"))
         if connect:
             env["CLIPSTREAM_TEST_CONNECT"] = str(connect)
+        if old_tar:
+            env["CLIPSTREAM_TEST_OLD_TAR"] = "1"
         return subprocess.Popen(
             [sys.executable, os.path.join(HERE, "_file_clipboard_cli.py"), *args],
             env=env, **{
@@ -73,6 +76,18 @@ def finish(p, code, *texts, timeout=15):
         assert t in out, out
 
 
+def wait_for_text(p, text, timeout=15):
+    """Read the output of ``p`` up to ``text``. The rest is left for `finish`."""
+    out, end = "", time.monotonic() + timeout
+    while not out.endswith(text):
+        ready, _, _ = select.select([p.stdout], [], [], max(0, end - time.monotonic()))
+        got = os.read(p.stdout.fileno(), 1) if ready else b""
+        if not got:
+            p.kill()
+            raise AssertionError(f"no {text!r} in: {out}")
+        out += got.decode()
+
+
 def same(a, b):
     with open(a, "rb") as x, open(b, "rb") as y:
         return x.read() == y.read()
@@ -108,6 +123,30 @@ def test_missing_path_fails_before_connecting():
     b = Bench()
     finish(b.cli("send", b.path("nope")), 1, "error:", "nope", timeout=5)
     assert not os.path.exists(b.path("clip"))
+
+
+def test_unusable_destination_fails_before_connecting():
+    b = Bench()
+    b.make(10)
+    for dest in (b.src, os.path.join(b.src, "below")):
+        finish(b.cli("recv", "--dest", dest), 1, "error:", "src.bin", timeout=5)
+    finish(b.cli("recv", "--dest", ""), 1, "error:", "No such file", timeout=5)
+    assert not os.path.exists(b.path("clip"))
+    finish(b.cli("recv", "--dest", b.dst, connect=0.2), 1, "handshake timed out")
+    assert not os.path.exists(b.dst)  # only made once there is something to receive
+
+
+def test_receiver_warns_if_python_has_known_holes():
+    b = Bench()
+    for old in (True, False):
+        p = b.cli("recv", "--dest", b.dst, connect=0.2, old_tar=old)
+        out, _ = p.communicate(timeout=10)
+        # The Python that runs this may be an old one itself.
+        old = old or transfer.extraction_has_known_holes()
+        assert ("warning: this Python" in out) == old, out
+    b.make(10)
+    assert "warning" not in b.cli("send", b.src, connect=0.2,
+                                  old_tar=True).communicate(timeout=10)[0]
 
 
 def test_bad_options():
@@ -302,6 +341,33 @@ def test_pipe_never_takes_the_password_from_the_data():
     b = Bench()
     p = shell_pipe(b, "seq 1 9999 | $PIPE --ask-password", start_new_session=True)
     finish_pipe(p, 1, "password", "CLIPSTREAM_PASSWORD", timeout=5)
+    assert not os.path.exists(b.path("clip"))
+
+
+def test_no_password_is_no_crash():
+    if WINDOWS:
+        return  # asks the console, whatever stdin is
+    b = Bench()
+    finish(b.cli("recv", "--ask-password", stdin=subprocess.DEVNULL, start_new_session=True),
+           1, "error: no password given", timeout=5)
+    for cmd in ("recv", "pipe"):
+        ours, theirs = os.openpty()
+        p = b.cli(cmd, "--ask-password", stdin=theirs, start_new_session=True)
+        os.close(theirs)
+        # Not before it asks: until then the terminal isn't set up, and drops what is typed.
+        wait_for_text(p, "password: ")
+        os.write(ours, b"\x04")  # Ctrl+D
+        finish(p, 1, "error: no password given", timeout=5)
+        os.close(ours)
+    assert not os.path.exists(b.path("clip"))
+
+
+def test_password_prompt_without_terminal_or_stdin():
+    if WINDOWS:
+        return  # no shell to close it with, and it asks the console
+    b = Bench()
+    p = b.cli("recv", "--ask-password", start_new_session=True, preexec_fn=lambda: os.close(0))
+    finish(p, 1, "error: no terminal", "CLIPSTREAM_PASSWORD", timeout=5)
     assert not os.path.exists(b.path("clip"))
 
 

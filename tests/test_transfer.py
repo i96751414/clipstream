@@ -1,13 +1,16 @@
 import contextlib
 import gc
 import io
+import itertools
 import os
 import random
+import socket
 import sys
 import tarfile
 import tempfile
 import threading
 import time
+import tracemalloc
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -431,6 +434,328 @@ def test_what_the_receiver_may_answer():
         t.join(10)
         assert not t.is_alive()
         a.shutdown(); b.shutdown()
+
+
+def _receive(*chunks, **recv_kw):
+    """What `recv_path` makes of a stream that isn't from `send_path` -> (its result or
+    exception, the folder, what the sender got)."""
+    a, b = pair()
+    dst, res = tempfile.mkdtemp(prefix="cs_dst_"), []
+
+    def receive():
+        try:
+            res.append(recv_path(b, dst, **recv_kw))
+        except Exception as e:
+            res.append(e)
+    t = threading.Thread(target=receive, daemon=True)
+    t.start()
+    failed = None
+    try:
+        for data in chunks:
+            a.send(data)
+        a.send_eof()
+        a.wait_sent(10)
+    except ConnectionError as e:
+        failed = e
+    t.join(20)
+    assert not t.is_alive(), "hung"
+    a.abort(); b.abort()
+    return res[0], dst, failed
+
+
+def _member(name, data=b"x" * 512, format=tarfile.DEFAULT_FORMAT, **attrs):
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    for key, value in attrs.items():
+        setattr(info, key, value)
+    return info.tobuf(format) + data + bytes(-len(data) % 512)
+
+
+END = bytes(1024)  # of an archive
+
+
+def test_damaged_archive_is_no_success():
+    """tarfile takes anything it doesn't know for the end, and what follows would be lost."""
+    one, two = _member("one"), _member("two")
+    for padding in (b"", bytes(10_240 - 2048), bytes(100_000)):
+        got, dst, _ = _receive(one, END, padding)
+        assert isinstance(got, int) and os.listdir(dst) == ["one"], got
+    for rest in ([b"garbage!" * 64, two, END], [two[:100]], [], [END, two, END],
+                 [END, bytes(5000), b"x"]):
+        got, _, failed = _receive(one, *rest)
+        assert isinstance(got, tarfile.ReadError), (got, [len(r) for r in rest])
+        assert failed is None or "archive" in str(failed), failed
+
+
+class _Script:
+    """A connection that receives ``chunks``. With no other thread and no buffers, what is
+    allocated is the work of `recv_path`."""
+
+    def __init__(self, chunks):
+        self.chunks = iter(chunks)
+        self.data = b""
+        self.taken = 0
+        self.sent = b""
+        self.told = None
+
+    def recv_exact(self, n):
+        out = []
+        while n:
+            if not self.data:
+                self.data = memoryview(next(self.chunks, b""))
+                if not self.data:
+                    break
+            out.append(self.data[:n])
+            self.data = self.data[n:]
+            n -= len(out[-1])
+        self.taken += sum(map(len, out))
+        return b"".join(out)
+
+    def send(self, data):
+        self.sent += data
+
+    def close(self, timeout):
+        pass
+
+    def abort(self, reason=""):
+        self.told = reason
+
+
+def _pax(size=0, type=tarfile.XHDTYPE, /, **records):
+    """A header with ``records``, and a comment of ``size`` bytes."""
+    data = b""
+    for key, value in {"comment": "x" * size, **records}.items():
+        rest = f" {key.replace('__', '.')}={value}\n".encode()
+        n = len(rest) + 1
+        while n != len(rest) + len(str(n)):
+            n = len(rest) + len(str(n))
+        data += str(n).encode() + rest
+    return _member("pax", data, type=type)
+
+
+def _sparse_blocks(count):
+    """The old GNU format: each block says that there is one more."""
+    first = bytearray(_member("s", b"", type=tarfile.GNUTYPE_SPARSE))
+    first[482] = 1
+    first[148:156] = b" " * 8
+    first[148:156] = b"%06o\0 " % sum(first)
+    block = (b"%011o\0" % 1 * 42).ljust(512, b"\1")
+    return itertools.chain([bytes(first)], itertools.repeat(block * 2048, count))
+
+
+def test_memory_for_an_archive_is_limited():
+    """However much there is of anything that tarfile would collect."""
+    mib = [bytes(1 << 20)] * 48
+    folder = _member("d", b"", type=tarfile.DIRTYPE)
+    link = {"type": tarfile.SYMTYPE, "linkname": "/etc/passwd"}
+    huge = [(_member("x", b"", type=kind, size=64 << 20), *mib) for kind in (
+        tarfile.XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK,
+        tarfile.SOLARIS_XHDTYPE)]
+    never = "never sends"
+    for what, chunks, error in [
+            *[(f"huge header {i}", chunks, "too long") for i, chunks in enumerate(huge)],
+            ("headers in a row", [_pax(100_000)] * 400, "too long"),
+            ("a negative one before", [_member("x", b"", tarfile.GNU_FORMAT, size=-(1 << 40),
+                                               type=tarfile.GNUTYPE_LONGNAME), *huge[0]],
+             "too long"),
+            ("global headers", (_pax(200_000, tarfile.XGLTYPE, **{f"k{i}": i}) + _member("f")
+                                for i in range(200)), never),
+            ("sparse", _sparse_blocks(48), never),
+            ("sparse 1.0", [_pax(GNU__sparse__major=1, GNU__sparse__minor=0),
+                            _member("s", b"", size=1 << 30), b"999999999\n".ljust(512, b"1"),
+                            *[b"1\n" * (1 << 19)] * 48], never),
+            ("sparse 0.1", [_pax(GNU__sparse__map="0,1", GNU__sparse__size=1), _member("s")],
+             never),
+            ("folders", [folder * 2000] * 400, "too many folders"),
+            ("after the end", [_member("one"), END, *mib], "after the end"),
+            ("files", [(_pax(200_000) + _member("f", b"")) * 5] * 50, None),
+            ("a missing link", [_member("h", b"", type=tarfile.LNKTYPE, linkname="gone"),
+                                *[_member("f") * 1000] * 20], "can't make the link 'h'"),
+            ("left out", ((_pax(50_000) + _member("l" * 90, b"", **link))
+                          for _ in range(1000)), None)]:
+        conn = _Script(itertools.chain(chunks, [END]))
+        skipped = transfer.SkipList(400)
+        limit, transfer.MAX_FOLDERS = transfer.MAX_FOLDERS, 4 << 20
+        tracemalloc.start()
+        try:
+            got = recv_path(conn, tempfile.mkdtemp(prefix="cs_dst_"), on_skip=skipped.add)
+        except tarfile.ReadError as e:
+            got = str(e)
+            assert conn.told == got, (what, conn.told)
+        finally:
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            transfer.MAX_FOLDERS = limit
+        assert error in got if error else isinstance(got, int), (what, got)
+        assert peak < 12 << 20, (what, peak)
+        if what == "a missing link":
+            assert conn.taken < 100_000, conn.taken     # found out at once
+        if what == "left out":
+            shown = len(skipped.lines()) - 1
+            assert 0 < shown < 5 and skipped.lines()[-1] == f"... and {1000 - shown} more"
+            assert len(conn.sent) < 5000
+
+
+def test_entry_that_never_comes_is_not_waited_for():
+    """If it is left out, tarfile passes over its claimed size, without noticing the end."""
+    conn = _Script([_member("one"), _member("../out", b"", size=1 << 60), END])
+    res = []
+
+    def receive():
+        try:
+            res.append(recv_path(conn, tempfile.mkdtemp(prefix="cs_dst_"), on_skip=str))
+        except tarfile.ReadError as e:
+            res.append(str(e))
+    threading.Thread(target=receive, daemon=True).start()
+    wait_for(lambda: res)
+    assert res == ["damaged archive: unexpected end of data"], res
+
+
+def test_an_archive_that_python_cannot_extract_is_a_tar_error():
+    one, two = _member("one"), _member("two")
+    for what, bad in [
+            ("missing link", _member("h", b"", type=tarfile.LNKTYPE, linkname="gone")),
+            ("time", _member("t", mtime=1 << 70)),
+            ("null", _pax(path="a\0b") + _member("a")),
+            ("sparse", _pax(GNU__sparse__map="x") + _member("s")),
+            ("nested", _pax() * 2000 + _member("n"))]:
+        got, _, failed = _receive(one, bad, two, END)
+        assert isinstance(got, tarfile.ReadError), (what, got)
+        assert failed is None or str(got) in str(failed), (what, failed)
+
+
+def test_nothing_is_lost_after_a_link_that_cannot_be_made():
+    """tarfile would look for a file to copy instead, and so skip all the rest."""
+    if sys.platform == "win32":
+        return  # there tarfile catches other errors, and only this can be simulated
+    real = os.symlink
+
+    def symlink(*_, **__):
+        raise NotImplementedError
+    os.symlink = symlink
+    try:
+        for target in ("one", "gone"):
+            got, _, failed = _receive(
+                _member("one"), _member("l", b"", type=tarfile.SYMTYPE, linkname=target),
+                _member("two"), END)
+            assert isinstance(got, tarfile.ReadError) and "the link 'l'" in str(got), got
+            assert failed is None or "the link 'l'" in str(failed), failed
+    finally:
+        os.symlink = real
+
+
+def test_many_files_and_folders_arrive():
+    """More than any part of an archive is remembered."""
+    src, dst = _tree(), tempfile.mkdtemp(prefix="cs_dst_")
+    for i in range(300):
+        os.makedirs(os.path.join(src, f"d{i}", "below"))
+        with open(os.path.join(src, f"d{i}", "below", "file"), "wb") as fh:
+            fh.write(b"%d" % i)
+    if sys.platform != "win32":
+        os.link(os.path.join(src, "d7", "below", "file"), os.path.join(src, "d8", "same"))
+    for i in range(300):
+        os.utime(os.path.join(src, f"d{i}"), (1000 + i, 1000 + i))
+    res, _ = _transfer(src, dst)
+    assert isinstance(res["send"], int) and isinstance(res["recv"], int), res
+    out = os.path.join(dst, os.path.basename(src))
+    assert len(os.listdir(out)) == 300
+    for i in range(300):
+        with open(os.path.join(out, f"d{i}", "below", "file"), "rb") as fh:
+            assert fh.read() == b"%d" % i
+        assert os.stat(os.path.join(out, f"d{i}")).st_mtime == 1000 + i
+    if sys.platform != "win32":
+        assert os.path.samefile(os.path.join(out, "d7", "below", "file"),
+                                os.path.join(out, "d8", "same"))
+
+
+def test_long_names_and_links_still_arrive():
+    name = "\N{SNOWMAN}" * 80
+    src = _tree(**{name: b"x"})
+    os.symlink(name, os.path.join(src, "link"))
+    dst = tempfile.mkdtemp(prefix="cs_dst_")
+    res, _ = _transfer(src, dst)
+    assert isinstance(res["send"], int) and isinstance(res["recv"], int), res
+    with open(os.path.join(dst, os.path.basename(src), "link"), "rb") as fh:
+        assert fh.read() == b"x"
+
+
+def test_socket_is_reported():
+    if not hasattr(socket, "AF_UNIX") or sys.platform == "win32":
+        return
+    src = _tree(ok=b"fine")
+    with socket.socket(socket.AF_UNIX) as s:
+        here = os.getcwd()
+        os.chdir(src)  # its path may be too long for a socket
+        try:
+            s.bind("sock")
+        finally:
+            os.chdir(here)
+        name = os.path.basename(src)
+        for path, left in ((src, f"{name}/sock"), (os.path.join(src, "sock"), "sock")):
+            dst, skipped, told = tempfile.mkdtemp(prefix="cs_dst_"), [], []
+            res, _ = _transfer(path, dst, send_kw={"on_skip": told.append},
+                               on_skip=skipped.append)
+            assert isinstance(res["send"], int) and isinstance(res["recv"], int), res
+            assert told == skipped == [f"{left!r} is a special file"], (told, skipped)
+            assert os.listdir(dst) == ([name] if path == src else [])
+        res, _ = _transfer(src, tempfile.mkdtemp(prefix="cs_dst_"))  # strict default
+        assert isinstance(res["recv"], tarfile.FilterError), res
+        assert isinstance(res["send"], ConnectionError), res
+
+
+def test_destination_is_checked_without_making_it():
+    root = _tree(file=b"x")
+    transfer.check_destination(root)
+    transfer.check_destination(os.path.join(root, "new", "folder"))
+    assert os.listdir(root) == ["file"]
+    for bad in ("file", os.path.join("file", "below")):
+        raises(NotADirectoryError, transfer.check_destination, os.path.join(root, bad))
+    if sys.platform != "win32" and os.geteuid():
+        os.chmod(root, 0o500)
+        try:
+            raises(PermissionError, transfer.check_destination, os.path.join(root, "new"))
+            transfer.check_destination(root)  # what is in it may still be writable
+        finally:
+            os.chmod(root, 0o700)
+
+
+def test_destination_is_checked_as_the_system_sees_it():
+    raises(FileNotFoundError, transfer.check_destination, "")
+    if sys.platform == "win32":
+        return  # removes ".." without following links
+    root = _tree()
+    os.makedirs(os.path.join(root, "real", "sub"))
+    os.mkdir(os.path.join(root, "locked"))
+    os.symlink(os.path.join(root, "real", "sub"), os.path.join(root, "locked", "link"))
+    os.symlink("gone", os.path.join(root, "dangling"))
+    here = os.getcwd()
+    os.chdir(os.path.join(root, "locked"))
+    os.chmod(".", 0o500)
+    try:
+        for good in ("link/../out", "link/new/out/", "link/", ".", root + "/a//b/../c"):
+            transfer.check_destination(good)
+            os.makedirs(good, exist_ok=True)  # it was right
+        assert os.path.isdir(os.path.join(root, "real", "out"))
+        for bad in ("../dangling", "../dangling/", "../dangling/out"):
+            raises(NotADirectoryError, transfer.check_destination, bad)
+        if os.geteuid():
+            raises(PermissionError, transfer.check_destination, "out")
+            raises(PermissionError, transfer.check_destination, "link/../../locked/out")
+    finally:
+        os.chmod(".", 0o700)
+        os.chdir(here)
+
+
+def test_known_holes_of_old_versions_are_noticed():
+    real = getattr(tarfile, "LinkFallbackError", None)
+    try:
+        tarfile.LinkFallbackError = Exception
+        assert not transfer.extraction_has_known_holes()
+        del tarfile.LinkFallbackError
+        assert transfer.extraction_has_known_holes()
+    finally:
+        if real:
+            tarfile.LinkFallbackError = real
 
 
 def test_no_unsafe_fallback_on_old_python():

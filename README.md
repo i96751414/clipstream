@@ -96,7 +96,7 @@ are for Linux, from a model of a clipboard where every read or write takes 50 ms
 
 | data | default | `--mtu 1024` |
 |---|---:|---:|
-| incompressible | ~1.1 MiB/s | ~3.2 MiB/s |
+| incompressible | ~1.1 MiB/s | ~4.0 MiB/s |
 | source code | ~3.8 MiB/s | ~12 MiB/s |
 
 A real clipboard takes longer for larger frames and may refuse them, so expect less.

@@ -159,7 +159,11 @@ class Stream:
             self._mux._schedule(self)
 
     def recv(self, n: int = 65536, timeout: Optional[float] = None) -> bytes:
-        """Up to ``n`` bytes; ``b""`` only if the peer has ended the stream."""
+        """Up to ``n`` bytes; ``b""`` only if the peer has ended the stream, or ``n`` is 0."""
+        if n < 0:
+            raise ValueError("n must not be negative")
+        if n == 0:
+            return b""
         with self._cond:
             if not _wait(self._cond, lambda: self._unread or self._ended or self._error,
                          timeout):

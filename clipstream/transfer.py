@@ -10,6 +10,7 @@ traversal from a crafted archive.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -29,6 +30,11 @@ ProgressCB = Optional[Callable[[int], None]]
 MAX_REASON = 200             # characters for an entry that was left out
 MAX_SHOWN = 3500             # bytes for all of them: the sender must get that in time
 MAX_RESULT = 64 * 1024       # that we take from the receiver
+MAX_LISTED = 1024 * 1024     # bytes for all of them, where they are shown in full
+MAX_HEADER = 256 * 1024      # bytes of long names and the like, for one entry
+FOLDER_SIZE = 500            # bytes in memory, and its name. tarfile keeps all until the end
+MAX_FOLDERS = 256 * 1024 * 1024  # bytes for all of them
+MAX_PADDING = 1024 * 1024    # zeros after the end of an archive. We send less than 10 KiB
 
 
 class _ConnWriter:
@@ -57,27 +63,109 @@ class _ConnReader:
         self.conn = conn
         self.n = 0
         self.progress = progress
+        self._ended = False
 
-    def read(self, size: int = -1) -> bytes:
-        if size is None or size < 0:
-            chunks = []
-            while True:
-                c = self.conn.recv(65536)
-                if not c:
-                    break
-                chunks.append(c)
-            data = b"".join(chunks)
-        else:
-            data = self.conn.recv_exact(size)
+    def read(self, size: int) -> bytes:
+        data = self.conn.recv_exact(size)
+        if not data:
+            if self._ended:
+                # To pass over what is left out, tarfile reads as much as the entry claims
+                # to have, whether it comes or not. That could take for ever.
+                raise tarfile.ReadError("damaged archive: unexpected end of data")
+            self._ended = True
         self.n += len(data)
         if self.progress:
             self.progress(self.n)
         return data
 
 
+class _TarInfo(tarfile.TarInfo):
+    """Checks the headers of an archive that we receive. They come from a peer that may be
+    malicious, and tarfile limits nothing."""
+
+    @classmethod
+    def fromtarfile(cls, archive):
+        try:
+            info = super().fromtarfile(archive)
+        except tarfile.EOFHeaderError:  # type: ignore[attr-defined]
+            raise  # the proper end
+        except tarfile.HeaderError as e:
+            # tarfile would take this for the end too, and we would lose what follows.
+            raise tarfile.ReadError(f"damaged archive: {e}") from None
+        if info.issparse():
+            raise tarfile.ReadError(NOT_OURS)
+        return info
+
+    def _proc_member(self, archive):
+        # Meant to be overridden, says tarfile. It is called for each header.
+        if self.type in (tarfile.XGLTYPE, tarfile.GNUTYPE_SPARSE):
+            raise tarfile.ReadError(NOT_OURS)
+        if self.type in (tarfile.XHDTYPE, tarfile.SOLARIS_XHDTYPE,
+                         tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK):
+            archive.header_size += abs(self.size)  # yes, it can be negative
+            if archive.header_size > MAX_HEADER:
+                raise tarfile.ReadError("damaged archive: a header is too long")
+        return super()._proc_member(archive)  # type: ignore[misc]
+
+    def _proc_gnusparse_10(self, *_):
+        raise tarfile.ReadError(NOT_OURS)  # this would read a list of any length
+
+
+# Sparse files, and headers for all that follows: they take memory without a limit.
+NOT_OURS = "damaged archive: it has entries that clipstream never sends"
+
+
+class _TarWriter(tarfile.TarFile):
+    """Leaves nothing out silently."""
+
+    def gettarinfo(self, name=None, arcname=None, fileobj=None):
+        info = super().gettarinfo(name, arcname, fileobj)
+        if info is None:
+            # A socket, which an archive can't hold. Say that it is a named pipe: the
+            # receiver leaves that out as well, and both sides report it.
+            info = self.tarinfo(str(arcname or name).replace(os.sep, "/"))
+            info.type = tarfile.FIFOTYPE
+        return info
+
+
 class _TarFile(tarfile.TarFile):
     """Files get their name once they are complete. Until then, one that was there
-    before stays as it is, and a broken transfer leaves no partial one."""
+    before stays as it is, and a broken transfer leaves no partial one.
+
+    Entries are forgotten once they are extracted, however many there are."""
+
+    tarinfo = _TarInfo
+    header_size = 0              # of the long names and the like of the current entry
+    _folders = 0                 # bytes that they take in memory
+    _current = ""
+
+    def next(self):
+        self.header_size = 0
+        info = super().next()
+        self.members.clear()  # type: ignore[attr-defined]
+        if info is not None:
+            self._current = info.name
+            if info.isdir():
+                # extractall() keeps these, to set their times at the end.
+                info.pax_headers = {}
+                info.linkname = info.uname = info.gname = ""
+                self._folders += FOLDER_SIZE + len(info.name)
+                if self._folders > MAX_FOLDERS:
+                    raise tarfile.ReadError("the archive has too many folders")
+        return info
+
+    def getmembers(self):
+        """tarfile looks here for a file to copy, if it can't make a link to it. In a stream
+        that file has passed, and searching for it would skip all that is still to come."""
+        raise tarfile.ReadError(
+            f"can't make the link {self._current!r}: it isn't allowed here, or what it "
+            "links to is missing")
+
+    def finish(self):
+        """After the last entry: read up to the end of the stream."""
+        rest = self.fileobj.read(MAX_PADDING + 1)  # type: ignore[union-attr]
+        if len(rest) > MAX_PADDING or any(rest):
+            raise tarfile.ReadError("damaged archive: there is more after the end")
 
     def makefile(self, tarinfo, targetpath):
         if os.path.islink(targetpath):
@@ -116,6 +204,29 @@ def check_extraction_support():
             "use 3.11.4 or newer")
 
 
+def extraction_has_known_holes() -> bool:
+    """True if the 'data' filter of this Python lets a crafted archive write outside the
+    destination: CVE-2025-4517 and others, fixed in 3.11.13, 3.12.11 and 3.13.4. (Not told by
+    the version, as Linux distributions fix older ones. This came with the fix.)"""
+    return not hasattr(tarfile, "LinkFallbackError")
+
+
+def check_destination(dest: str):
+    """Raise `OSError` if `recv_path` can't use ``dest``, as far as one can tell without
+    making it."""
+    if not dest:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), dest)
+    # Go up as makedirs() does. abspath() would get "link/.." wrong.
+    path = dest
+    while not os.path.lexists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path) or os.curdir
+    if not os.path.isdir(path):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+    # If it exists, we may only need to write to a folder in it.
+    if path != dest and not os.access(path, os.W_OK | os.X_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+
+
 def send_path(conn: Connection, path: str, progress: ProgressCB = None,
               arcname: Optional[str] = None,
               on_skip: Optional[Callable[[str], None]] = None):
@@ -139,7 +250,7 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
         writer = _ConnWriter(conn, progress)
         # 'w|' = streaming write; blocksize kept modest so data flows steadily.
         # (Streaming modes only need write(); the type stubs ask for a whole file.)
-        with tarfile.open(  # type: ignore[call-overload]
+        with _TarWriter.open(  # type: ignore[call-overload]
                 fileobj=writer, mode="w|", bufsize=10240) as tar:
             try:
                 tar.add(path, arcname=arcname, recursive=True)
@@ -164,18 +275,31 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
     return writer.n
 
 
-def _write_result(conn: Connection, skipped: list[str]):
+class SkipList:
+    """Collects what is left out, for ``on_skip``: what fits in ``room`` bytes, and how many
+    more there were."""
+
+    def __init__(self, room: int = MAX_LISTED):
+        self._room = room
+        self._shown: list[str] = []
+        self._more = 0
+
+    def add(self, why: str):
+        if not self._more:
+            self._room -= len(json.dumps(why))
+            if self._room >= 0:
+                self._shown.append(why)
+                return
+        self._more += 1
+
+    def lines(self) -> list[str]:
+        return self._shown + ([f"... and {self._more} more"] if self._more else [])
+
+
+def _write_result(conn: Connection, skipped: SkipList):
     """Tell the sender what became of its files: a JSON object, of which it ignores what it
     doesn't know. Versions before 3.1 send none, and ignore all of it."""
-    shown: list[str] = []
-    size = 0
-    for why in skipped:
-        size += len(json.dumps(why[:MAX_REASON]))
-        if size > MAX_SHOWN:
-            shown.append(f"... and {len(skipped) - len(shown)} more")
-            break
-        shown.append(why[:MAX_REASON])
-    conn.send(json.dumps({"skipped": shown}).encode())
+    conn.send(json.dumps({"skipped": skipped.lines()}).encode())
 
 
 def _read_result(conn: Connection) -> list[str]:
@@ -201,10 +325,13 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
     Entries that would be unsafe to extract (absolute or escaping links,
     device files, ...) raise `tarfile.FilterError`, or, if ``on_skip`` is given,
     are left out and described to it. On any failure the peer is told. Files are
-    replaced one by one, each once it has been received completely."""
+    replaced one by one, each once it has been received completely.
+
+    Some versions of Python don't notice all unsafe entries: see
+    `extraction_has_known_holes`."""
     try:
         check_extraction_support()
-        skipped = []
+        skipped = SkipList(MAX_SHOWN)
 
         def safe(member, dest_path):
             try:
@@ -213,14 +340,19 @@ def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
                 if on_skip is None:
                     raise
                 on_skip(str(e))
-                skipped.append(str(e))
+                skipped.add(str(e)[:MAX_REASON])
                 return None
 
         os.makedirs(dest, exist_ok=True)
         reader = _ConnReader(conn, progress)
-        with _TarFile.open(fileobj=reader, mode="r|") as tar:  # type: ignore[call-overload]
-            tar.extractall(dest, filter=safe)
-        reader.read()  # up to EOF: the sender finished without an error
+        try:
+            with _TarFile.open(  # type: ignore[call-overload]
+                    fileobj=reader, mode="r|") as tar:
+                tar.extractall(dest, filter=safe)
+                tar.finish()  # raises if the sender didn't finish without an error
+        except (ValueError, OverflowError, RecursionError) as e:
+            # From tarfile, or from Python for a name or a time that can't be.
+            raise tarfile.ReadError(f"can't extract the archive: {e}") from e
         # From here on we have everything; only the sender's confirmation can be missing.
         with contextlib.suppress(ConnectionError):
             _write_result(conn, skipped)

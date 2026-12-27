@@ -582,6 +582,16 @@ def test_timeouts_are_not_eof():
     a.abort()
 
 
+def test_negative_size_is_not_the_end():
+    a, b = pair()
+    a.send(b"abc")
+    for n in (-1, -100):
+        raises(ValueError, b.recv, n)
+        raises(ValueError, b.recv_exact, n)
+    assert b.recv(0) == b"" and b.recv_exact(3, timeout=5) == b"abc"
+    a.abort(); b.abort()
+
+
 def test_send_that_times_out_says_how_much_it_took():
     a, b = pair(mtu=1024, recv_buffer=1000)
     data = rand_bytes(500_000)

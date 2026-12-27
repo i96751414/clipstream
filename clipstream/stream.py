@@ -212,9 +212,11 @@ class Connection:
 
     def recv(self, n: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
         """Return up to ``n`` bytes (all available if ``n`` is None). Returns
-        ``b''`` only at end of stream; raises `ConnectionTimeout` on timeout and
-        `ConnectionError` if the stream ended without the peer closing it."""
-        if n is not None and n <= 0:
+        ``b''`` only at end of stream, or if ``n`` is 0; raises `ConnectionTimeout` on
+        timeout and `ConnectionError` if the stream ended without the peer closing it."""
+        if n is not None and n < 0:
+            raise ValueError("n must not be negative")
+        if n == 0:
             return b""
         with self._cond:
             buf = self._recv
@@ -232,6 +234,8 @@ class Connection:
     def recv_exact(self, n: int, timeout: Optional[float] = None) -> bytes:
         """Read exactly ``n`` bytes, or fewer if EOF is reached first. On
         timeout nothing is consumed."""
+        if n < 0:
+            raise ValueError("n must not be negative")
         buf = bytearray()
         deadline = None if timeout is None else time.monotonic() + timeout
         while len(buf) < n:

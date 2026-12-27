@@ -68,9 +68,12 @@ clipstream send ./a_whole_folder      # ... or a folder
 - If the path to send is a symlink, what it points to is sent, under the link's name. Symlinks
   inside a folder are sent as links.
 - Entries that could write outside the destination are left out and listed. That includes
-  harmless ones, such as the absolute symlinks in a Python venv. Both sides then exit with status 1,
-  and `recv` has the full list if it is long.
+  harmless ones, such as the absolute symlinks in a Python venv. So are devices, named pipes and
+  sockets, which are no files. Both sides then exit with status 1,
+  and `recv` has the longer list, up to 1 MiB of it.
   (If one of them runs a version before 3.1, only `recv` does.)
+- If the receiver can't make a link, as on Windows without the permission to make symlinks, the
+  transfer fails with an error.
 - `send` succeeds only after the receiver has extracted everything.
 
 Messages go to standard error. The progress of a transfer is only shown on a terminal.

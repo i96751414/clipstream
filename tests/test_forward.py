@@ -720,6 +720,10 @@ def test_patterns():
           "a.corp.example.org:443", "a.corp.example.:443"]),
         ("*.3.4:80", ["x.3.4:80"], ["[::ffff:1.2.3.4]:80"]),
         ("*:*", ["a:1", "[::1]:2"], []),
+        # composed or not, as typed on another system
+        ("*.mu\u0308nchen.example:443", ["a.m\xfcnchen.example:443", "a.MU\u0308NCHEN.example:443"],
+         ["m\xfcnchen.example:443", "a.munchen.example:443"]),
+        ("*.m\xfcnchen.example:443", ["a.mu\u0308nchen.example:443"], []),
         ("[0:0::1]:80", ["[::1]:80", "[0:0:0:0:0:0:0:1]:80"], ["[::2]:80", "localhost:80"]),
     ):
         rule = AllowList([pattern])
