@@ -2,7 +2,7 @@
 import threading
 import time
 
-from _util import (FAST, LOSSY, Slot, connect, main, one_way, pair, raises, rand_bytes,
+from _util import (FAST, LOSSY, Slot, connect, copy, main, one_way, pair, raises, rand_bytes,
                    synced_pair, wait_for)
 
 from clipstream import protocol
@@ -326,6 +326,135 @@ def test_idle_connection_stays_up():
     time.sleep(1.2)
     a.send(b"still here")
     assert b.recv(timeout=2) == b"still here"
+    a.abort(); b.abort()
+
+
+def test_idle_connection_does_not_touch_what_was_copied():
+    for tokens in (True, False):
+        for copied in ("the user's text", ""):       # "": something that isn't text
+            slot = SharedSlot()
+            a, b = connect(Slot(slot, tokens=tokens), Slot(slot, tokens=tokens),
+                           idle_timeout=0.4, keep_copy=600)
+            a.send(b"x")
+            assert b.recv(timeout=2) == b"x"
+            copy(copied, slot)
+            time.sleep(1.0)
+            assert slot.read() == copied
+            for src, dst in ((a, b), (b, a)):
+                src.send(b"still here")
+                assert dst.recv(timeout=2) == b"still here"
+            copy(copied, slot)
+            b._stop.set()                             # it dies without a word
+            b._thread.join()
+            time.sleep(0.6)
+            assert slot.read() == copied
+            a.send(b"anyone?")
+            assert "no response" in str(raises(ConnectionError, a.recv, timeout=5))
+            a.abort()
+
+
+def test_what_was_copied_is_only_kept_for_so_long():
+    slot = SharedSlot()
+    a, b = connect(Slot(slot), Slot(slot), idle_timeout=0.4, keep_copy=1)
+    copy("copied", slot)
+    b._stop.set()
+    b._thread.join()
+    t0 = time.monotonic()
+    assert "no response" in str(raises(ConnectionError, a.recv, timeout=5))
+    assert time.monotonic() - t0 > 0.7
+    a.abort()
+    for wrong in (-1, float("nan")):
+        raises(ValueError, Connection, Slot(slot), active=True, keep_copy=wrong)
+
+
+def test_program_that_hangs_after_something_was_copied_from_it():
+    """On Linux it has to answer each read. As long as it doesn't, there is nothing to keep."""
+    class Hanging(Slot):
+        hangs = False
+
+        def read(self):
+            text = self.slot.read()
+            if self.hangs and text == "copied":
+                raise TransportBusy("no answer")
+            return text
+
+    for lasts in (0.05, 2):
+        slot = SharedSlot()
+        ends = [Hanging(slot, tokens=False) for _ in range(2)]
+        a, b = connect(*ends, idle_timeout=2, io_timeout=1, keep_copy=600)
+        copy("copied", slot)
+        for t in ends:
+            t.hangs = True
+        time.sleep(lasts)
+        for t in ends:
+            t.hangs = False
+        time.sleep(0.6)
+        assert (slot.read() == "copied") == (lasts < 1)   # a moment does no harm
+        a.send(b"x")
+        assert b.recv(timeout=2) == b"x"
+        a.abort(); b.abort()
+
+
+def test_large_copy_is_not_read_all_the_time():
+    class Slow(Slot):
+        reads = 0
+
+        def read(self):
+            self.reads += 1
+            text = self.slot.read()
+            time.sleep(0.02 if text == "large" else 0)
+            return text
+
+    slot = SharedSlot()
+    ta, tb = Slow(slot, tokens=False), Slow(slot, tokens=False)
+    a, b = connect(ta, tb, keep_copy=600)
+    copy("large", slot)
+    before = ta.reads
+    time.sleep(1)
+    assert 2 <= ta.reads - before <= 12               # not 50
+    t0 = time.monotonic()
+    b.send(b"x")
+    assert a.recv(timeout=2) == b"x"
+    assert time.monotonic() - t0 < 0.6
+    a.abort(); b.abort()
+
+
+def test_what_we_send_does_not_wait_for_the_next_look_at_a_large_copy():
+    class Slow(Slot):
+        looked_at = 0.0
+
+        def read(self):
+            text = self.slot.read()
+            if text == "large":
+                time.sleep(0.1)
+                self.looked_at = time.monotonic()
+            return text
+
+    slot = SharedSlot()
+    ta = Slow(slot, tokens=False)
+    a, b = connect(ta, Slot(slot), keep_copy=600)
+    copy("large", slot)
+    seen = ta.looked_at
+    wait_for(lambda: ta.looked_at != seen)            # the next look is half a second away
+    before, t0 = ta.writes, time.monotonic()
+    a.send(b"x")
+    wait_for(lambda: ta.writes > before)
+    assert time.monotonic() - t0 < 0.4                # it has looked again, and written
+    assert b.recv(timeout=2) == b"x"
+    a.abort(); b.abort()
+
+
+def test_idle_connection_with_a_clipboard_each():
+    """What was copied may reach only one of them, e.g. if the link doesn't pass on images."""
+    ta, tb = synced_pair(0.01)
+    a, b = connect(ta, tb, idle_timeout=0.4, keep_copy=600)
+    ta.slot.write("")
+    time.sleep(1.2)
+    a.send(b"still here")
+    assert b.recv(timeout=2) == b"still here"
+    copy("copied", ta.slot, tb.slot)
+    time.sleep(1.0)
+    assert ta.slot.read() == tb.slot.read() == "copied"
     a.abort(); b.abort()
 
 

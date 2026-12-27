@@ -141,6 +141,18 @@ def wait_for(pred, timeout=5.0):
         time.sleep(0.005)
 
 
+def copy(text, *clipboards):
+    """Copy ``text`` as a user would, to the clipboards of an idle connection. If that is
+    just checking whether the peer is there, it may still replace it: then again."""
+    for _ in range(20):
+        for c in clipboards:
+            c.write(text)
+        time.sleep(0.3)
+        if all(c.read() == text for c in clipboards):
+            return
+    raise AssertionError("what was copied never stays")
+
+
 def rand_bytes(n, seed=0):
     return random.Random(seed).randbytes(n)
 

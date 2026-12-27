@@ -84,6 +84,7 @@ unknown is ignored, and so are all of them by versions before 3.1. So more can b
 | option | meaning |
 |---:|---|
 | 1 | name of what the app does, such as `send` or `pipe`. A side that expects another refuses to connect |
+| 2 | for how many seconds this side leaves foreign content alone while idle (8 bytes, a double). The shorter time of both sides counts, and none if one doesn't give it. See [below](#sharing-the-clipboard-while-idle) |
 
 | flag | meaning |
 |---|---|
@@ -131,8 +132,25 @@ left out.
 | foreign content replaces a frame | writes it again at once. If that goes on and the peer is silent, it pauses before each rewrite, up to `--rewrite-pause` |
 | the clipboard is busy | retries for 15 s before giving up |
 | an error, or Ctrl+C | tells the other side, with the reason (RST) |
-| the peer vanishes | gives up after `--idle-timeout`. Idle connections are probed, so that they aren't mistaken for dead ones |
+| the peer vanishes | gives up after `--idle-timeout`. Idle connections are probed, so that they aren't mistaken for dead ones, [unless they yield](#sharing-the-clipboard-while-idle) |
 | someone else asks to connect | asks the peer whether it is still there, and only gives up if it stays silent for about 20 s, or longer on a slow link: it has probably restarted |
+
+### Sharing the clipboard while idle
+
+An idle connection is probed about every 10 s, and that would replace whatever the user has copied. `forward` may be
+idle for hours, so there both sides yield, if both give option 2. While foreign content is on the clipboard and nothing
+is left to send, a side neither probes nor counts how long the peer has been silent. It does so until the content has
+been there for `--keep-copy`, 10 minutes by default, or the shorter time of the two sides. Then, or once it has
+something to send or a frame is back on the clipboard, the peer has the full `--idle-timeout` to say something.
+
+- A probe is always answered: if there are two clipboards, what was copied may have reached only one of them.
+- If the clipboard can't be read, as when the program that owns the content hangs, a side doesn't yield. A probe then
+  replaces the content, or the clipboard would stay unusable until the connection fails.
+- A lost peer goes unnoticed for that much longer, whatever the reason. The other commands would keep the user waiting
+  for the rest of the data, so they don't yield.
+- Neither does a connection of which one side has ended its stream, as the other may be waited for.
+- Without a change counter, as on Linux, foreign content is read at every poll. While yielding, a side pauses five times
+  as long as that takes, up to half a second, or a large image would keep both machines busy.
 
 ### Quick successions
 

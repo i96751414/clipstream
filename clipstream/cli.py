@@ -33,6 +33,7 @@ BUSY_TIMEOUT = 2.0  # for `bootstrap` to get hold of the clipboard
 MAX_FILES = 4096
 # What the other side has to run
 COUNTERPARTS = {"send": "recv", "recv": "send", "pipe": "pipe", "forward": "forward"}
+KEEP_COPY = 600              # seconds; `forward` may be idle all day
 STOP_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP")
                 if hasattr(signal, name)]  # no SIGHUP on Windows
 
@@ -73,6 +74,7 @@ def _make_conn(args, backend: Backend, active: bool) -> Connection:
         rewrite_pause=args.rewrite_pause,
         service=args.cmd,
         expects=COUNTERPARTS[args.cmd],
+        keep_copy=args.keep_copy if args.cmd == "forward" else 0,
     )
 
 
@@ -92,6 +94,10 @@ def _positive(text: str) -> float:
 
 def _not_negative(text: str) -> float:
     return 0.0 if float(text) == 0 else _positive(text)
+
+
+def _keep_copy(text: str) -> float | None:
+    return None if text == "none" else _not_negative(text)
 
 
 def _local_port(text: str) -> tuple[int, Target]:
@@ -186,6 +192,11 @@ def _parser(pasted: bool = False) -> argparse.ArgumentParser:
                          "port, the host, or the first part of its name: '*.example.com:443'")
     pf.add_argument("--allow-all", action="store_true",
                     help="let the other side connect to anything this machine can reach")
+    pf.add_argument("--keep-copy", type=_keep_copy, default=KEEP_COPY, metavar="S",
+                    help="leave what you copy on the clipboard for this many seconds, unless "
+                         "a program sends or receives something; then a lost connection is "
+                         "noticed that much later. 0 = replace it at the next check, none = no "
+                         f"limit. The shorter one of both sides counts (default {KEEP_COPY})")
     _add_common(pf)
 
     pb = sub.add_parser("bootstrap", help="copy clipstream itself, as a script to "

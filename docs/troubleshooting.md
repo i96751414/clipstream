@@ -49,6 +49,8 @@ it can still happen now and then.
 The other side has been silent for 60 s. It may have been killed, or the session was disconnected.
 If it was only suspended for a while, raise `--idle-timeout`.
 
+`forward` may notice only [some minutes later](forward.md#copying-and-pasting-meanwhile), if you have copied something.
+
 ## `forward`: a program can't connect
 
 - **`not allowed by the other side`**: that side needs an [`--allow`](forward.md#what-to-allow) for the target,
@@ -64,7 +66,8 @@ If it was only suspended for a while, raise `--idle-timeout`.
 ## Other programs and the clipboard
 
 - **Copying and pasting** clashes with clipstream, which owns the clipboard while it runs. It
-  recovers when a frame is overwritten, but don't press Ctrl+C to copy during a transfer.
+  recovers when a frame is overwritten, but don't press Ctrl+C to copy during a transfer. Only `forward`
+  [leaves alone what you copy](forward.md#copying-and-pasting-meanwhile), while nothing is being transferred.
 - **Clipboard managers** see every frame as a new entry: about 400 of 350 KB, plus as many small
   ones, for 100 MiB of incompressible data. That can push out your own history and leave the data in
   it, on both machines. Pause them during a transfer, or clear their history afterwards, and use a

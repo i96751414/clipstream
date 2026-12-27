@@ -8,13 +8,16 @@ overview and ``frame.py`` for the wire format.
 from __future__ import annotations
 
 import enum
+import math
 import secrets
+import struct
 from typing import Optional
 
 from .buffers import ReceiveBuffer, SendBuffer
 from .frame import (
     F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN,
-    Frame, OPT_SERVICE, ROLE_ACTIVE, ROLE_PASSIVE, pack_options, unpack_options,
+    Frame, OPT_SERVICE, OPT_YIELD, ROLE_ACTIVE, ROLE_PASSIVE, pack_options,
+    unpack_options,
 )
 from .pacing import AckDelay, FrameSpacing, RewriteLimit
 from .timer import RetransmitTimer
@@ -26,6 +29,9 @@ HOLD_PROBE = 2.0             # probe a full peer after this long without news
 MAX_SERVICE = 64             # bytes of the name of a service
 REPLACED = 16                # timeouts, after ``io_timeout``, that a peer which may have
                              # restarted has to answer our probe
+
+
+_SECONDS = struct.Struct(">d")
 
 
 class State(enum.Enum):
@@ -50,14 +56,20 @@ class Protocol:
     def __init__(self, active: bool, send: SendBuffer, recv: ReceiveBuffer,
                  timer: RetransmitTimer, idle_timeout: Optional[float], linger: float,
                  io_timeout: float, rewrite_pause: float,
-                 service: str = "", expects: str = ""):
+                 service: str = "", expects: str = "", keep_copy: Optional[float] = 0):
         self.role = ROLE_ACTIVE if active else ROLE_PASSIVE
         # high half: the active peer's nonce; low half: the passive peer's
         self.session = (secrets.randbelow(0xFFFFFFFF) + 1) << 32 if active else 0
         self.state = State.SYN_SENT if active else State.LISTEN
         self.error: Optional[str] = None
         self.rst_reason: Optional[str] = None
-        self._options = pack_options({OPT_SERVICE: service.encode()} if service else {})
+        options = {}
+        if service:
+            options[OPT_SERVICE] = service.encode()
+        self._keep_copy = math.inf if keep_copy is None else keep_copy
+        if keep_copy != 0:
+            options[OPT_YIELD] = _SECONDS.pack(self._keep_copy)
+        self._options = pack_options(options)
         self._expects = expects
         self.refused: Optional[str] = None   # why we refused a peer, if we did
         self._refusal: Optional[Frame] = None  # its SYN, until we have told it
@@ -82,6 +94,9 @@ class Protocol:
         self._tx = 0                     # number of the last frame we built
         self._peer_tx = 0                # ... and of the newest from the peer
         self._last_heard = 0.0
+        self.copied_at: Optional[float] = None  # see `FrameLink`
+        self._yield_for = 0.0            # how long we leave that alone while idle, as agreed
+        self._yielded_at = 0.0           # when we last did
         self._syn_at = 0.0               # when the newest SYN came
         self._rival = False              # another peer wants to connect, and ours has
                                          # been silent since
@@ -155,11 +170,26 @@ class Protocol:
                 > self._io_timeout + REPLACED * self.timer.timeout()):
             self.fail("peer restarted with a new connection")
             return False
-        if self._idle_timeout and now - self._last_heard > self._idle_timeout:
+        if self.yielding(now):
+            self._yielded_at = now
+        if self._idle_timeout and self._silence(now) > self._idle_timeout:
             self.fail(f"no response from peer for {self._idle_timeout:g}s"
                       + self._size_hint(now))
             return False
         return True
+
+    def yielding(self, now: float) -> bool:
+        """True while we leave what someone has copied on the clipboard, as we have nothing
+        to send. The peer does the same, so its silence means nothing then."""
+        s = self.send
+        return (self.copied_at is not None and now - self.copied_at < self._yield_for
+                and self.state == State.ESTABLISHED
+                and s.current is None and not s.has_unsent
+                and not (s.closing or self.recv.eof))  # else one side waits for the end
+
+    def _silence(self, now: float) -> float:
+        """How long the peer has been silent although it should have said something."""
+        return now - max(self._last_heard, self._yielded_at)
 
     def frame_written(self, f: Frame, ok: bool, now: float):
         if f.flags & F_RST:  # a refusal
@@ -217,6 +247,7 @@ class Protocol:
                 self.state = State.SYN_RCVD
                 self.timer.reset_backoff()
                 self._peer_tx = 0
+                self._agree(f)
             if f.tx > self._peer_tx:
                 self._peer_tx = f.tx
                 self._syn_at = now
@@ -229,6 +260,12 @@ class Protocol:
                 self._rival = True
                 self._owe_now = True
                 self.timer.reset_backoff()
+
+    def _agree(self, f: Frame):
+        """Do what the peer that sent this SYN or SYN-ACK does too."""
+        value = unpack_options(f.payload).get(OPT_YIELD, b"")
+        theirs = _SECONDS.unpack(value)[0] if len(value) == _SECONDS.size else 0.0
+        self._yield_for = min(theirs, self._keep_copy)  # NaN, too, means not at all
 
     def _misfit(self, f: Frame) -> Optional[str]:
         """What is wrong with the service of the peer that sent this SYN or SYN-ACK, to be
@@ -262,6 +299,7 @@ class Protocol:
         if why := self._misfit(f):
             self.fail(why)
             return
+        self._agree(f)
         self.state = State.ESTABLISHED
         self._heard(f, now)
         self._owe_now = True  # third leg of the handshake
@@ -447,7 +485,6 @@ class Protocol:
             return False
         if self._rival:
             return True
-        silent = now - self._last_heard
         if self.send.peer_hold and self.send.has_unsent:
-            return silent >= HOLD_PROBE
-        return self._keepalive is not None and silent >= self._keepalive
+            return now - self._last_heard >= HOLD_PROBE
+        return self._keepalive is not None and self._silence(now) >= self._keepalive

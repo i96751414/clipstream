@@ -26,11 +26,27 @@ class FrameLink:
         self._seen_token: object = object()
         self._failing: dict[str, float] = {}   # operation -> time of first failure
         self._clobbered = False
+        self._copied_at: Optional[float] = None
+        self.took = 0.0       # seconds that the last `read` needed
         self.undecodable = 0  # frames seen that we can't read: other password?
+
+    @property
+    def copied_at(self) -> Optional[float]:
+        """Since when the clipboard has held the same thing that isn't a frame. None if it
+        doesn't, or can't be used now: perhaps the program it comes from hangs, and then
+        only another write helps."""
+        return None if self._failing else self._copied_at
 
     def read(self, force: bool = False) -> Optional[Frame]:
         """The peer's frame if the clipboard holds one we haven't seen.
         ``force`` looks at the text even if the change counter stands still."""
+        start = time.monotonic()
+        try:
+            return self._read(force)
+        finally:
+            self.took = time.monotonic() - start
+
+    def _read(self, force: bool) -> Optional[Frame]:
         ok, tok = self._io("token")
         if not ok or (tok is not None and tok == self._seen_token and not force):
             return None
@@ -45,9 +61,12 @@ class FrameLink:
         if f is None:
             if looks_like_frame(text):
                 self.undecodable += 1
+                self._copied_at = None
             else:
                 self._clobbered = True
+                self._copied_at = time.monotonic()
             return None
+        self._copied_at = None
         if f.src == self._role:
             return None
         log.debug("%s READ  %s", self._name, f)
@@ -60,6 +79,7 @@ class FrameLink:
         if not ok:
             return False
         self._slot_text = text
+        self._copied_at = None
         # If the peer wrote between our write and this token() call its frame is
         # masked. That is repaired by the forced read before any retransmission.
         ok, tok = self._io("token")

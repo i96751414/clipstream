@@ -45,7 +45,8 @@ the other machine can't reach GitHub, run `clipstream bootstrap` and
 
 > [!IMPORTANT]
 > clipstream takes over the clipboard while it runs, on both machines. Don't copy anything until
-> it is done, and pause your clipboard manager, which would record every frame.
+> it is done, and pause your clipboard manager, which would record every frame. Only an idle
+> [`forward`](docs/forward.md#copying-and-pasting-meanwhile) leaves alone what you copy, for 10 minutes.
 
 ## What it does
 
