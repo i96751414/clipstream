@@ -29,7 +29,8 @@ class Bench:
     def path(self, name):
         return os.path.join(self.dir, name)
 
-    def cli(self, *args, connect=None, old_tar=False, folder_limit=None, **popen):
+    def cli(self, *args, connect=None, old_tar=False, folder_limit=None, stalled=None,
+            **popen):
         env = dict(os.environ, CLIPSTREAM_TEST_CLIP=self.path("clip"))
         if connect:
             env["CLIPSTREAM_TEST_CONNECT"] = str(connect)
@@ -37,6 +38,8 @@ class Bench:
             env["CLIPSTREAM_TEST_OLD_TAR"] = "1"
         if folder_limit:
             env["CLIPSTREAM_TEST_FOLDER_LIMIT"] = str(folder_limit)
+        if stalled:
+            env["CLIPSTREAM_TEST_STALLED"] = stalled
         return subprocess.Popen(
             [sys.executable, os.path.join(HERE, "_file_clipboard_cli.py"), *args],
             env=env, **{
@@ -209,14 +212,15 @@ def test_terminated_receiver_cleans_up():
 
 
 def test_interrupt_while_the_peer_is_stalled():
-    if WINDOWS:
-        return  # no SIGSTOP
+    # Its clipboard hangs. SIGSTOP would do too, but made CI's macOS machines hang as a whole.
     b = Bench()
     b.make(LONG)
-    r = b.cli("recv", "--dest", b.dst)
+    stalled = b.path("stalled")
+    r = b.cli("recv", "--dest", b.dst, stalled=stalled)
     s = b.cli("send", b.src)
     b.started()
-    r.send_signal(signal.SIGSTOP)
+    with open(stalled, "w"):
+        pass
     time.sleep(0.5)  # until the send buffer is full
     interrupt(s)
     finish(s, 130, "interrupted", timeout=8)

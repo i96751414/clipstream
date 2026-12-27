@@ -4,6 +4,7 @@ import os
 import signal
 import sys
 import tarfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # A shell may start background jobs with SIGINT ignored; undo that.
@@ -17,12 +18,15 @@ from clipstream.clipboard import Backend, TransportBusy
 from clipstream.stream import Connection
 
 PATH = os.environ["CLIPSTREAM_TEST_CLIP"]
+STALLED = os.environ.get("CLIPSTREAM_TEST_STALLED")  # while this exists, the clipboard hangs
 
 
 class FileBackend(Backend):
     name = "file"
 
     def read(self):
+        while STALLED and os.path.exists(STALLED):
+            time.sleep(0.05)
         try:
             with open(PATH) as fh:
                 return fh.read()

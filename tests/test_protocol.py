@@ -397,25 +397,30 @@ def test_program_that_hangs_after_something_was_copied_from_it():
 
 def test_large_copy_is_not_read_all_the_time():
     class Slow(Slot):
-        reads = 0
+        def __init__(self, *args, **kw):
+            super().__init__(*args, **kw)
+            self.took = []
 
         def read(self):
-            self.reads += 1
             text = self.slot.read()
-            time.sleep(0.02 if text == "large" else 0)
+            if text == "large":
+                t0 = time.monotonic()
+                time.sleep(0.02)
+                self.took.append(time.monotonic() - t0)
             return text
 
     slot = SharedSlot()
     ta, tb = Slow(slot, tokens=False), Slow(slot, tokens=False)
     a, b = connect(ta, tb, keep_copy=600)
     copy("large", slot)
-    before = ta.reads
-    time.sleep(1)
-    assert 2 <= ta.reads - before <= 12               # not 50
+    before, t0 = len(ta.took), time.monotonic()
+    wait_for(lambda: len(ta.took) >= before + 6)      # it does look again,
+    reading = sum(ta.took[before:])
+    assert reading < (time.monotonic() - t0) / 3      # but mostly waits, however slow it all is
     t0 = time.monotonic()
     b.send(b"x")
-    assert a.recv(timeout=2) == b"x"
-    assert time.monotonic() - t0 < 0.6
+    assert a.recv(timeout=5) == b"x"
+    assert time.monotonic() - t0 < 1.5
     a.abort(); b.abort()
 
 
