@@ -51,7 +51,7 @@ TESTS = {
     "socks": ["forward"],
     "forward": ["forward"],
     "bootstrap": ["bootstrap"],
-    "cli": ["options", "bootstrap", "cli"],
+    "cli": ["options", "bootstrap", "cli", "via"],
 }
 SKIPPED = {"__init__", "__main__"}  # they have no functions
 

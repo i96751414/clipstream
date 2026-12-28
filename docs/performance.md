@@ -49,9 +49,10 @@ while nothing is sent or received: after 2 s it starts to wait longer, and after
 - The other side may send that first frame two or three times until it is noticed.
 - It never waits longer than an eighth of `--idle-timeout`. But it doesn't know that of the other side: if you lower it
   there, keep it at eight times this one's `--max-poll` or more, or that side may take this one for lost.
-- If the other side is stopped and started again at once, this one may not see that it has said goodbye: that stays on the
-  clipboard for only about a second, until the new one replaces it. Then it takes about 25 s to notice, as if the other
-  side had been killed. In our tests, that happened with 2, but not with 1 or less. Nothing is lost.
+- It makes it more likely that a restart of the other side is noticed late. A side that is stopped says goodbye, but that
+  stays on the clipboard for only about a second if it is started again at once. If this side doesn't look in that time,
+  it takes about 25 s to notice, as if the other had been killed. In our tests, that happened with 2, but not with 1 or
+  less. Nothing is lost.
 - The other side takes the late answers for a slow link. So it also waits longer before it repeats a frame that was lost,
   by up to a few seconds, until some answers have come at the usual speed.
 - It isn't the same as [`--keep-copy`](forward.md#copying-and-pasting-meanwhile), which leaves alone what you copy.
