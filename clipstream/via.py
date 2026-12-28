@@ -7,7 +7,7 @@ An address is ``KIND:...``. The kinds are
   standard input. It runs without a shell.
 
 Reading and writing can use different addresses, also of different kinds. What we read was
-written by someone else, so its size is limited. The commands are only ever our own.
+written by someone else, so `FrameLink` limits its size. The commands are only ever our own.
 """
 
 from __future__ import annotations
@@ -18,24 +18,23 @@ import os
 import re
 import secrets
 import shlex
-import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
 from typing import IO, Optional
 
+from . import command
 from .frame import looks_like_frame
 from .transport import Transport, TransportBusy, TransportError
 
-MAX_TEXT = 90 * 1024 * 1024  # bytes; the largest frame, of 64 MiB, has 85.3 MiB as text
 COMMAND_TIMEOUT = 5.0        # seconds before a command that hangs is killed
 MAX_COMPLAINT = 200          # characters of what a failed command says that we pass on
 FIRST_READS = 20             # tries to see what a file holds that we are going to replace,
 RETRY = 0.05                 # and seconds between them
+START = 1024                 # bytes that show whether it is a frame
 # What we get if only the file is ours to write, not the folder; or if the file is another
 # user's, in a folder like /tmp, where everyone can only replace their own; or if a drive
 # doesn't let us give the new file the permissions of the old one.
@@ -72,7 +71,7 @@ class FileSlot:
         """Raise an error if the file holds anything but a frame, as we would replace it."""
         for left in reversed(range(FIRST_READS)):
             try:
-                text = self.read()
+                text = self.read(START)
                 break
             except TransportBusy as e:  # on Windows perhaps only for a moment
                 if not left:
@@ -83,18 +82,18 @@ class FileSlot:
             raise TransportError(f"{self.path} holds something else, which would be lost: "
                                  "delete it, or choose another file")
 
-    def read(self) -> Optional[str]:
+    def read(self, n: Optional[int] = None) -> Optional[str]:
         try:
             fd = self._open(os.O_RDONLY)
             if fd is None:
                 return ""
             with open(fd, "rb") as fh:
-                data = fh.read(MAX_TEXT + 1)
+                data = command.read_from(fh, n)
         except FileNotFoundError:
             return None
         except OSError as e:  # on Windows also while the peer replaces it
             raise TransportBusy(f"can't read {self.path}: {e.strerror}") from None
-        return _text(data)
+        return _text(data, n)
 
     def write(self, text: str) -> None:
         data = text.encode("utf-8")
@@ -206,10 +205,10 @@ class Command:
         if self._token is not None:
             self._token.close()
 
-    def read(self) -> Optional[str]:
+    def read(self, n: Optional[int] = None) -> Optional[str]:
         # While a command writes to something, that may be empty for a moment. So this must
         # not pass for a frame that got lost, or we would replace the peer's.
-        return _text(self._output(MAX_TEXT))
+        return _text(self._output(n), n)
 
     def write(self, text: str) -> None:
         data = text.encode("utf-8")
@@ -225,54 +224,34 @@ class Command:
         if self._token is None:
             return None
         # If it prints nothing, or too much, we can't tell.
-        now = self._token._output(1024)
+        now = self._token._output(1025)
         return (int(time.monotonic() / self.RECHECK), now) if 0 < len(now) <= 1024 else None
 
-    def _output(self, limit: int) -> bytes:
-        """What it prints, but not much more than ``limit``."""
+    def _output(self, n: Optional[int]) -> bytes:
+        """All that it prints, or at most the first ``n`` bytes."""
         got: list[bytes] = []
-
-        def read(p: subprocess.Popen[bytes]) -> None:
-            assert p.stdout is not None
-            with p.stdout as pipe:
-                got.append(pipe.read(limit + 1))
-
         try:
-            self._run(read, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            self._run(command.into(got, n), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
         except TransportBusy:
-            if not got or len(got[0]) <= limit:  # else it failed as we have stopped reading
+            if not got or n is None or len(got[0]) < n:  # else because we have stopped reading
                 raise
         return got[0]
 
-    def _run(self, talk: Callable[[subprocess.Popen[bytes]], None], stdin: int,
-             stdout: int) -> None:
+    def _run(self, talk: command.Talk, stdin: int, stdout: int) -> None:
         """Run it, and ``talk`` to it meanwhile."""
         with self._running:
             if self._closed:
                 raise TransportError("closed")
-            self._run_now(talk, stdin, stdout)
-
-    def _run_now(self, talk: Callable[[subprocess.Popen[bytes]], None], stdin: int,
-                 stdout: int) -> None:
-        end = time.monotonic() + COMMAND_TIMEOUT
-        try:
-            # Apart from us, so that all of it can be killed.
-            p = subprocess.Popen(self._command, stdin=stdin, stdout=stdout,
-                                 stderr=self._fresh_complaints(), start_new_session=True)
-        except OSError as e:
-            raise TransportError(f"can't run {self._name}: {e.strerror}") from None
-        # In a thread, as it may hang, or whatever it has started keep its output open for ever.
-        talker = threading.Thread(target=talk, args=(p,), daemon=True)
-        talker.start()
-        talker.join(COMMAND_TIMEOUT)
-        try:
-            if talker.is_alive():
-                raise subprocess.TimeoutExpired(self._name, COMMAND_TIMEOUT)
-            code = p.wait(max(0.0, end - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            _kill(p)
-            raise TransportBusy(f"{self._name} did not respond") from None
-        self._check(code)
+            try:
+                # Apart from us, so that all of it can be killed: what it has started could
+                # still write an old frame.
+                code = command.run(self._command, talk, COMMAND_TIMEOUT, own_group=True,
+                                   stdin=stdin, stdout=stdout, stderr=self._fresh_complaints())
+            except OSError as e:
+                raise TransportError(f"can't run {self._name}: {e.strerror}") from None
+            except subprocess.TimeoutExpired:
+                raise TransportBusy(f"{self._name} did not respond") from None
+            self._check(code)
 
     def _fresh_complaints(self) -> IO[bytes]:
         self._complaints.seek(0)
@@ -293,6 +272,8 @@ class ViaTransport(Transport):
     another. ``token``, for a command as ``source``: the address of one that prints
     something short, and something else after every write."""
 
+    reads_part = True
+
     def __init__(self, source: str, target: Optional[str] = None,
                  token: Optional[str] = None) -> None:
         (kind, where), (target_kind, to) = parse(source), parse(target or source)
@@ -312,8 +293,8 @@ class ViaTransport(Transport):
         self.same_slot = (isinstance(self._in, FileSlot) and isinstance(self._out, FileSlot)
                           and os.path.normcase(self._in.path) == os.path.normcase(self._out.path))
 
-    def read(self) -> Optional[str]:
-        return self._in.read()
+    def read(self, n: Optional[int] = None) -> Optional[str]:
+        return self._in.read(n)
 
     def write(self, text: str) -> None:
         self._out.write(text)
@@ -351,19 +332,8 @@ def _split(line: str) -> str | list[str]:
         raise ValueError(f"{line!r}: {e}") from None
 
 
-def _kill(p: subprocess.Popen[bytes]) -> None:
-    """Also what it has started, which could still write an old frame. Not on Windows."""
-    if sys.platform == "win32":
-        p.kill()
-    else:
-        with contextlib.suppress(OSError):  # it may just have ended
-            os.killpg(p.pid, signal.SIGKILL)
-    with contextlib.suppress(subprocess.TimeoutExpired):  # if it is stuck in a network drive
-        p.wait(1)
-
-
-def _text(data: bytes) -> Optional[str]:
-    """The text that a slot holds, or None if it holds nothing: see `Command.read`."""
-    if len(data) > MAX_TEXT:
-        return ""  # no frame of ours, so don't bother
-    return data.decode("utf-8", "replace").rstrip("\r\n") or None
+def _text(data: bytes, n: Optional[int]) -> Optional[str]:
+    """The text that a slot holds, or None if it holds nothing: see `Command.read`. If there
+    may be more than these ``n`` bytes, line ends may be all that we see of it."""
+    text = data.decode("utf-8", "replace")
+    return text.rstrip("\r\n") or None if n is None or len(data) < n else text

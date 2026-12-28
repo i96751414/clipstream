@@ -101,8 +101,8 @@ flowchart LR
     forward --> mux & socks
     transfer & pipe & forward & mux --> stream
     stream --> frame & secure & transport
-    clipboard --> transport
-    via --> frame & transport
+    clipboard & via --> command & transport
+    via --> frame
 ```
 
 `stream` stands for the whole engine here: `Connection`, and the modules only it uses (`protocol`,

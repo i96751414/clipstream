@@ -34,8 +34,8 @@ Dependencies point inwards, from the edges to the core:
 cli ──> transfer, pipe ──> stream ──> frame, secure, transport
  ├────> forward ──> mux ─────┘                            │
  │         └──────> socks                                 │
- ├────> clipboard (platform adapters) ────────────────────┤
- ├────> via (files, commands) ──> frame ──────────────────┘
+ ├────> clipboard (platform adapters) ──> command ────────┤
+ ├────> via (files, commands) ──> command, frame ─────────┘
  └────> console, bootstrap, transport (its errors)
 ```
 
@@ -49,8 +49,9 @@ cli ──> transfer, pipe ──> stream ──> frame, secure, transport
 | `segment` | cutting and compressing the stream into segments, from a `Source` |
 | `timer` | when to retransmit |
 | `pacing` | when to hold back an ACK, a rewrite or a quick second frame, and when to look less often |
-| `link` | reading and writing frames through a `Transport` |
+| `link` | reading and writing frames through a `Transport`, and how much of a text that takes |
 | `transport` | the port: what the core needs from a clipboard, and its errors |
+| `command` | running a command for `clipboard` and `via`: only for so long, and only so much of its output |
 | `clipboard` | platform back ends behind `Backend`, and the real `Transport` |
 | `via` | a file or commands as the `Transport`, instead of a clipboard |
 | `transfer` | files and folders as a tar stream over a connection |

@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable, Iterator
 from typing import Any, Optional
 
+from . import command
 from .transport import Transport, TransportBusy, TransportError
 
 HELPER_TIMEOUT = 5.0  # seconds before a stuck clipboard helper is killed
@@ -28,7 +29,8 @@ class Backend:
     name = "base"
     poll = 0.03  # seconds between looks at the clipboard, unless told otherwise
 
-    def read(self) -> Optional[str]:
+    def read(self, n: Optional[int] = None) -> Optional[str]:
+        """All of the text, or at most its first ``n`` characters: see `Transport`."""
         raise NotImplementedError
 
     def write(self, text: str) -> None:
@@ -81,6 +83,8 @@ class WindowsBackend(Backend):
 
         self.k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
         self.k32.GlobalAlloc.restype = wintypes.HGLOBAL
+        self.k32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+        self.k32.GlobalSize.restype = ctypes.c_size_t
         self.k32.GlobalLock.argtypes = [wintypes.HGLOBAL]
         self.k32.GlobalLock.restype = ctypes.c_void_p
         self.k32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
@@ -95,7 +99,7 @@ class WindowsBackend(Backend):
             time.sleep(0.005)
         return False
 
-    def read(self) -> Optional[str]:
+    def read(self, n: Optional[int] = None) -> Optional[str]:
         if not self._open():
             return None
         try:
@@ -108,7 +112,10 @@ class WindowsBackend(Backend):
             if not ptr:
                 return None
             try:
-                return self.ctypes.c_wchar_p(ptr).value
+                if n is None:
+                    return self.ctypes.c_wchar_p(ptr).value
+                room = self.k32.GlobalSize(handle) // self.ctypes.sizeof(self.ctypes.c_wchar)
+                return self.ctypes.wstring_at(ptr, min(room, n)).partition("\0")[0]
             finally:
                 self.k32.GlobalUnlock(handle)
         finally:
@@ -169,19 +176,33 @@ class _CommandBackend(Backend):
                                # lack of text
 
     def _run(self, cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
-        try:
+        with self._explained(cmd):
             return subprocess.run(cmd, check=False, timeout=HELPER_TIMEOUT, **kw)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _explained(cmd: list[str]) -> Iterator[None]:
+        try:
+            yield
         except FileNotFoundError:
             raise TransportError(f"{cmd[0]} not found") from None
         except subprocess.TimeoutExpired:
             raise TransportBusy(f"{cmd[0]} did not respond") from None
 
-    def read(self) -> Optional[str]:
-        out = self._run(self.paste_cmd, stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        if out.returncode != 0:
+    def read(self, n: Optional[int] = None) -> Optional[str]:
+        code, data = self._paste(n)
+        if code != 0 and (n is None or len(data) < n):  # else because we have stopped reading
             return "" if self._no_text() else None
-        return out.stdout.decode("utf-8", "replace")
+        return data.decode("utf-8", "replace")
+
+    def _paste(self, n: Optional[int]) -> tuple[int, bytes]:
+        """-> (exit status, what it prints)"""
+        got: list[bytes] = []
+        with self._explained(self.paste_cmd):
+            code = command.run(self.paste_cmd, command.into(got, n), HELPER_TIMEOUT,
+                               own_group=False, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        return code, got[0]
 
     def _no_text(self) -> bool:
         """True if there is something, but no text. False if we can't tell."""
@@ -247,8 +268,8 @@ class MacBackend(_CommandBackend):
         if self.token() is not None:
             self.poll = FAST_POLL
 
-    def read(self) -> Optional[str]:
-        text = super().read()
+    def read(self, n: Optional[int] = None) -> Optional[str]:
+        text = super().read(n)
         if text != "":
             self._empty_since = None
             return text
@@ -314,11 +335,13 @@ def get_backend() -> Backend:
 
 
 class ClipboardTransport(Transport):
+    reads_part = True
+
     def __init__(self, backend: Optional[Backend] = None) -> None:
         self.backend = backend or get_backend()
 
-    def read(self) -> Optional[str]:
-        return self.backend.read()
+    def read(self, n: Optional[int] = None) -> Optional[str]:
+        return self.backend.read(n)
 
     def write(self, text: str) -> None:
         self.backend.write(text)

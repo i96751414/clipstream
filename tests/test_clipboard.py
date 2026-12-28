@@ -1,14 +1,16 @@
 """Back ends, exercised with stand-in helpers and a stand-in Windows API."""
 import ctypes
+import io
 import os
 import subprocess
 import sys
 import time
+from unittest import mock
 
 from _util import main, raises
 
 import clipstream
-from clipstream import clipboard as cb
+from clipstream import clipboard as cb, command
 
 
 class _Fake(cb._CommandBackend):
@@ -64,7 +66,8 @@ def test_mac_counter():
 
         # The count changes a moment before the text is there.
         held = b""
-        b._run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, held)
+        b._run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0)
+        b._paste = lambda n: (0, held[:n])
         for start_over in (lambda: b.write("ours"), b.read, lambda: None):
             assert b.read() is None
             now += 0.09
@@ -75,6 +78,8 @@ def test_mac_counter():
             start_over()
             held = b""
         assert b.read() == ""                   # it never saw the last text
+        held = b"text"
+        assert b.read(2) == b.read(2) == "te" and b.read() == "text"
 
         def missing():
             raise OSError("no such library")
@@ -89,14 +94,35 @@ def test_mac_counter():
 def test_xclip_is_asked_for_the_formats():
     b, calls = cb.XclipBackend(), []
 
+    def paste(cmd, talk, seconds, **kw):
+        calls.append(cmd[1:])
+        talk(mock.Mock(stdout=io.BytesIO()))
+        return 1
+
     def run(cmd, **kw):
         calls.append(cmd[1:])
-        listing = cmd[-2:] == ["-t", "TARGETS"]
-        return subprocess.CompletedProcess(cmd, int(not listing), b"TARGETS\nimage/png\n")
+        return subprocess.CompletedProcess(cmd, 0, b"TARGETS\nimage/png\n")
     b._run = run
-    assert b.read() == ""
+    with mock.patch.object(command, "run", paste):
+        assert b.read() == ""
     show = ["-selection", "clipboard", "-o"]
     assert calls == [show, [*show, "-t", "TARGETS"]]
+
+
+def test_part_of_a_text():
+    # Not endless, or a mistake would fill the memory.
+    b = _backend(paste="for _ in range(500): sys.stdout.write('x' * 65536)")
+    b.list_cmd = ["/nonexistent-helper"]        # that would be one more call for nothing
+    assert b.read(1000) == "x" * 1000
+    b = _backend(paste="sys.stdout.buffer.write(b'x' + b'\\xe2\\x82\\xac' * 3)")
+    euro = "\N{EURO SIGN}"
+    assert b.read() == b.read(10) == b.read(11) == "x" + euro * 3
+    assert b.read(4) == "x" + euro
+    assert b.read(6) == "x" + euro + "\N{REPLACEMENT CHARACTER}"  # a part of the next one
+    assert b.read(4) == b.read(4)               # always from the beginning
+    b = _backend(paste="print('abc', end=''); sys.exit(1)")
+    assert b.read(3) == "abc"                   # perhaps only as we took no more
+    assert b.read(4) is None and b.read() is None
 
 
 def test_stuck_helper_is_killed():
@@ -109,6 +135,21 @@ def test_stuck_helper_is_killed():
         assert time.monotonic() - t0 < 5
     finally:
         cb.HELPER_TIMEOUT = old
+
+
+def test_helper_leaves_our_input_and_messages_alone():
+    code = ("import sys; sys.path[:0] = %r\n"
+            "from test_clipboard import _backend\n"
+            "b = _backend(paste='print(1, file=sys.stderr); print(repr(sys.stdin.read()))')\n"
+            "print(b.read(), sys.stdin.read())" % [os.path.dirname(os.path.abspath(__file__))])
+    out = subprocess.run([sys.executable, "-c", code], input=b"data", capture_output=True,
+                         timeout=20)
+    assert out.stdout.split() == [b"''", b"data"] and not out.stderr, out
+
+
+def test_ctrl_c_also_ends_a_helper():
+    if hasattr(os, "getpgrp"):  # the terminal tells the whole process group
+        assert _backend(paste="print(os.getpgrp(), end='')").read() == str(os.getpgrp())
 
 
 def test_selection_daemon_does_not_hold_our_stdout():
@@ -182,6 +223,9 @@ class _FakeWin:
         self.mem[h] = buf
         return h
 
+    def GlobalSize(self, h):
+        return len(self.mem[h])
+
     def GlobalLock(self, h):
         return h
 
@@ -215,6 +259,31 @@ def test_windows_backend_logic():
     assert b.read() == ""    # an image, say
     w.busy = True
     assert b.read() is None
+
+
+def test_part_of_a_text_on_windows():
+    w = _FakeWin()
+    b = cb.WindowsBackend.__new__(cb.WindowsBackend)
+    api = mock.Mock(wraps=ctypes, c_wchar=ctypes.c_wchar)
+    b.ctypes, b.u32, b.k32 = api, w, w
+    b.write("abcdef")
+    assert b.read(3) == "abc" and api.wstring_at.call_args.args[1] == 3
+    for n in (1, 5, 6, 7, 1000):                # there is no more memory than for these 6
+        assert b.read(n) == "abcdef"[:n]
+    assert b.read(2) == b.read(2) == "ab"       # always from the beginning
+    euro = "\N{EURO SIGN}"
+    b.write("x" + euro * 3)
+    assert [b.read(n) for n in (1, 2, 4, 9)] == ["x", "x" + euro, b.read(), b.read()]
+    b.write("ab\0cdef")                         # more room than text
+    assert b.read(1) == "a" and b.read(5) == b.read() == "ab"
+
+
+def test_transport_passes_on_how_much():
+    class Fake(cb.Backend):
+        def read(self, n=None):
+            return f"read {n}"
+    t = cb.ClipboardTransport(Fake())
+    assert t.reads_part and (t.read(), t.read(7)) == ("read None", "read 7")
 
 
 def test_old_error_names():

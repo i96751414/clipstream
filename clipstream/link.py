@@ -13,6 +13,9 @@ from .transport import Transport, TransportBusy
 
 log = logging.getLogger("clipstream")
 
+# Characters: the largest frame, of 64 MiB, has 85.3 Mi. Someone may have copied more.
+MAX_TEXT = 90 * 1024 * 1024
+
 
 class FrameLink:
     def __init__(self, transport: Transport, role: int,
@@ -20,6 +23,8 @@ class FrameLink:
         self.transport = transport
         # One that isn't derived from `Transport` may not have it.
         self._same_slot: bool = getattr(transport, "same_slot", True)
+        reads_part: bool = getattr(transport, "reads_part", False)
+        self._how_much = (MAX_TEXT + 1,) if reads_part else ()  # to ask for
         self._role = role
         self._name = "active" if role == ROLE_ACTIVE else "passive"  # in the log
         self._cipher = cipher
@@ -52,10 +57,12 @@ class FrameLink:
         ok, tok = self._io("token")
         if not ok or (tok is not None and tok == self._seen_token and not force):
             return None
-        ok, text = self._io("read")
+        ok, text = self._io("read", *self._how_much)
         if not ok or text is None:
             return None  # token not recorded: we'll look again next time
         self._seen_token = tok
+        if len(text) > MAX_TEXT:
+            text = ""  # it can't be a frame, however it starts
         if text == self._slot_text:
             return None
         self._slot_text = text
@@ -97,7 +104,7 @@ class FrameLink:
         was, self._clobbered = self._clobbered, False
         return was
 
-    def _io(self, name: str, *args: str) -> tuple[bool, Any]:
+    def _io(self, name: str, *args: str | int) -> tuple[bool, Any]:
         """Run a transport operation -> (ok, value). A busy clipboard is
         tolerated until it has been unusable for ``io_timeout``."""
         try:
