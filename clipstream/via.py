@@ -37,8 +37,10 @@ MAX_COMPLAINT = 200          # characters of what a failed command says that we 
 FIRST_READS = 20             # tries to see what a file holds that we are going to replace,
 RETRY = 0.05                 # and seconds between them
 # What we get if only the file is ours to write, not the folder; or if the file is another
-# user's, in a folder like /tmp, where everyone can only replace their own.
-NOT_REPLACEABLE = {errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS}
+# user's, in a folder like /tmp, where everyone can only replace their own; or if a drive
+# doesn't let us give the new file the permissions of the old one.
+NOT_REPLACEABLE = {errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS, errno.ENOTSUP,
+                   errno.EOPNOTSUPP, errno.ENOSYS}
 
 
 class FileSlot:
@@ -53,7 +55,8 @@ class FileSlot:
     def __init__(self, path: str) -> None:
         folder, name = os.path.split(os.path.abspath(path))
         self.path = os.path.join(os.path.realpath(folder), name)
-        self._access: Optional[tuple[int, int]] = None  # mode and group, if it exists
+        # Mode, owner and group, if it exists.
+        self._access: Optional[tuple[int, int, int]] = None
         if not os.path.isdir(folder):
             raise TransportError(f"no such folder: {folder}")
         if os.path.islink(self.path):
@@ -63,7 +66,7 @@ class FileSlot:
             found = os.stat(self.path)
             if not stat.S_ISREG(found.st_mode):
                 raise TransportError(f"not a file: {self.path}")
-            self._access = stat.S_IMODE(found.st_mode), found.st_gid
+            self._access = stat.S_IMODE(found.st_mode), found.st_uid, found.st_gid
 
     def check_unused(self) -> None:
         """Raise an error if the file holds anything but a frame, as we would replace it."""
@@ -147,8 +150,8 @@ class FileSlot:
         """Not by name: another user may have put a link in its place."""
         if self._access is None or sys.platform == "win32":  # there it comes from the folder
             return
-        (mode, group), made = self._access, os.fstat(fd)
-        mode &= 0o666
+        (shown, owner, group), made = self._access, os.fstat(fd)
+        mode = shown & 0o666
         if group != made.st_gid:
             try:
                 os.fchown(fd, -1, group)
@@ -156,9 +159,13 @@ class FileSlot:
                 # We aren't in that group. So neither ours nor the others, who now include
                 # that one, get more than both had.
                 both = mode >> 3 & mode & 0o7
-                mode = mode & 0o600 | both << 3 | both
-        if mode != stat.S_IMODE(made.st_mode):
+                shown = mode = mode & 0o600 | both << 3 | both
+        # Some drives show the same for all files, and can't change it.
+        if stat.S_IMODE(made.st_mode) not in (mode, shown):
             os.fchmod(fd, mode)
+        if owner != made.st_uid:  # it may be the only one who can read it, besides root
+            with contextlib.suppress(OSError):  # only root can do that
+                os.fchown(fd, owner, -1)
 
     def _overwrite(self, data: bytes, why: OSError) -> None:
         """The peer may see a part, but the checksum doesn't let that pass."""
@@ -169,6 +176,8 @@ class FileSlot:
         if fd is None:
             raise why
         with open(fd, "wb") as fh:
+            if os.fstat(fd).st_nlink > 1:
+                raise why  # someone may have linked another file of ours there
             fh.write(data)
             fh.truncate()
 
@@ -187,6 +196,15 @@ class Command:
         self._name = os.path.basename(quoted or plain)
         self._token = token
         self._complaints = tempfile.TemporaryFile()  # its standard error
+        self._running = threading.Lock()
+        self._closed = False
+
+    def close(self) -> None:
+        self._closed = True
+        with self._running:  # it soon ends, or is killed
+            pass
+        if self._token is not None:
+            self._token.close()
 
     def read(self) -> Optional[str]:
         # While a command writes to something, that may be empty for a moment. So this must
@@ -229,6 +247,13 @@ class Command:
     def _run(self, talk: Callable[[subprocess.Popen[bytes]], None], stdin: int,
              stdout: int) -> None:
         """Run it, and ``talk`` to it meanwhile."""
+        with self._running:
+            if self._closed:
+                raise TransportError("closed")
+            self._run_now(talk, stdin, stdout)
+
+    def _run_now(self, talk: Callable[[subprocess.Popen[bytes]], None], stdin: int,
+                 stdout: int) -> None:
         end = time.monotonic() + COMMAND_TIMEOUT
         try:
             # Apart from us, so that all of it can be killed.
@@ -295,6 +320,13 @@ class ViaTransport(Transport):
 
     def token(self) -> Optional[object]:
         return self._in.token()
+
+    def close(self) -> None:
+        """Start no more commands, and wait for one that still runs: up to 5 s, then it is
+        killed. Only needed if the connection has ended while one hangs."""
+        for end in (self._in, self._out):
+            if isinstance(end, Command):
+                end.close()
 
 
 def parse(address: str) -> tuple[str, str]:

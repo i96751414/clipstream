@@ -67,6 +67,9 @@ elif what == "garble":
     sys.exit(1)
 elif what == "deaf":
     pass
+elif what == "slow":
+    time.sleep(2)
+    open(path, "w").close()
 elif what in ("later", "later-hang"):   # starts something that goes on without it
     import subprocess
     subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(1);"
@@ -278,8 +281,8 @@ def test_group_of_a_shared_slot_is_kept():
     put(path, FRAME.encode())
     os.chmod(path, 0o640)
     t = ViaTransport("file:" + path)
-    calls, group = [], t._out._access[1]
-    t._out._access = 0o640, group + 1
+    calls, (_, me, group) = [], t._out._access
+    t._out._access = 0o640, me, group + 1
     with mock.patch.object(os, "fchown", lambda *args: calls.append(args)):
         t.write(FRAME)
     [(fd, *who)] = calls
@@ -298,11 +301,57 @@ def test_slot_of_a_group_that_we_are_not_in():
             put(path, FRAME.encode())                   # container can't express
             os.chmod(path, was)
             t = ViaTransport("file:" + path)
-            t._out._access = was, t._out._access[1] + 1
+            t._out._access = was, os.getuid(), t._out._access[2] + 1
             with mock.patch.object(os, "fchown", side_effect=OSError(why, "no")):
                 t.write(FRAME)
             assert access(path) == now, oct(was)
             os.unlink(path)
+
+
+def test_owner_is_kept_if_we_may():
+    """Or root would lock out the user whose slot only that one can read."""
+    if WINDOWS:
+        return
+    path = slot()
+    put(path, FRAME.encode())
+    t = ViaTransport("file:" + path)
+    mode, me, group = t._out._access
+    t._out._access = mode, me + 1, group
+    for error in (None, OSError(errno.EPERM, "only root may")):
+        with mock.patch.object(os, "fchown", side_effect=error) as fchown:
+            t.write(FRAME)
+        assert [args.args[1:] for args in fchown.mock_calls] == [(me + 1, -1)]
+        assert access(path) == mode
+
+
+def test_drive_without_permissions():
+    """Some show the same ones for every file, and refuse to change any."""
+    if WINDOWS:
+        return
+
+    class Shown:
+        def __init__(self, real, mode):
+            self._real, self.st_mode = real, stat.S_IFMT(real.st_mode) | mode
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    def shows(real, mode):
+        return lambda *args, **kw: Shown(real(*args, **kw), mode)
+
+    path = slot()
+    for error in (errno.EPERM, errno.ENOTSUP, errno.ENOSYS):
+        for new_ones, in_place in ((0o777, False), (0o700, True)):
+            put(path, FRAME.encode())
+            with (mock.patch.object(os, "stat", shows(os.stat, 0o777)),
+                  mock.patch.object(os, "fstat", shows(os.fstat, new_ones)),
+                  mock.patch.object(os, "fchmod", side_effect=OSError(error, "can't"))):
+                t = ViaTransport("file:" + path)
+                before = os.stat(path).st_ino
+                t.write(FRAME + "x")
+                assert t.read() == FRAME + "x"
+                assert (os.stat(path).st_ino == before) == in_place, (error, new_ones)
+            assert os.listdir(os.path.dirname(path)) == ["slot"]
 
 
 def test_only_the_slot_gets_its_permissions():
@@ -414,6 +463,22 @@ def test_between_real_users():
                     with user(*people[peer]):
                         assert ends[peer].read() == text, (a, b, session)
 
+    for me, peer in (("one", "root"), ("root", "one")):
+        path = at(0o777)                        # nobody but its owner, and root
+        put(path, b"")
+        os.chown(path, 1000, 1000)
+        os.chmod(path, 0o600)
+        ends = {}
+        for name in (me, peer):
+            with user(*people[name]):
+                ends[name] = ViaTransport("file:" + path)
+        for a, b in ((me, peer), (peer, me), (me, peer)):
+            with user(*people[a]):
+                ends[a].write(FRAME + a)
+            with user(*people[b]):
+                assert ends[b].read() == FRAME + a
+            assert access(path) == 0o600
+
     path = at(0o1777)                           # like /tmp
     put(path, b"")
     os.chmod(path, 0o666)
@@ -454,6 +519,10 @@ def test_slot_that_may_be_written_but_not_replaced():
         os.symlink(precious, path)              # by another user, later
         raises(TransportBusy, t.write, FRAME)
         raises(TransportBusy, t.read)
+        assert content(precious) == b"data"
+        os.unlink(path)
+        os.link(precious, path)
+        assert "not yours" in str(raises(TransportBusy, t.write, FRAME))
         assert content(precious) == b"data"
 
     if os.geteuid() == 0:
@@ -591,6 +660,44 @@ def test_what_a_command_has_started():
     time.sleep(1.2)
     assert os.listdir(where) == ["good"]
     assert threading.active_count() <= before
+
+
+def test_no_command_is_left_after_close():
+    cmd = tool()
+    t = ViaTransport(cmd("get"), cmd("hang"), cmd("get"))
+    failed = []
+    with mock.patch.object(via, "COMMAND_TIMEOUT", 1.0):
+        writing = threading.Thread(
+            target=lambda: failed.append(raises(TransportBusy, t.write, FRAME)))
+        writing.start()
+        wait_for(t._out._running.locked)
+        t.close()
+        assert not t._out._running.locked()     # it got its time, but no more
+    writing.join()
+    assert failed
+    for call in (t.read, t.token, lambda: t.write(FRAME)):
+        assert not isinstance(raises(TransportError, call), TransportBusy)
+    t.close()
+    ViaTransport("file:" + slot()).close()      # has nothing to do
+
+
+def test_command_line_tool_leaves_no_command():
+    if WINDOWS:
+        return  # what the command has started goes on there
+    where, cmd = folder(), tool()
+    late = os.path.join(where, "late")
+    code = f"""if True:
+        import sys
+        sys.path.insert(0, {PROJECT!r})
+        from clipstream import cli, stream, via
+        via.COMMAND_TIMEOUT, cli.CONNECT_TIMEOUT, stream.RST_LINGER = 1.0, 0.3, -1.8
+        sys.exit(cli.main(["recv", "--dest", {where!r}, "--role", "active",
+                           "--via-in", {cmd("get")!r},
+                           "--via-out", {cmd("slow", late)!r}]))"""
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+    assert p.returncode == 1 and "timed out" in p.stderr, p
+    time.sleep(2.2)
+    assert not os.path.exists(late)
 
 
 def test_command_that_prints_too_much():

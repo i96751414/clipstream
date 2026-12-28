@@ -301,7 +301,7 @@ def main(argv: Sequence[str] | None = None, pasted: bool = False) -> int:
         active = not args.listen
     else:
         active = args.role == "active" if args.role else sending
-    conn = None
+    conn = backend = None
     skipped = SkipList()
     doors: list[Door] = []
     allowed = AllowList()
@@ -367,6 +367,8 @@ def main(argv: Sequence[str] | None = None, pasted: bool = False) -> int:
         log.error("error: %s", e)
         _abort(conn, str(e))
         return 1
+    finally:
+        _close(backend)
     if left_out := skipped.lines():
         log.warning("warning: unsafe entries were NOT extracted:")
         for why in left_out:
@@ -505,6 +507,11 @@ def _abort(conn: Connection | None, reason: str) -> None:
     # Also replaces an unanswered SYN, so it can't confuse a later receiver.
     if conn is not None:
         conn.abort(reason)
+
+
+def _close(backend: Backend | ViaTransport | None) -> None:
+    if isinstance(backend, ViaTransport):
+        backend.close()  # or a command that hangs could go on without us
 
 
 if __name__ == "__main__":
