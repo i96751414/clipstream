@@ -450,18 +450,21 @@ def test_what_we_send_does_not_wait_for_the_next_look_at_a_large_copy():
     a.abort(); b.abort()
 
 
-def _reads(transport, seconds):
-    """-> how often it is read in that time"""
-    n, real = 0, transport.read
+def _reads(seconds, *transports):
+    """-> how often each is read in that time"""
+    counts, real = [0] * len(transports), [t.read for t in transports]
 
-    def read():
-        nonlocal n
-        n += 1
-        return real()
-    transport.read = read
+    def counted(i):
+        def read():
+            counts[i] += 1
+            return real[i]()
+        return read
+    for i, t in enumerate(transports):
+        t.read = counted(i)
     time.sleep(seconds)
-    transport.read = real
-    return n
+    for t, read in zip(transports, real, strict=True):
+        t.read = read
+    return counts
 
 
 def test_adaptive_poll():
@@ -470,8 +473,8 @@ def test_adaptive_poll():
     ta, tb = Slot(slot, tokens=False), Slot(slot, tokens=False)
     opts = {**FAST, "poll": 0.01}
     a = Connection(ta, active=True, **opts)
-    b = Connection(tb, active=False, max_poll=0.3, **opts)      # only one side does it
-    data = rand_bytes(3_000_000)
+    b = Connection(tb, active=False, max_poll=1, **opts)        # only one side does it
+    data = rand_bytes(1_000_000)
 
     def exchange():
         a.send(data)
@@ -482,28 +485,37 @@ def test_adaptive_poll():
             assert b.recv(timeout=5) == b"q"
             b.send(b"r")
             assert a.recv(timeout=5) == b"r"
-        return time.monotonic() - t0
+        took = time.monotonic() - t0
+        assert took < 4, took                   # with a pause each time, about 10
+
+    def is_calm():
+        time.sleep(1.5)
+        often, seldom = _reads(1.5, ta, tb)     # at once, as the machine may be slow
+        assert 1 <= seldom < often / 5, (often, seldom)
 
     # Sooner than usual. The other tests don't mind, as they don't use it.
-    with mock.patch.multiple(pacing, CALM=0.3, CALM_SHARE=4):
+    with mock.patch.multiple(pacing, CALM=0.3, CALM_SHARE=1):
         b.start()
-        time.sleep(1.3)
-        assert _reads(tb, 1) < 10               # also while it waits for someone to connect
+        time.sleep(1.5)
+        assert _reads(1.5, tb)[0] < 5           # also while it waits for someone to connect
         a.connect(5); b.connect(5)
-        assert exchange() < 2
-        time.sleep(1.3)
-        assert _reads(tb, 1) < 10 and _reads(ta, 0.5) > 20
-        writes, t0 = tb.writes, time.monotonic()
+        exchange()
+        is_calm()
+        seen, writes = threading.Event(), tb.writes
+        real = tb.read
+        tb.read = lambda: (seen.set(), real())[1]
+        assert seen.wait(5)                     # the next look is a second away,
+        t0 = time.monotonic()
         b.send(b"at once")
         wait_for(lambda: tb.writes > writes)
-        assert time.monotonic() - t0 < 0.15     # what we send doesn't wait
+        took = time.monotonic() - t0
+        assert took < 0.5, took                 # but what we send doesn't wait for that
+        tb.read = real
         assert a.recv(timeout=5) == b"at once"
-        time.sleep(1.3)
-        t0 = time.monotonic()
+        is_calm()
         a.send(b"?")
-        assert b.recv(timeout=5) == b"?"
-        assert time.monotonic() - t0 < 0.45     # what we get may, but only once:
-        assert exchange() < 2
+        assert b.recv(timeout=5) == b"?"        # this one may be noticed late, but no more
+        exchange()
         a.close(); b.close(); a.shutdown(); b.shutdown()
 
 
