@@ -320,7 +320,8 @@ def test_owner_is_kept_if_we_may():
     for error in (None, OSError(errno.EPERM, "only root may")):
         with mock.patch.object(os, "fchown", side_effect=error) as fchown:
             t.write(FRAME)
-        assert [args.args[1:] for args in fchown.mock_calls] == [(me + 1, -1)]
+        [(fd, *who)] = [call.args for call in fchown.mock_calls]
+        assert who == [me + 1, -1] and isinstance(fd, int)
         assert access(path) == mode
 
 
