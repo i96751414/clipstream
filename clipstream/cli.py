@@ -28,6 +28,7 @@ from .transfer import (
     extraction_has_known_holes, recv_path, send_path,
 )
 from .transport import TransportBusy
+from .via import ViaTransport, parse as parse_address
 
 log = logging.getLogger("clipstream")
 
@@ -69,9 +70,16 @@ def _has_password(args: argparse.Namespace) -> bool:
     return bool(args.ask_password or os.environ.get("CLIPSTREAM_PASSWORD"))
 
 
-def _make_conn(args: argparse.Namespace, backend: Backend, active: bool) -> Connection:
+def _open_slot(args: argparse.Namespace) -> Backend | ViaTransport:
+    """What we share with the other side: the clipboard, unless told otherwise."""
+    source = args.via or args.via_in
+    return ViaTransport(source, args.via_out, args.via_token) if source else get_backend()
+
+
+def _make_conn(args: argparse.Namespace, backend: Backend | ViaTransport,
+               active: bool) -> Connection:
     return Connection(
-        ClipboardTransport(backend),
+        backend if isinstance(backend, ViaTransport) else ClipboardTransport(backend),
         active=active,
         password=_password(args),
         mtu=args.mtu * 1024,
@@ -131,13 +139,32 @@ def _checked(parse: Callable[[str], T], text: str) -> T:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+def _address(text: str) -> str:
+    _checked(parse_address, text)
+    return text
+
+
 def _add_common(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--via", type=_address, metavar="KIND:...",
+                   help="use this instead of the clipboard, also on the other side: "
+                        "file:PATH for a file that both can read and write")
+    p.add_argument("--via-in", type=_address, metavar="KIND:...",
+                   help="read from here what the other side writes: file:PATH, or cmd:COMMAND "
+                        "for one that prints it. Needs --via-out")
+    p.add_argument("--via-out", type=_address, metavar="KIND:...",
+                   help="write here: file:PATH, or cmd:COMMAND for one that gets the text on "
+                        "its standard input. Needs --via-in")
+    p.add_argument("--via-token", type=_address, metavar="KIND:...",
+                   help="if --via-in is a command: cmd:COMMAND for one that prints something "
+                        "short, and something else after each write. Then the text is only "
+                        "read if it has changed")
     p.add_argument("--mtu", type=_mtu, default=256,
                    help="max data per clipboard write in KiB, after compression; "
                         "the clipboard text is a third larger (default 256)")
     p.add_argument("--poll", type=_positive, metavar="S",
                    help="clipboard poll interval in seconds (default "
-                        f"{FAST_POLL:g} on Windows and macOS, else {Backend.poll:g})")
+                        f"{FAST_POLL:g} on Windows, macOS and for files, else "
+                        f"{Backend.poll:g})")
     p.add_argument("--idle-timeout", type=_positive, default=60.0, metavar="S",
                    help="give up when the peer is silent this long (default 60)")
     p.add_argument("--rewrite-pause", type=_not_negative, default=REWRITE_PAUSE, metavar="S",
@@ -223,17 +250,34 @@ def _parser(pasted: bool = False) -> argparse.ArgumentParser:
     return ap
 
 
+def _misfits(args: argparse.Namespace) -> str:
+    """What is wrong with options that are fine by themselves."""
+    if args.cmd in ("bootstrap", "install"):
+        return ""
+    if args.cmd == "forward":
+        if not (args.ports or args.proxies or args.allow or args.allow_all):
+            return "forward needs -L, -D, --allow or --allow-all"
+        ports = [port for port, _ in args.ports] + args.proxies
+        if len(set(ports)) < len(ports):
+            return "each -L and -D needs a port of its own"
+    if args.via and (args.via_in or args.via_out):
+        return "use either --via, or --via-in and --via-out"
+    if bool(args.via_in) != bool(args.via_out):
+        return "--via-in and --via-out need each other"
+    if (args.via or "").startswith("cmd:"):
+        return "reading and writing need different commands: use --via-in and --via-out"
+    if args.via_token and not ((args.via_in or "").startswith("cmd:")
+                               and args.via_token.startswith("cmd:")):
+        return "--via-token has to be a command, and is only for a command as --via-in"
+    return ""
+
+
 def main(argv: Sequence[str] | None = None, pasted: bool = False) -> int:
     """``pasted``: this is the script that `bootstrap` makes, which can also `install`."""
     parser = _parser(pasted)
     args = parser.parse_args(argv)
-    if args.cmd == "forward" and not (args.ports or args.proxies or args.allow
-                                      or args.allow_all):
-        parser.error("forward needs -L, -D, --allow or --allow-all")
-    if args.cmd == "forward":
-        ports = [port for port, _ in args.ports] + args.proxies
-        if len(set(ports)) < len(ports):
-            parser.error("each -L and -D needs a port of its own")
+    if wrong := _misfits(args):
+        parser.error(wrong)
     _show_messages(args.debug)
     if args.cmd in ("bootstrap", "install"):
         return _make_copy(args)
@@ -262,9 +306,11 @@ def main(argv: Sequence[str] | None = None, pasted: bool = False) -> int:
             doors += [Door(port) for port in args.proxies]
             allowed = AllowList(args.allow, args.allow_all)
             if allowed.everything and not _has_password(args):
-                log.warning("warning: without a password, any program that can use the shared "
-                            "clipboard can connect to everything this machine can reach, "
-                            "including services that only listen on localhost")
+                log.warning("warning: without a password, any program that can use %s "
+                            "can connect to everything this machine can reach, "
+                            "including services that only listen on localhost",
+                            "what you share" if args.via or args.via_in
+                            else "the shared clipboard")
         else:
             check_extraction_support()
             check_destination(args.dest)
@@ -273,7 +319,7 @@ def main(argv: Sequence[str] | None = None, pasted: bool = False) -> int:
                             "archives: a malicious sender could write files outside the "
                             "destination. Update it (fixed in 3.11.13, 3.12.11 and 3.13.4), or "
                             "only receive from a sender you trust, with a password")
-        backend = get_backend()
+        backend = _open_slot(args)
         conn = _make_conn(args, backend, active=active)
         log.info("backend=%s role=%s, waiting for peer...", backend.name,
                  "active" if active else "passive")

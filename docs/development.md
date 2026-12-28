@@ -89,7 +89,7 @@ python benchmarks/run.py                        # measure the working tree
 python benchmarks/run.py --against origin/main  # is my change slower?
 ```
 
-They run on a modelled clipboard too. [Performance](performance.md) quotes the results.
+They run on a modelled clipboard too, apart from two rows for [a real file and real commands](via.md#speed). [Performance](performance.md) quotes the results.
 
 ## Architecture
 
@@ -97,11 +97,12 @@ Dependencies point inwards, from the edges to the core. `tests/test_architecture
 
 ```mermaid
 flowchart LR
-    cli --> transfer & pipe & forward & clipboard & console & bootstrap & transport
+    cli --> transfer & pipe & forward & clipboard & via & console & bootstrap & transport
     forward --> mux & socks
     transfer & pipe & forward & mux --> stream
     stream --> frame & secure & transport
     clipboard --> transport
+    via --> frame & transport
 ```
 
 `stream` stands for the whole engine here: `Connection`, and the modules only it uses (`protocol`,

@@ -34,6 +34,16 @@ Every frame is then encrypted and authenticated, using only Python's standard li
 
 As the salt is fixed, equal passwords give equal keys. Use a long random one.
 
+## Without a clipboard
+
+What applies to the clipboard applies to [a file or commands](via.md) too: whoever can read or write there can read
+the data or interfere. For a file, that is everyone who gets into the folder, unless you restrict it. For a database, it is
+all its users. So use a password, above all for [`forward`](#forwarded-ports).
+
+- The last frame stays there. Synced folders and databases may keep older ones as well.
+- `--password` and what you put into a `cmd:` may show in the process list.
+- The commands are only those you give. Nothing that arrives gets into them.
+
 ## What arrives
 
 The clipboard is untrusted input, so `recv` checks frames before using them and limits their size,
@@ -77,5 +87,6 @@ writes on the machine it came from (the line ends may differ), or get clipstream
 
 ## Policy
 
-Getting files past a locked-down RDP or Citrix clipboard may violate that system's policy. Make sure
+Getting files past a locked-down RDP or Citrix clipboard, or connecting a container that was cut off from the network
+on purpose, may violate that system's policy. Make sure
 you're allowed to.

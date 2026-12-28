@@ -60,6 +60,10 @@ STREAMS = {
     "mux-source-1M/poll": ("source", False, 1024),
 }
 
+# Without a clipboard: a real file, and real commands that each take --op ms longer than the
+# processes they need. Left out for versions that have no `via`.
+VIA = ["via-file", "via-commands"]
+
 # metric -> (unit, is higher better?, tolerated relative change)
 METRICS = {
     "speed": ("MiB/s", True, 0.05),
@@ -266,6 +270,39 @@ def measure_transfer(name, op, mtu, scale):
     return {"speed": size / MIB / took, "reads": reads, "writes": writes}
 
 
+def measure_via(name, op, mtu, scale):
+    try:
+        from clipstream.via import ViaTransport
+    except ImportError:
+        return {}
+    from clipstream import Connection
+    from clipstream.transfer import recv_path, send_path
+
+    with tempfile.TemporaryDirectory(prefix="clipstream_bench_") as tmp:
+        slot = os.path.join(tmp, "slot")
+        with open(slot, "w"):
+            pass
+        where = [f"file:{slot}"] if name == "via-file" else [
+            f"cmd:sh -c 'sleep {op}; cat {slot}'",
+            f"cmd:sh -c 'sleep {op}; cat > {slot}.$$ && mv {slot}.$$ {slot}'"]
+        ends = [ViaTransport(*where) for _ in range(2)]
+        a, b = (Connection(t, active=t is ends[0], poll=t.poll, mtu=mtu * 1024) for t in ends)
+        path = make_payload("random", tmp, scale)
+        b.start()
+        a.connect()
+        b.connect()
+        receiver = threading.Thread(
+            target=recv_path, args=(b, os.path.join(tmp, "out")), daemon=True)
+        t0 = time.perf_counter()
+        receiver.start()
+        size = send_path(a, path)
+        took = time.perf_counter() - t0
+        receiver.join(10)
+        a.shutdown()
+        b.shutdown()
+    return {"speed": size / MIB / took}
+
+
 def measure_frames(mtu):
     """Best time to encode/decode one full frame."""
     from clipstream.frame import F_DATA, Frame
@@ -302,6 +339,8 @@ def child(source, what, args):
 def one_round(source, jobs, args):
     """Measure everything once -> {name: {metric: value}}"""
     results = child(source, "frames", args)  # CPU bound: runs alone
+    for name in VIA:  # these too need the processor
+        results[name] = child(source, name, args)
     # Transfers mostly sleep, so a few can share the machine.
     names = [*TRANSFERS, *REQUESTS, *MUX_REQUESTS, *STREAMS]
     with ThreadPoolExecutor(jobs) as pool:
@@ -313,7 +352,7 @@ def one_round(source, jobs, args):
 def summarise(rounds):
     # Interference only ever makes CPU work slower, hence the minimum there.
     def typical(name):
-        cpu_bound = name not in {**TRANSFERS, **REQUESTS, **MUX_REQUESTS, **STREAMS}
+        cpu_bound = name not in {*TRANSFERS, *REQUESTS, *MUX_REQUESTS, *STREAMS, *VIA}
         return min if cpu_bound else statistics.median
     return {name: {m: typical(name)(r[name][m] for r in rounds) for m in metrics}
             for name, metrics in rounds[0].items()}
@@ -375,6 +414,8 @@ def main():
                          if args.child in MUX_REQUESTS
                          else measure_streams(args.child, op, args.mtu)
                          if args.child in STREAMS
+                         else measure_via(args.child, op, args.mtu, args.scale)
+                         if args.child in VIA
                          else measure_transfer(args.child, op, args.mtu, args.scale)))
         return 0
 

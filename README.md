@@ -72,6 +72,16 @@ clipstream forward -L 8080:localhost:80             # on the other: http://local
 It can also be [a SOCKS proxy](docs/forward.md#as-a-proxy). If there is an SSH server on either side,
 prefer SSH over `pipe`.
 
+**Works without a clipboard too**, over a file in a shared folder, or commands that get and set a value.
+So a container without a network can reach what you allow, and nothing else:
+
+```bash
+clipstream forward --listen --allow localhost:5432 --via file:/srv/shared/slot    # on the host
+clipstream forward -L 5432:localhost:5432 --via file:/shared/slot                 # in the container
+```
+
+[What that needs](docs/via.md), also if both sides are different users.
+
 **Works as a library.** `Connection` is a socket-like object:
 
 ```python
@@ -109,6 +119,7 @@ A real clipboard takes longer for larger frames and may refuse them, so expect l
 | macOS and Windows clipboards, on one machine | tested in CI |
 | Wayland (`wl-clipboard`), on one machine | checked by hand |
 | RDP between `xrdp` (X11, `xclip`) and FreeRDP | checked by hand, with delay and packet loss |
+| a file on a container's volume, and Redis, with [`--via`](docs/via.md#where-it-has-been-tried) | checked by hand |
 | RDP clipboard of Windows and Microsoft's clients, VNC, Citrix, VMs, KVM switches | **untested**: try a small file first |
 
 If you have a network, SSH or drive redirection, use that instead. And getting files past a
@@ -121,6 +132,7 @@ locked-down RDP or Citrix clipboard may violate that system's policy: make sure 
 | [Usage](docs/usage.md) | sending and receiving, all options, exit codes |
 | [Connecting programs](docs/pipe.md) | `pipe`, its rules for scripts, and SSH |
 | [Forwarding ports](docs/forward.md) | `forward`: many connections, a SOCKS proxy, and what to allow |
+| [Without a clipboard](docs/via.md) | `--via`: a shared file, or commands such as `redis-cli` |
 | [Troubleshooting](docs/troubleshooting.md) | size limits, clipboard managers, what the errors mean |
 | [Performance](docs/performance.md) | measurements, and choosing `--mtu` |
 | [Security](docs/security.md) | encryption, and what an untrusted peer can do |

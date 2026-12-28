@@ -93,9 +93,9 @@ def ask(port, data):
 class Forwarding:
     """Both ends. ``a`` has the doors, and ``b`` allows the targets."""
 
-    def __init__(self, doors, allow=(), everything=False, op=0.0):
+    def __init__(self, doors, allow=(), everything=False, op=0.0, ends=None):
         slot = SharedSlot()
-        self.a, self.b = connect(Slot(slot, op), Slot(slot, op))
+        self.a, self.b = connect(*(ends or (Slot(slot, op), Slot(slot, op))))
         self.errors = {}
         ready = [threading.Event(), threading.Event()]
         for name, args, event in (("a", (self.a, doors, AllowList()), ready[0]),
@@ -131,10 +131,24 @@ def is_reset(sock):
 
 
 # -- a port for each target ------------------------------------------------------
-def test_programs_and_services():
+class OneWay(Slot):
+    """Reads one slot, and writes another."""
+    same_slot = False
+
+    def __init__(self, source, target):
+        super().__init__(source)
+        self.write = Slot(target).write
+
+
+def test_with_a_slot_for_each_direction():
+    x, y = SharedSlot(), SharedSlot()
+    test_programs_and_services((OneWay(x, y), OneWay(y, x)))
+
+
+def test_programs_and_services(ends=None):
     one, two = Service(upper), Service(echo)
     d1, d2 = Door(0, one.target), Door(0, two.target)
-    Forwarding([d1, d2], [str(one.target), str(two.target)])
+    Forwarding([d1, d2], [str(one.target), str(two.target)], ends=ends)
     bad = []
 
     def program(i):

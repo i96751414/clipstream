@@ -114,6 +114,16 @@ with Connection(InMemoryTransport(slot), active=True) as conn:
 server.join()
 ```
 
+`ViaTransport` is one for [a file or commands](via.md). Pass its `poll` on to the connection:
+
+```python
+from clipstream import Connection, ViaTransport
+
+slot = ViaTransport("file:/shared/slot")   # or two addresses, to read from and to write to
+with Connection(slot, active=True, poll=slot.poll) as conn:
+    ...
+```
+
 For your own, subclass `Transport` and implement `read()`, `write(text)` and, if there is a cheap way
-to tell that the content has changed, `token()`. The docstring of
+to tell that the content has changed, `token()`. If it reads one place and writes another, set `same_slot = False`. The docstring of
 [`transport.py`](../clipstream/transport.py) says what each has to return, and which errors to raise.

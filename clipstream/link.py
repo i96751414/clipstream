@@ -18,6 +18,8 @@ class FrameLink:
     def __init__(self, transport: Transport, role: int,
                  cipher: Optional[FrameCipher], io_timeout: float) -> None:
         self.transport = transport
+        # One that isn't derived from `Transport` may not have it.
+        self._same_slot: bool = getattr(transport, "same_slot", True)
         self._role = role
         self._name = "active" if role == ROLE_ACTIVE else "passive"  # in the log
         self._cipher = cipher
@@ -78,6 +80,9 @@ class FrameLink:
         ok, _ = self._io("write", text)
         if not ok:
             return False
+        log.debug("%s WROTE %s", self._name, f)
+        if not self._same_slot:
+            return True  # what we read next may still be the same, or a new frame
         self._slot_text = text
         self._copied_at = None
         # If the peer wrote between our write and this token() call its frame is
@@ -85,7 +90,6 @@ class FrameLink:
         ok, tok = self._io("token")
         if ok:
             self._seen_token = tok
-        log.debug("%s WROTE %s", self._name, f)
         return True
 
     def take_clobbered(self) -> bool:

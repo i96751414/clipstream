@@ -7,11 +7,13 @@ from .transport import (
     ClipboardBusy, ClipboardError, InMemoryTransport, SharedSlot, Transport,
     TransportBusy, TransportError,
 )
+from .via import ViaTransport
 
 __all__ = [
     "Connection", "ConnectionError", "ConnectionTimeout", "InMemoryTransport",
     "Mux", "SharedSlot", "Stream", "StreamError",
     "ClipboardBusy", "ClipboardError", "ClipboardTransport",
-    "Transport", "TransportBusy", "TransportError", "get_backend",
+    "Transport", "TransportBusy", "TransportError", "ViaTransport",
+    "get_backend",
 ]
 __version__ = "3.1.0"

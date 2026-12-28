@@ -84,6 +84,34 @@ def test_wrong_arguments_are_explained():
     assert "invalid choice: 'install'" in refuses("install", "folder")
 
 
+def test_what_to_use_instead_of_the_clipboard():
+    def wrong(*args):
+        return cli._misfits(parse("recv", *args))
+
+    file, cmd = "file:/slot", "cmd:tool"
+    assert not wrong()
+    assert not wrong("--via", file)
+    assert not wrong("--via-in", file, "--via-out", cmd)
+    assert not wrong("--via-in", cmd, "--via-out", cmd, "--via-token", cmd)
+    for both in (["--via-in", file], ["--via-out", file], ["--via-in", file, "--via-out", file]):
+        assert "either" in wrong("--via", file, *both)
+    assert "need each other" in wrong("--via-in", file) and wrong("--via-out", file)
+    assert "different commands" in wrong("--via", cmd)
+    for source, token in ((file, cmd), (cmd, file)):
+        assert "has to be a command" in wrong("--via-in", source, "--via-out", cmd,
+                                              "--via-token", token)
+    assert "has to be a command" in wrong("--via-token", cmd)
+    for option in ("--via", "--via-in", "--via-out", "--via-token"):
+        assert "must start with file: or cmd:" in refuses("pipe", option, "/slot")
+    assert not cli._misfits(parse("bootstrap"))
+    with mock.patch.object(cli, "get_backend", lambda: "the clipboard"):
+        assert cli._open_slot(parse("recv")) == "the clipboard"
+    with mock.patch.object(cli, "ViaTransport", lambda *addresses: addresses):
+        assert cli._open_slot(parse("recv", "--via", file)) == (file, None, None)
+        assert cli._open_slot(parse("recv", "--via-in", cmd, "--via-out", file, "--via-token",
+                                    "cmd:token")) == (cmd, file, "cmd:token")
+
+
 def test_help_explains_every_command_and_option():
     def check(parser):
         for action in parser._actions:
