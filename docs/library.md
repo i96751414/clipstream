@@ -122,6 +122,7 @@ from clipstream import Connection, ViaTransport
 slot = ViaTransport("file:/shared/slot")   # or two addresses, to read from and to write to
 with Connection(slot, active=True, poll=slot.poll) as conn:
     ...
+slot.close()                               # with commands: if one hangs, don't leave it behind
 ```
 
 For your own, subclass `Transport` and implement `read()`, `write(text)` and, if there is a cheap way

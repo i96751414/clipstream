@@ -43,10 +43,13 @@ That is common, as with root in a container. Both have to read the file, and wri
 | | |
 |---|---|
 | a new file | gets the usual permissions. Unless your umask is strict, others can read it if they get into the folder |
-| a file that is there at the start | keeps its permissions and its group. If you aren't in that group, the new file gets yours, and both groups only what all others were allowed too |
-| the folder is writable for both | nothing else is needed, if both can read the file. It may be left from an earlier session, of whichever user |
+| a file that is there at the start | keeps its permissions and its group, and if one side is root, its owner. If you aren't in that group, the new file gets yours, and both groups only what all others were allowed too |
+| the folder is writable for both | nothing else is needed, if the file's permissions let both read it whoever of them owns it, as each write can change the owner. It may be left from an earlier session |
 | a folder like `/tmp`, where users can't replace each other's files, or one that only one side can write to | make the file first, and let both write to it: `touch slot; chmod 666 slot` |
 | a strict umask on one side | the same, or the other side `can't read` it |
+
+Access lists, as set with `setfacl`, are lost if they are on the file, and its group may then get what they allowed. Set
+them on the folder, as a default for new files (`setfacl -d`).
 
 If something is missing, clipstream says which file it can't read or write, and stops after 15 s.
 
@@ -77,7 +80,8 @@ clipstream recv --via-in "cmd:redis-cli get slot" --via-out "cmd:redis-cli -x se
 - A line end after the text is ignored. Any other change to it makes the frame invalid.
 - They have no terminal, so they can't ask for a password.
 - If a command fails or takes longer than 5 s, clipstream tries again. After 15 s it gives up, with what the command said.
-- One that takes too long is killed, with what it has started. On Windows only the command itself is.
+- One that takes too long is killed, with what it has started. On Windows only the command itself is. So if one hangs when
+  you stop clipstream, that can take up to 5 s longer.
 - A command that writes should replace the text as a whole. If the other side sees a part of it, that is noticed, but
   costs time.
 
