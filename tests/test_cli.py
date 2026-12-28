@@ -1,5 +1,7 @@
 """Two real CLI processes sharing a (file-backed) clipboard."""
+import contextlib
 import os
+import random
 import select
 import signal
 import socket
@@ -488,8 +490,15 @@ def test_listener_hints_at_a_wrong_password():
 
 
 def free_port():
-    with socket.create_server(("127.0.0.1", 0)) as s:
-        return s.getsockname()[1]
+    """Not one that the system chooses itself, as it could give that to another test before
+    ours uses it."""
+    while True:
+        port = random.randrange(10_000, 30_000)
+        with contextlib.suppress(OSError), socket.create_server(("127.0.0.1", port)):
+            return port
+
+
+READY = "ready; "  # and not "already in use"
 
 
 def until(p, text):
@@ -509,7 +518,7 @@ def test_forward():
         port, proxy = free_port(), free_port()
         q = b.cli("forward", "--listen", "--allow", target)
         p = b.cli("forward", "-L", f"{port}:{target}", "-D", str(proxy))
-        until(p, "ready"); until(q, "ready")
+        until(p, READY); until(q, READY)
         with socket.create_connection(("127.0.0.1", port), 10) as program:
             program.sendall(b"question")
             served, _ = service.accept()
@@ -553,7 +562,7 @@ def test_idle_forward_leaves_the_clipboard_to_the_user():
         target, port = f"127.0.0.1:{service.getsockname()[1]}", free_port()
         q = b.cli("forward", "--listen", "--allow", target, "--idle-timeout", "1")
         p = b.cli("forward", "-L", f"{port}:{target}", "--idle-timeout", "1")
-        until(p, "ready"); until(q, "ready")
+        until(p, READY); until(q, READY)
         copy("the user's text", Clipboard())
         time.sleep(2.2)
         assert Clipboard().read() == "the user's text"
@@ -592,7 +601,7 @@ def test_forward_raises_the_limit_on_open_files():
         limit = {"preexec_fn": lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))}
         q = b.cli("forward", "--listen", "--allow", target, **limit)
         p = b.cli("forward", "-L", f"{port}:{target}", **limit)
-        until(p, "ready")
+        until(p, READY)
         programs = [socket.create_connection(("127.0.0.1", port), 10) for _ in range(100)]
         for s in programs:
             s.sendall(b"x")
