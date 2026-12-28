@@ -656,7 +656,7 @@ def test_full_receiver_pauses_the_sender():
     _queue(a, b"more")
     assert a.send.current is None and a.frame_due(2.2, False) == Due.NOTHING
     b.recv.take(20)
-    assert not b.data_read()                          # still more than half full
+    assert not b.data_read()                         # still more than half full
     b.recv.take(None)
     assert b.data_read()
     _tell(b, a, 2.3)
@@ -982,6 +982,35 @@ def test_what_counts_as_quiet():
     a.send.peer_hold = True                     # it has to wait for the other side
     _add(a, b"x", 122.0)
     assert a.quiet(125) == a.quiet(130) == 0
+
+
+def test_not_quiet_once_a_full_side_has_room_again():
+    """The other one has data waiting, and sends it at once."""
+    a, b = _connected()
+    _queue(a, bytes(50), 1.0)
+    _tell(a, b, 2.0)
+    assert _tell(b, a, 2.1).flags & F_HOLD
+    assert b.quiet(8) == 6
+    b.recv.take(10)
+    assert not b.data_read() and b.quiet(9) == 7       # not yet
+    b.recv.take(30)
+    assert b.data_read()
+    _tell(b, a, 10.1)
+    assert b.quiet(10.5) == 0 and b.quiet(11) == 0.5
+
+
+def test_quiet_once_a_peer_has_not_answered_for_long():
+    """What an earlier run has left may be there for hours."""
+    b = _protocol(False, 1.0)
+    syn = Frame(flags=F_SYN, src=ROLE_ACTIVE, session=5 << 32, tx=1)
+    b.on_frame(syn, None, 100.0)
+    b.build_frame(Due.NOW, 100.0)
+    assert b.quiet(101) == b.quiet(130) == 0
+    assert b.quiet(131) == 1 and b.quiet(200) == 70
+    assert b.frame_due(200, False) == Due.NOTHING
+    syn = Frame(flags=F_SYN, src=ROLE_ACTIVE, session=5 << 32, tx=2)
+    b.on_frame(syn, None, 201.0)                        # it is alive after all
+    assert b.quiet(201.1) == 0
 
 
 def test_nothing_is_quiet_once_a_side_has_ended_its_stream():

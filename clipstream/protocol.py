@@ -102,7 +102,8 @@ class Protocol:
                                          # been silent since
         self._probed_at: Optional[float] = None  # when we first asked it after that
         self._closed_at: Optional[float] = None
-        self._busy_at: Optional[float] = None  # when there last was something to do
+        self._busy_at: Optional[float] = None  # when there last was something to do, or
+                                         # None if there is right now
         self._repeat_gap = 0.0           # longest wait for a repeated frame since
         self._fin_after_eof = False      # every frame with our FIN acks theirs
 
@@ -140,7 +141,6 @@ class Protocol:
 
     def data_queued(self, now: float) -> None:
         """The app has something, or more, to send."""
-        self._busy_at = now
         self.send.data_added(now)
         if not self.send.filling:  # else the app only makes up for what is being taken
             self._ack_delay.data_queued(now)
@@ -151,6 +151,7 @@ class Protocol:
         if not self.recv.reopened():
             return False
         self._owe_now = True  # window update
+        self._busy_at = None  # it has probably been waiting to send more
         return True
 
     def abort(self, reason: str) -> None:
@@ -193,13 +194,17 @@ class Protocol:
         """For how many seconds nothing has happened that a program would wait for, so that
         the peer's next frame may be noticed a little later. 0 while we expect an answer."""
         s = self.send
-        if (self._busy_at is None or self.state not in (State.LISTEN, State.ESTABLISHED)
-                or s.current is not None or s.has_unsent or s.closing or self.recv.eof
-                or self._refusal is not None):
+        waits = self.state in (State.LISTEN, State.ESTABLISHED) or self._unanswered(now)
+        if (self._busy_at is None or not waits or s.current is not None or s.has_unsent
+                or s.closing or self.recv.eof or self._refusal is not None):
             self._busy_at = now
         # Checking whether the peer is still there is no reason to go on looking often.
         waiting = self._owe_now or self._owe_later or self._ping_due(now)
         return 0.0 if waiting else now - self._busy_at
+
+    def _unanswered(self, now: float) -> bool:
+        """True if the SYN we answered was probably left by a peer that died."""
+        return self.state == State.SYN_RCVD and now - self._syn_at > ANSWER_TIMEOUT
 
     def _silence(self, now: float) -> float:
         """How long the peer has been silent although it should have said something."""
@@ -436,9 +441,9 @@ class Protocol:
             return Due.NOW
         if self.state == State.LISTEN:
             return Due.NOTHING
-        if self.state == State.SYN_RCVD and now - self._syn_at > ANSWER_TIMEOUT:
-            # Probably left by a peer that died: leave the clipboard alone. But a
-            # late answer still counts, as a live peer may have got our SYN-ACK.
+        if self._unanswered(now):
+            # Leave the clipboard alone. But a late answer still counts, as a live
+            # peer may have got our SYN-ACK.
             return Due.NOTHING
         cur = self.send.current
         waiting = (cur is not None or self._owe_later or self._ping_due(now)

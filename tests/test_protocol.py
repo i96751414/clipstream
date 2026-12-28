@@ -527,9 +527,16 @@ def test_adaptive_poll_is_not_the_default():
     assert a._pause() == 0.02
     a.send(b"x")
     assert not a._wake.is_set()                 # more may follow, to go in the same frame
-    Connection(slot, active=True, max_poll=2)
     for wrong in (0, -1, 2.1, float("nan")):
         raises(ValueError, Connection, slot, active=True, max_poll=wrong)
+
+
+def test_adaptive_poll_leaves_time_to_show_that_we_are_there():
+    slot = Slot(SharedSlot())
+    for idle, longest in ((60, 2), (None, 2), (8, 1), (2, 0.25), (0.1, 0.02)):
+        a = Connection(slot, active=False, poll=0.02, max_poll=2, idle_timeout=idle)
+        a._protocol._busy_at = time.monotonic() - 1e6
+        assert a._pause() == longest, idle
 
 
 def test_idle_connection_with_a_clipboard_each():

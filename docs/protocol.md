@@ -155,10 +155,12 @@ something to send or a frame is back on the clipboard, the peer has the full `--
 ### Looking less often
 
 With `--max-poll`, a side that has nothing to do pauses for a 20th of the time that this has been so, once that is over 2 s.
-There is something to do if data was queued or received, or if an answer is due. Checking whether the peer is still there
-doesn't count, or the pause would never get long. Neither side has to know what the other does: a frame that is noticed late
-looks like one that was lost, and is repeated. The pause is at most 2 s, as the peer takes a frame that needs over 3 s for
-[one that got stuck](#quick-successions).
+There is something to do if data was queued or received, if a full side has room again, or if an answer is due. A SYN
+that was answered but led to nothing for 30 s doesn't count: it was probably left by an earlier run. Checking whether
+the peer is still there doesn't count, or the pause would never get long. Neither side has to know what the other
+does: a frame that is noticed late looks like one that was lost, and is repeated. The pause is at most 2 s, as the
+peer takes a frame that needs over 3 s for [one that got stuck](#quick-successions), and at most an eighth of the
+side's idle timeout.
 
 ### Quick successions
 

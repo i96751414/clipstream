@@ -47,6 +47,7 @@ YIELD_PAUSE = 5              # while yielding, pause this many times as long as 
 MAX_YIELD_PAUSE = 0.5
 MAX_MAX_POLL = 2.0           # beyond, the peer could take us for a clipboard that hangs, see
                              # `pacing.STUCK`
+IDLE_POLLS = 8               # look at least this often within ``idle_timeout``
 RST_LINGER = 1.0             # keep defending our RST against overwrites
 REWRITE_PAUSE = 0.1          # default for ``rewrite_pause``
 MAX_WAIT = 0.25              # Windows holds back Ctrl+C until a lock wait returns
@@ -69,7 +70,8 @@ class Connection:
     max_poll      after 2 s in which nothing was sent or received, check less and less often,
                   up to this many seconds apart, for instance to start fewer clipboard helpers
                   (None = always ``poll``). The next thing the peer sends may then be noticed
-                  that much later, but what we send ourselves isn't delayed
+                  that much later, but what we send ourselves isn't delayed. It is at most an
+                  eighth of ``idle_timeout``, and should be of the peer's too
     rtx_base      retransmit timeout until a round trip has been measured
     rtx_cap       upper bound for the backed-off retransmit timeout
     max_outstanding  send buffer size, in MTUs (at least two full segments)
@@ -137,6 +139,8 @@ class Connection:
 
         self.poll = poll
         self._max_poll = max_poll or poll
+        if idle_timeout:             # or the peer's question whether we are there, and our
+            self._max_poll = min(self._max_poll, idle_timeout / IDLE_POLLS)  # answer, may be late
         self._pausing = False        # for longer than ``poll``
         self._packer = SegmentPacker(mtu, compress)
         raw_max = self._packer.raw_max
