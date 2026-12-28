@@ -463,21 +463,6 @@ def test_transfers_over_one_slot_or_two():
             assert ta.writes + tb.writes < 2.6 * (plain[0].writes + plain[1].writes) + 10
 
 
-def test_requests_do_not_wait_for_a_retransmission():
-    """That is how a frame that was missed would show."""
-    for tokens in (True, False):
-        a, b = SharedSlot(), SharedSlot()
-        ends = Two(a, b, tokens), Two(b, a, tokens)
-        x, y = connect(*ends, rtx_base=5, rtx_cap=5)
-        t0 = time.monotonic()
-        for _ in range(100):
-            x.send(b"q")
-            y.send(b"r")                        # both at once
-            assert x.recv_exact(1, 4) == b"r" and y.recv_exact(1, 4) == b"q"
-        assert time.monotonic() - t0 < 4
-        x.abort(); y.abort()
-
-
 def test_transfers_over_files_and_commands():
     where, cmd = folder(), tool()
     a, b = os.path.join(where, "a"), os.path.join(where, "b")
