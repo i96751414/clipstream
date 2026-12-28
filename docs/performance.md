@@ -47,6 +47,8 @@ while nothing is sent or received: after 2 s it starts to wait longer, and after
   the other side sends after a while is noticed later, by up to the time you give, and so is an answer that takes long.
 - The delay comes from the side that has the option. What that side sends isn't delayed.
 - The other side may send that first frame two or three times until it is noticed.
+- It never waits longer than an eighth of `--idle-timeout`. But it doesn't know that of the other side: if you lower it
+  there, keep it at eight times this one's `--max-poll` or more, or that side may take this one for lost.
 - It isn't the same as [`--keep-copy`](forward.md#copying-and-pasting-meanwhile), which leaves alone what you copy.
 
 It helps most for a `forward` that is idle for long. For a transfer it makes no difference. On Windows and macOS, and for
