@@ -13,6 +13,7 @@ from clipstream.frame import (
     OPT_YIELD, ROLE_ACTIVE, pack_options,
 )
 from clipstream.link import FrameLink
+from clipstream.pacing import adaptive_poll
 from clipstream.protocol import Due, Protocol, State
 from clipstream.segment import unpack
 from clipstream.stream import Connection
@@ -942,6 +943,56 @@ def test_what_has_to_be_said_replaces_what_was_copied():
     _tell(b, a, 1001.1)
     for p in (a, b):
         assert _writes(p, 1002, 1100)[0].flags & F_PING and "no response" in p.error
+
+
+def test_pause_grows_while_it_is_quiet():
+    assert [adaptive_poll(0.03, 1.0, quiet) for quiet in (0, 1.99, 2, 10, 20, 1e6)] == \
+        [0.03, 0.03, 0.1, 0.5, 1.0, 1.0]
+    assert adaptive_poll(0.5, 1.0, 3) == 0.5            # never shorter than what was asked for
+    assert adaptive_poll(0.5, 0.1, 1e6) == adaptive_poll(0.5, 0.5, 1e6) == 0.5
+
+
+def test_what_counts_as_quiet():
+    a, b = _protocol(True, 1.0), _protocol(False, 1.0)
+    assert [b.quiet(now) for now in (5, 6, 100)] == [0, 1, 95]     # nobody there yet
+    assert a.quiet(5) == a.quiet(90) == 0                           # it waits for an answer
+    _tell(a, b, 100.0)
+    assert b.quiet(100.0) == b.quiet(105.0) == 0
+    assert a.quiet(104.9) == 0
+    _tell(b, a, 105.0)
+    _tell(a, b, 105.1)
+    for p in (a, b):
+        assert p.quiet(105.2) < 0.3 and p.quiet(108) > 2.8
+
+    _add(a, b"x", 110.0)                        # the app wants to send something,
+    assert a.quiet(110.0) == 0
+    assert _segment(a, 110.1)
+    _tell(a, b, 110.1)                          # which hasn't been acknowledged
+    assert a.quiet(110.5) == 0 and a.quiet(112) == 0
+    assert b.quiet(110.2) == 0                  # it owes the ACK
+    _tell(b, a, 110.3)
+    assert b.quiet(111.1) == 1.0                # since it got something
+    assert a.quiet(113) == 1 and a.quiet(114) == 2
+
+    ping = _tell(a, b, 121.0, Due.REPEAT)       # is the other side still there?
+    assert ping.flags & F_PING and a.quiet(121.1) == b.quiet(121.1) == 0
+    _tell(b, a, 121.2)
+    assert a.quiet(121.3) > 9 and b.quiet(121.3) > 11       # that changes nothing
+
+    a.send.peer_hold = True                     # it has to wait for the other side
+    _add(a, b"x", 122.0)
+    assert a.quiet(125) == a.quiet(130) == 0
+
+
+def test_nothing_is_quiet_once_a_side_has_ended_its_stream():
+    a, b = _connected()
+    assert a.quiet(2) == a.quiet(2) and a.quiet(10) > 7 and b.quiet(2) == 0 and b.quiet(10) > 7
+    a.send.closing = True
+    assert _segment(a, 11.0) is not None
+    _tell(a, b, 11.0)
+    _tell(b, a, 11.1)
+    for p in (a, b):
+        assert p.quiet(12) == p.quiet(40) == 0
 
 
 def test_link_knows_since_when_there_is_something_copied():

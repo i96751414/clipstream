@@ -22,7 +22,7 @@ from .clipboard import Backend, ClipboardTransport, FAST_POLL, get_backend
 from .console import ConsoleHandler
 from .forward import AllowList, Door, Target, forward
 from .pipe import pipe
-from .stream import Connection, ConnectionTimeout, MAX_MTU, REWRITE_PAUSE
+from .stream import Connection, ConnectionTimeout, MAX_MAX_POLL, MAX_MTU, REWRITE_PAUSE
 from .transfer import (
     RateMeter, SkipList, check_destination, check_extraction_support,
     extraction_has_known_holes, recv_path, send_path,
@@ -85,6 +85,7 @@ def _make_conn(args: argparse.Namespace, backend: Backend | ViaTransport,
         mtu=args.mtu * 1024,
         compress=not args.no_compress,
         poll=args.poll or backend.poll,
+        max_poll=args.max_poll,
         idle_timeout=args.idle_timeout,
         rewrite_pause=args.rewrite_pause,
         service=args.cmd,
@@ -104,6 +105,13 @@ def _positive(text: str) -> float:
     x = float(text)
     if not 0 < x < float("inf"):
         raise argparse.ArgumentTypeError("must be positive")
+    return x
+
+
+def _max_poll(text: str) -> float:
+    x = _positive(text)
+    if x > MAX_MAX_POLL:
+        raise argparse.ArgumentTypeError(f"must be at most {MAX_MAX_POLL:g}")
     return x
 
 
@@ -165,6 +173,11 @@ def _add_common(p: argparse.ArgumentParser) -> None:
                    help="clipboard poll interval in seconds (default "
                         f"{FAST_POLL:g} on Windows, macOS and for files, else "
                         f"{Backend.poll:g})")
+    p.add_argument("--max-poll", type=_max_poll, metavar="S",
+                   help="while nothing is sent or received, look less and less often, up to "
+                        "this many seconds apart, for instance to start fewer clipboard "
+                        "helpers. The next thing the other side sends may be noticed that much "
+                        f"later. At most {MAX_MAX_POLL:g} (default: always --poll)")
     p.add_argument("--idle-timeout", type=_positive, default=60.0, metavar="S",
                    help="give up when the peer is silent this long (default 60)")
     p.add_argument("--rewrite-pause", type=_not_negative, default=REWRITE_PAUSE, metavar="S",

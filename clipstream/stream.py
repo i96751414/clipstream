@@ -37,6 +37,7 @@ from typing import Optional, Self
 from .buffers import ReceiveBuffer, SendBuffer, SendQueue
 from .frame import F_RST
 from .link import FrameLink
+from .pacing import adaptive_poll
 from .protocol import MAX_SERVICE, Due, Protocol, State
 from .segment import MAX_MTU, MIN_MTU, SegmentPacker, Source, unpack
 from .timer import RetransmitTimer
@@ -44,6 +45,8 @@ from .transport import Transport
 
 YIELD_PAUSE = 5              # while yielding, pause this many times as long as a read takes
 MAX_YIELD_PAUSE = 0.5
+MAX_MAX_POLL = 2.0           # beyond, the peer could take us for a clipboard that hangs, see
+                             # `pacing.STUCK`
 RST_LINGER = 1.0             # keep defending our RST against overwrites
 REWRITE_PAUSE = 0.1          # default for ``rewrite_pause``
 MAX_WAIT = 0.25              # Windows holds back Ctrl+C until a lock wait returns
@@ -63,6 +66,10 @@ class Connection:
     """
     mtu           max payload bytes per frame (after compression)
     poll          seconds between clipboard checks
+    max_poll      after 2 s in which nothing was sent or received, check less and less often,
+                  up to this many seconds apart, for instance to start fewer clipboard helpers
+                  (None = always ``poll``). The next thing the peer sends may then be noticed
+                  that much later, but what we send ourselves isn't delayed
     rtx_base      retransmit timeout until a round trip has been measured
     rtx_cap       upper bound for the backed-off retransmit timeout
     max_outstanding  send buffer size, in MTUs (at least two full segments)
@@ -109,11 +116,14 @@ class Connection:
         service: str = "",
         expects: str = "",
         keep_copy: Optional[float] = 0,
+        max_poll: Optional[float] = None,
     ) -> None:
         if not MIN_MTU <= mtu <= MAX_MTU:
             raise ValueError(f"mtu must be between {MIN_MTU} and {MAX_MTU} bytes")
         if poll <= 0:
             raise ValueError("poll must be positive")
+        if max_poll is not None and not 0 < max_poll <= MAX_MAX_POLL:
+            raise ValueError(f"max_poll must be positive, and at most {MAX_MAX_POLL:g}")
         if not rewrite_pause >= 0:
             raise ValueError("rewrite_pause must not be negative")
         if keep_copy is not None and not keep_copy >= 0:
@@ -126,6 +136,8 @@ class Connection:
             cipher = Cipher(password)
 
         self.poll = poll
+        self._max_poll = max_poll or poll
+        self._pausing = False        # for longer than ``poll``
         self._packer = SegmentPacker(mtu, compress)
         raw_max = self._packer.raw_max
         self._lock = threading.RLock()
@@ -209,8 +221,8 @@ class Connection:
 
     def _data_queued(self) -> None:
         self._protocol.data_queued(time.monotonic())
-        if self._protocol.copied_at is not None:
-            self._wake.set()  # from a longer pause, see _pause()
+        if self._pausing:
+            self._wake.set()
 
     def recv(self, n: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
         """Return up to ``n`` bytes (all available if ``n`` is None). Returns
@@ -376,9 +388,12 @@ class Connection:
         """How long to wait before looking at the clipboard again. What someone has copied may
         stay for long, and without a change counter it is read each time: if that takes
         long, as for large contents, do it less often."""
-        if not self._protocol.yielding(time.monotonic()):
-            return self.poll
-        return max(self.poll, min(YIELD_PAUSE * self._link.took, MAX_YIELD_PAUSE))
+        now = time.monotonic()
+        pause = adaptive_poll(self.poll, self._max_poll, self._protocol.quiet(now))
+        if self._protocol.yielding(now):
+            pause = max(pause, min(YIELD_PAUSE * self._link.took, MAX_YIELD_PAUSE))
+        self._pausing = pause > self.poll
+        return pause
 
     def _step(self) -> None:
         self._receive()

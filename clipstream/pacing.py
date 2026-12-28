@@ -1,5 +1,5 @@
 """When to hold a frame back for a moment: what `Protocol` has learned about its peer, its
-own app and other programs that use the clipboard.
+own app and other programs that use the clipboard. And when to look less often for one.
 
 Like `RetransmitTimer`, these have no clock and know nothing of the state of the connection."""
 
@@ -15,6 +15,8 @@ STUCK = 3.0                  # losses alone rarely delay a frame this long, if a
                              # only given up after 5 s
 PROMPT = 3                   # so many such frames in a row that arrived in time mean that
                              # the next one that doesn't was just lost
+CALM = 2.0                   # look as often as ever until it has been quiet this long
+CALM_SHARE = 20              # then pause for this part of the time it has been quiet
 
 
 class AckDelay:
@@ -111,3 +113,11 @@ class FrameSpacing:
             self.pause = min(self.pause + srtt / 2, srtt)
         self.prompt = 0 if stuck else self.prompt + 1
         self._hasty_tx = 0
+
+
+def adaptive_poll(poll: float, longest: float, quiet: float) -> float:
+    """How long to wait before looking for a frame again, if nothing has happened for
+    ``quiet`` seconds: ``poll``, and later more and more, up to ``longest``."""
+    if quiet < CALM:
+        return poll
+    return max(poll, min(quiet / CALM_SHARE, longest))

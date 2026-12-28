@@ -152,6 +152,14 @@ something to send or a frame is back on the clipboard, the peer has the full `--
 - Without a change counter, as on Linux, foreign content is read at every poll. While yielding, a side pauses five times
   as long as that takes, up to half a second, or a large image would keep both machines busy.
 
+### Looking less often
+
+With `--max-poll`, a side that has nothing to do pauses for a 20th of the time that this has been so, once that is over 2 s.
+There is something to do if data was queued or received, or if an answer is due. Checking whether the peer is still there
+doesn't count, or the pause would never get long. Neither side has to know what the other does: a frame that is noticed late
+looks like one that was lost, and is repeated. The pause is at most 2 s, as the peer takes a frame that needs over 3 s for
+[one that got stuck](#quick-successions).
+
 ### Quick successions
 
 Over RDP, reading the clipboard can hang for seconds if the text changes again before it has arrived. If
@@ -168,7 +176,7 @@ happen now and then.
 | [`frame.py`](../clipstream/frame.py) | the wire format |
 | [`protocol.py`](../clipstream/protocol.py) | the state machine: what a frame means, what to write next |
 | [`timer.py`](../clipstream/timer.py) | when to retransmit |
-| [`pacing.py`](../clipstream/pacing.py) | when to hold a frame back for a moment |
+| [`pacing.py`](../clipstream/pacing.py) | when to hold a frame back for a moment, and when to look less often |
 | [`stream.py`](../clipstream/stream.py) | `Connection`, which runs it all in a thread |
 
 [Performance](performance.md) covers what the single slot means for the speed.
