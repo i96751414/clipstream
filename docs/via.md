@@ -30,7 +30,7 @@ may reach it in another way: one by a file, say, and the other by a command.
 ## A file
 
 - The folder must exist, the file doesn't have to. Give it a name of its own: clipstream refuses to start if the file
-  holds anything but its own data.
+  holds anything but its own data, or if it can't read it to find out.
 - Share **the folder**, not just the file: each write replaces the file by a new one. A container that only has the file
   mounted would keep the old one.
 - The file stays when clipstream ends, with the last frame. Delete it when both sides have ended. If clipstream is
@@ -43,8 +43,8 @@ That is common, as with root in a container. Both have to read the file, and wri
 | | |
 |---|---|
 | a new file | gets the usual permissions. Unless your umask is strict, others can read it if they get into the folder |
-| a file that is there at the start | keeps its permissions and its group |
-| the folder is writable for both | nothing else is needed, whoever owns the file |
+| a file that is there at the start | keeps its permissions and its group. If you aren't in that group, the new file gets yours, and both groups only what all others were allowed too |
+| the folder is writable for both | nothing else is needed, if both can read the file. It may be left from an earlier session, of whichever user |
 | a folder like `/tmp`, where users can't replace each other's files, or one that only one side can write to | make the file first, and let both write to it: `touch slot; chmod 666 slot` |
 | a strict umask on one side | the same, or the other side `can't read` it |
 
@@ -75,7 +75,9 @@ clipstream recv --via-in "cmd:redis-cli get slot" --via-out "cmd:redis-cli -x se
   command gets the line as it is.
 - If there is no value yet, the first should print nothing, and succeed.
 - A line end after the text is ignored. Any other change to it makes the frame invalid.
+- They have no terminal, so they can't ask for a password.
 - If a command fails or takes longer than 5 s, clipstream tries again. After 15 s it gives up, with what the command said.
+- One that takes too long is killed, with what it has started. On Windows only the command itself is.
 - A command that writes should replace the text as a whole. If the other side sees a part of it, that is noticed, but
   costs time.
 

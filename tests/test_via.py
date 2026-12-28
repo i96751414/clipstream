@@ -55,7 +55,8 @@ elif what == "flood":
         sys.stdout.write("x" * 65536)
 elif what == "leave":                   # something that keeps the output open
     import subprocess
-    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3)"])
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3)"],
+                     start_new_session=True)
 elif what == "linger":                  # is done with its output, but doesn't end
     os.close(1)
     time.sleep(30)
@@ -66,6 +67,13 @@ elif what == "garble":
     sys.exit(1)
 elif what == "deaf":
     pass
+elif what in ("later", "later-hang"):   # starts something that goes on without it
+    import subprocess
+    subprocess.Popen([sys.executable, "-c", "import sys, time; time.sleep(1);"
+                      "open(sys.argv[1], 'w').close()", path], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if what == "later-hang":
+        time.sleep(30)
 '''
 
 
@@ -151,6 +159,48 @@ def test_what_cannot_be_a_slot():
         assert "is a link" in str(raises(TransportError, ViaTransport, f"file:{where}/link"))
 
 
+def test_file_that_we_cannot_read_is_not_replaced():
+    """We can't tell what it holds."""
+    path = slot()
+    put(path, b"years of work")
+    denied = PermissionError(errno.EACCES, "not for you")
+    with mock.patch.object(os, "open", side_effect=denied):
+        said = str(raises(TransportError, ViaTransport, "file:" + path))
+    assert "not for you" in said and "would be lost" in said, said
+    assert content(path) == b"years of work"
+    if not WINDOWS and os.geteuid():
+        os.chmod(path, 0o200)
+        raises(TransportError, ViaTransport, "file:" + path)
+        raises(TransportError, ViaTransport, f"file:{path}.other", "file:" + path)
+
+    put(path + ".slot", FRAME.encode())         # Windows, while the peer replaces it
+    real, left = os.open, [denied] * 3
+
+    def busy(*args):
+        if left:
+            raise left.pop()
+        return real(*args)
+    with mock.patch.object(os, "open", busy):
+        ViaTransport(f"file:{path}.slot")
+
+
+def test_slot_that_becomes_a_folder():
+    if WINDOWS:
+        return
+    path = slot()
+    t = ViaTransport("file:" + path)
+    os.mkdir(path)
+    free = os.dup(0)
+    os.close(free)
+    for _ in range(5):
+        assert t.read() == ""
+        assert "can't write" in str(raises(TransportBusy, t.write, FRAME))
+    after = os.dup(0)
+    os.close(after)
+    assert after == free                        # nothing was left open
+    assert os.listdir(os.path.dirname(path)) == ["slot"]
+
+
 def test_too_much_in_a_file():
     path = slot()
     t = ViaTransport("file:" + path)
@@ -178,6 +228,10 @@ def test_file_that_is_in_use():
         with mock.patch.object(os, name, side_effect=OSError(errno.EIO, "in use")):
             assert "in use" in str(raises(TransportBusy, call))
     assert t.read() is None and os.listdir(os.path.dirname(t._in.path)) == []
+    t.write(FRAME)
+    with mock.patch.object(os, "replace", side_effect=OSError(errno.EIO, "in use")):
+        raises(TransportBusy, t.write, FRAME + "x")
+    assert t.read() == FRAME                    # only written in place if it has to be
 
 
 def test_named_pipe_does_not_block_us():
@@ -222,16 +276,161 @@ def test_group_of_a_shared_slot_is_kept():
         return
     path = slot()
     put(path, FRAME.encode())
+    os.chmod(path, 0o640)
     t = ViaTransport("file:" + path)
-    calls = []
-    mode, group = t._in._access
-    t._out._access = mode, group + 1
-    with mock.patch.object(os, "chown", lambda *args: calls.append(args)):
+    calls, group = [], t._out._access[1]
+    t._out._access = 0o640, group + 1
+    with mock.patch.object(os, "fchown", lambda *args: calls.append(args)):
         t.write(FRAME)
-    assert [args[1:] for args in calls] == [(-1, group + 1)]
-    assert os.path.dirname(calls[0][0]) == os.path.dirname(path) and calls[0][0] != path
-    with mock.patch.object(os, "chown", side_effect=OSError(errno.EINVAL, "no such group")):
-        assert "no such group" in str(raises(TransportBusy, t.write, FRAME))
+    [(fd, *who)] = calls
+    assert who == [-1, group + 1] and isinstance(fd, int) and access(path) == 0o640
+
+
+def test_slot_of_a_group_that_we_are_not_in():
+    """As after a session of another user. We can still replace it, but our own group must not
+    get what that one was allowed, and that one not more than before."""
+    if WINDOWS:
+        return
+    path = slot()
+    for was, now in ((0o644, 0o644), (0o664, 0o644), (0o660, 0o600), (0o666, 0o666),
+                     (0o604, 0o600)):
+        for why in (errno.EPERM, errno.EINVAL):         # the second is for one that a
+            put(path, FRAME.encode())                   # container can't express
+            os.chmod(path, was)
+            t = ViaTransport("file:" + path)
+            t._out._access = was, t._out._access[1] + 1
+            with mock.patch.object(os, "fchown", side_effect=OSError(why, "no")):
+                t.write(FRAME)
+            assert access(path) == now, oct(was)
+            os.unlink(path)
+
+
+def test_only_the_slot_gets_its_permissions():
+    """Whoever can write to the folder can put a link to another file in place of ours."""
+    if WINDOWS:
+        return
+    path, victim = slot(), slot()
+    put(path, FRAME.encode())
+    os.chmod(path, 0o6777)
+    t = ViaTransport("file:" + path)
+    put(victim, b"secret")
+    os.chmod(victim, 0o600)
+    where, swapped = os.path.dirname(path), []
+
+    def then(real):
+        def call(*args, **kw):
+            for name in os.listdir(where):
+                new = os.path.join(where, name)
+                if name.endswith(".tmp") and not os.path.islink(new):
+                    os.unlink(new)
+                    os.symlink(victim, new)
+                    swapped.append(name)
+            return real(*args, **kw)
+        return call
+    with mock.patch.multiple(os, stat=then(os.stat), fstat=then(os.fstat)):
+        t.write(FRAME)
+    assert swapped and access(victim) == 0o600
+
+    os.unlink(path)                             # it has become the link
+    put(path, FRAME.encode())
+    os.chmod(path, 0o6777)
+    ViaTransport("file:" + path).write(FRAME)
+    assert access(path) == 0o666                # nobody has to run it
+
+
+def test_private_slot_is_never_open_to_others():
+    if WINDOWS:
+        return
+    path, seen, stop = slot(), set(), threading.Event()
+    old = os.umask(0o022)
+    try:
+        put(path, FRAME.encode())
+        os.chmod(path, 0o600)
+        t = ViaTransport("file:" + path)
+
+        def watch():
+            while not stop.is_set():
+                for name in os.listdir(os.path.dirname(path)):
+                    with contextlib.suppress(FileNotFoundError):
+                        seen.add(access(os.path.join(os.path.dirname(path), name)))
+        watcher = threading.Thread(target=watch)
+        watcher.start()
+        for _ in range(5):
+            t.write("x" * 20_000_000)
+        real = os.fstat                         # from the start, as a file stays open to
+                                                # whoever has opened it
+
+        def look(fd):
+            seen.add(stat.S_IMODE(real(fd).st_mode))
+            return real(fd)
+        with mock.patch.object(os, "fstat", look):
+            t.write(FRAME)
+        stop.set()
+        watcher.join()
+    finally:
+        os.umask(old)
+    assert seen == {0o600}, [oct(mode) for mode in seen]
+
+
+@contextlib.contextmanager
+def user(uid, gid):
+    groups, old = os.getgroups(), os.umask(0o022)
+    os.setgroups([])
+    os.setegid(gid)
+    os.seteuid(uid)
+    try:
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(0)
+        os.setgroups(groups)
+        os.umask(old)
+
+
+def test_between_real_users():
+    if WINDOWS or os.geteuid():
+        print("  (only root can check this)")
+        return
+    os.chmod(tempfile.gettempdir(), 0o711)
+    people = {"root": (0, 0), "one": (1000, 1000), "two": (1001, 1001), "colleague": (1002, 1000)}
+
+    def at(mode):
+        where = folder()
+        os.chmod(where, mode)
+        return os.path.join(where, "slot")
+
+    for a in people:
+        for b in people:
+            path = at(0o777)
+            for session in range(3):            # the file of the one before is still there
+                ends = {}
+                for me in (a, b):
+                    with user(*people[me]):
+                        ends[me] = ViaTransport("file:" + path)
+                for me, peer in ((a, b), (b, a), (a, b)):
+                    text = f"{FRAME}{session}{me}"
+                    with user(*people[me]):
+                        ends[me].write(text)
+                    with user(*people[peer]):
+                        assert ends[peer].read() == text, (a, b, session)
+
+    path = at(0o1777)                           # like /tmp
+    put(path, b"")
+    os.chmod(path, 0o666)
+    for me in ("one", "two", "root", "one"):
+        with user(*people[me]):
+            ViaTransport("file:" + path).write(FRAME)
+        with user(*people["two"]):
+            assert ViaTransport("file:" + path).read() == FRAME
+
+    path = at(0o777)                            # not for others, although they could replace it
+    put(path, b"years of work")
+    os.chown(path, 1000, 1000)
+    os.chmod(path, 0o600)
+    for me in ("two", "colleague"):
+        with user(*people[me]):
+            assert "would be lost" in str(raises(TransportError, ViaTransport, "file:" + path))
+    assert content(path) == b"years of work"
 
 
 def test_slot_that_may_be_written_but_not_replaced():
@@ -366,10 +565,32 @@ def test_commands_that_hang():
     lingering = ViaTransport(cmd("linger"), cmd("deaf"))
     with mock.patch.object(via, "COMMAND_TIMEOUT", 0.5):
         t0 = time.monotonic()
-        for call in (t.read, lambda: t.write(FRAME), t.token, leaving.read, lingering.read):
+        # Not all of the large one fits in a pipe.
+        for call in (t.read, lambda: t.write("x" * 1_000_000), t.token, leaving.read,
+                     lingering.read):
             assert "did not respond" in str(raises(TransportBusy, call))
         assert 2.4 < time.monotonic() - t0 < 3.6
-    leaving.write("x" * 1_000_000)              # it isn't read, but it did succeed
+    with mock.patch.object(threading, "excepthook") as failed:
+        leaving.write("x" * 1_000_000)          # it isn't read, but it did succeed
+    assert not failed.called
+
+
+def test_what_a_command_has_started():
+    """If it succeeds, that may go on, as a program that provides a clipboard does. If it
+    hangs, not: it could write an old frame later."""
+    if WINDOWS:
+        return  # there it does go on
+    where, cmd = folder(), tool()
+    before = threading.active_count()
+    good, bad, worse = (os.path.join(where, name) for name in ("good", "bad", "worse"))
+    ViaTransport("cmd:x", cmd("later", good)).write(FRAME)
+    with mock.patch.object(via, "COMMAND_TIMEOUT", 0.5):
+        raises(TransportBusy, ViaTransport("cmd:x", cmd("later-hang", bad)).write, FRAME)
+        raises(TransportBusy, ViaTransport(cmd("later-hang", worse), "cmd:x").read)
+    wait_for(lambda: os.path.exists(good), 10)
+    time.sleep(1.2)
+    assert os.listdir(where) == ["good"]
+    assert threading.active_count() <= before
 
 
 def test_command_that_prints_too_much():
