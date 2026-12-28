@@ -4,6 +4,7 @@ import struct
 import threading
 import time
 import zlib
+from unittest import mock
 
 from _util import FAST, Slot, main
 
@@ -12,10 +13,11 @@ from clipstream.frame import (
     F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, F_ZLIB, Frame, OPT_SERVICE,
     OPT_YIELD, ROLE_ACTIVE, pack_options,
 )
-from clipstream.link import FrameLink
+from clipstream.link import FrameLink, MAX_TEXT
 from clipstream.pacing import adaptive_poll
 from clipstream.protocol import Due, Protocol, State
-from clipstream.segment import unpack
+from clipstream.secure import Cipher
+from clipstream.segment import MAX_MTU, unpack
 from clipstream.stream import Connection
 from clipstream.timer import RetransmitTimer
 from clipstream.transport import SharedSlot
@@ -1054,13 +1056,42 @@ def test_link_knows_since_when_there_is_something_copied():
 def test_transport_that_only_has_the_methods():
     class Plain:
         def __init__(self):
-            slot = Slot(SharedSlot())
             self.read, self.write, self.token = slot.read, slot.write, slot.token
 
+    slot = Slot(SharedSlot())
     link = FrameLink(Plain(), ROLE_ACTIVE, None, 15)
+    slot.write(Frame(flags=F_ACK, src=1, session=7, tx=5).pack())
+    assert link.read().tx == 5
     assert link.write(Frame(flags=F_ACK, session=7, tx=1))
     link.transport.read = None                  # so it doesn't read its own frame
     assert link.read() is None
+
+
+def test_link_reads_no_more_than_the_longest_frame():
+    class Parts(Slot):
+        reads_part = True
+
+        def read(self, n=None):
+            asked.append(n)
+            return super().read()[:n]
+
+    longest = Frame(flags=F_DATA, src=1, session=7, tx=1, payload=bytes(3000)).pack()
+    with mock.patch("clipstream.link.MAX_TEXT", len(longest)):
+        for tokens in (True, False):
+            slot, asked = SharedSlot(), []
+            link = FrameLink(Parts(slot, tokens=tokens), ROLE_ACTIVE, None, 15)
+            for text in ("x" * 9000, longest + "x"):
+                slot.write(longest)
+                assert link.read().tx == 1 and not link.take_clobbered()
+                slot.write(text)
+                assert link.read() is None and link.take_clobbered()
+                assert link.copied_at is not None and link.undecodable == 0
+            assert asked == [len(longest) + 1] * 4
+
+
+def test_link_has_room_for_all_frames():
+    room = len(Frame(flags=F_DATA).pack(Cipher(b"x")))
+    assert room + (MAX_MTU + 2) * 4 // 3 + 4 <= MAX_TEXT
 
 
 def test_clobbered_frame_is_not_rewritten_twice():

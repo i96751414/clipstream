@@ -42,6 +42,7 @@ TESTS = {
     "stream": ENGINE,
     "timer": ENGINE,
     "transport": ENGINE,
+    "command": ["command", "clipboard", "via"],
     "clipboard": ["clipboard"],
     "via": ["via"],
     "console": ["console"],

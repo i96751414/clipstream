@@ -126,5 +126,10 @@ slot.close()                               # with commands: if one hangs, don't 
 ```
 
 For your own, subclass `Transport` and implement `read()`, `write(text)` and, if there is a cheap way
-to tell that the content has changed, `token()`. If it reads one place and writes another, set `same_slot = False`. The docstring of
+to tell that the content has changed, `token()`. If it reads one place and writes another, set `same_slot = False`.
+`read()` returns the whole text. If yours can also do `read(n)`, which returns at most its first `n` characters and
+always starts at the beginning, set `reads_part = True`: then a huge text that someone has copied isn't loaded
+as a whole.
+
+The docstring of
 [`transport.py`](../clipstream/transport.py) says what each has to return, and which errors to raise.

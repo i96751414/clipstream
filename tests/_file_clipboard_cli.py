@@ -24,12 +24,12 @@ STALLED = os.environ.get("CLIPSTREAM_TEST_STALLED")  # while this exists, the cl
 class FileBackend(Backend):
     name = "file"
 
-    def read(self):
+    def read(self, n=None):
         while STALLED and os.path.exists(STALLED):
             time.sleep(0.05)
         try:
             with open(PATH) as fh:
-                return fh.read()
+                return fh.read(-1 if n is None else n)
         except FileNotFoundError:
             return None
         except PermissionError as e:  # Windows, while the peer replaces it
@@ -37,11 +37,12 @@ class FileBackend(Backend):
 
     def write(self, text):
         tmp = f"{PATH}.{os.getpid()}"
-        with open(tmp, "w") as fh:
-            fh.write(text)
         try:
+            with open(tmp, "w") as fh:
+                fh.write(text)
             os.replace(tmp, PATH)
-        except PermissionError as e:  # Windows, while the peer reads it
+        # Windows, while the peer reads it, or a virus scanner what an earlier try left
+        except PermissionError as e:
             raise TransportBusy(str(e)) from None
 
 

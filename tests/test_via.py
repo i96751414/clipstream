@@ -16,7 +16,7 @@ from _util import FAST, SharedSlot, Slot, connect, main, one_way, raises, rand_b
 
 import clipstream
 from clipstream import via
-from clipstream.frame import F_ACK, F_DATA, Frame, ROLE_ACTIVE
+from clipstream.frame import F_ACK, Frame, ROLE_ACTIVE
 from clipstream.link import FrameLink
 from clipstream.transport import Transport, TransportBusy, TransportError
 from clipstream.via import ViaTransport
@@ -51,7 +51,7 @@ elif what == "fail":
 elif what == "hang":
     time.sleep(30)
 elif what == "flood":
-    while True:
+    for _ in range(500):                # not for ever, or a mistake would fill the memory
         sys.stdout.write("x" * 65536)
 elif what == "leave":                   # something that keeps the output open
     import subprocess
@@ -204,24 +204,40 @@ def test_slot_that_becomes_a_folder():
     assert os.listdir(os.path.dirname(path)) == ["slot"]
 
 
-def test_too_much_in_a_file():
+def test_part_of_a_file():
     path = slot()
     t = ViaTransport("file:" + path)
-    with mock.patch.object(via, "MAX_TEXT", len(FRAME)):
-        t.write(FRAME)
-        assert t.read() == FRAME
-        t.write(FRAME + "x")
-        assert t.read() == ""                   # it isn't a frame, whatever it is
-        if not WINDOWS:
-            os.truncate(path, 1 << 40)          # takes no space there, but would fill the memory
-            assert t.read() == ""
+    t.write(FRAME)
+    size = len(FRAME)
+    assert t.reads_part
+    assert t.read() == t.read(size) == t.read(size + 1) == FRAME
+    assert t.read(5) == t.read(5) == FRAME[:5]  # always from the beginning
+    with mock.patch.object(via.command, "read_from", return_value=b"CS3:") as read:
+        ViaTransport("file:" + path)            # to see what it holds, the start is enough
+        assert read.call_args.args[1] == 1024
+    with open(path, "a", newline="") as fh:     # as an editor or a command adds it
+        fh.write("\r\n")
+    assert t.read() == t.read(size + 3) == t.read(size) == FRAME
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("a\N{EURO SIGN}")
+    assert t.read(2) == "a\N{REPLACEMENT CHARACTER}" and t.read(4) == "a\N{EURO SIGN}"
 
 
-def test_largest_frame_fits():
-    from clipstream.secure import Cipher
-    from clipstream.stream import MAX_MTU
-    size = len(Frame(flags=F_DATA).pack(Cipher(b"x"))) + (MAX_MTU + 2) * 4 // 3 + 4
-    assert size < via.MAX_TEXT
+def test_large_file_that_is_no_frame():
+    path = slot()
+    for text in ("a log\n" * 50_000, "\n" * 100_000 + "a log"):  # it must not seem empty
+        with open(path, "w", newline="") as fh:
+            fh.write(text)
+        assert "something else" in str(raises(TransportError, ViaTransport, "file:" + path))
+        with open(path, newline="") as fh:
+            assert fh.read() == text
+    os.remove(path)
+    t = ViaTransport("file:" + path)
+    frames = FrameLink(t, ROLE_ACTIVE, None, 5)
+    with open(path, "w", newline="") as fh:
+        fh.write(text)
+    assert frames.read() is None and frames.take_clobbered()
+    assert t.read(50) == "\n" * 50 and t.read() == text
 
 
 def test_file_that_is_in_use():
@@ -559,7 +575,7 @@ def test_commands():
 def test_token_of_a_command():
     t = ViaTransport("cmd:in", "cmd:out", "cmd:stamp")
     now, says = 100.0, b"7\n"
-    t._in._token._output = lambda limit: says
+    t._in._token._output = lambda n: says[:n]
     with mock.patch.object(via, "time", mock.Mock(monotonic=lambda: now)):
         seen = t.token()
         now += 1.9
@@ -701,11 +717,15 @@ def test_command_line_tool_leaves_no_command():
     assert not os.path.exists(late)
 
 
-def test_command_that_prints_too_much():
-    with mock.patch.object(via, "MAX_TEXT", 100_000):
-        t0 = time.monotonic()
-        assert ViaTransport(tool()("flood"), "cmd:x").read() == ""
-        assert time.monotonic() - t0 < 4
+def test_part_of_what_a_command_prints():
+    path = slot()
+    with open(path, "w") as fh:
+        fh.write("\n" * 9)
+    t = ViaTransport(tool()("get", path), "cmd:x")
+    assert t.read(1) == "\n" * (not WINDOWS) + "\r" * WINDOWS   # not nothing: there may be more
+    assert t.read() is None
+    t = ViaTransport(tool()("flood"), "cmd:x")
+    assert t.read(1000) == "x" * 1000
 
 
 def test_command_line():

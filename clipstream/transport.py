@@ -15,6 +15,12 @@ three operations:
 for each direction, or that isn't known, set it to False: or a frame of the peer that
 arrives as we write could pass for our own, and be missed until it is sent again.
 
+``reads_part`` says that there is also ``read(n)``. It returns at most the first ``n``
+characters of the text, and always from its beginning: unlike with a file, the next call
+doesn't go on from there. If not all of them are ASCII, they may be fewer, and the last one
+may be cut and come as U+FFFD. ``read()`` returns all of it. So we needn't load all of what
+someone has copied, however much that is.
+
 A clipboard is shared with every other program, so "busy" is normal: transports
 raise :class:`TransportBusy` for failures worth retrying and a plain
 :class:`TransportError` for permanent ones.
@@ -41,6 +47,7 @@ ClipboardBusy = TransportBusy
 
 class Transport:
     same_slot = True
+    reads_part = False
 
     def read(self) -> Optional[str]:
         raise NotImplementedError

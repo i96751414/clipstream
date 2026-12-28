@@ -47,8 +47,10 @@ all its users. So use a password, above all for [`forward`](#forwarded-ports).
 ## What arrives
 
 The clipboard is untrusted input, so `recv` checks frames before using them and limits their size,
-also after decompression. Tar entries go through Python's `data` filter, which rejects those that
-would write outside the destination. An archive that is damaged, or goes on after its end, is an error.
+also after decompression. It reads at most 90 MiB of what is on the clipboard, though the program that
+fetches it, such as `xclip` or `pbpaste`, may load all of it. Tar entries go through Python's `data` filter,
+which rejects those that would write outside the destination. An archive that is damaged, or goes on after
+its end, is an error.
 `recv` also refuses what `send` never produces and could fill the memory: more than 256 KiB of long names
 and the like for one entry, sparse files, and headers for the whole archive. It forgets files once they are
 extracted. Only folders are remembered until the end: up to 256 MiB, enough for some 400,000 of them, unless you give
