@@ -23,7 +23,7 @@ Both ends must run the same protocol version, so use the same version of clipstr
 
 clipstream is small enough to go through the clipboard by hand:
 
-1. Run `clipstream bootstrap`. It copies a Python script, about 70 KB of text.
+1. Run `clipstream bootstrap`. It copies a Python script, about 80 KB of text.
 2. On the other machine, paste that into a new file in a text editor. Any name will do, for example
    `clip.py`.
 3. Run it with Python. It takes the same arguments as `clipstream`:
@@ -87,7 +87,8 @@ These work with `send`, `recv`, [`pipe`](pipe.md) and [`forward`](forward.md), u
 | option | default | meaning |
 |---|---|---|
 | `--mtu KIB` | 256 | max data per clipboard write, after compression. The clipboard text is a third larger. See [choosing it](performance.md#choosing---mtu) |
-| `--poll S` | 0.005 on Windows and macOS, else 0.03 | clipboard poll interval; small writes are also held back this long, to go in one frame |
+| `--via`, `--via-in`, `--via-out`, `--via-token` | the clipboard | use [a file or commands](via.md) instead, also on the other side |
+| `--poll S` | 0.005 on Windows, macOS and for files, else 0.03 | clipboard poll interval; small writes are also held back this long, to go in one frame |
 | `--idle-timeout S` | 60 | give up when the peer is silent this long. With `forward`, that can take [longer after you copy something](forward.md#copying-and-pasting-meanwhile) |
 | `--rewrite-pause S` | 0.1 | if another program keeps replacing our frames and the peer is silent, wait up to this long before writing them again; 0 = never wait |
 | `--no-compress` | off | skip zlib (use for already-compressed data) |

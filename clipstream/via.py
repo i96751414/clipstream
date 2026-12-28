@@ -1,0 +1,298 @@
+"""A file, or commands, in place of the clipboard: the `Transport` behind ``--via``.
+
+An address is ``KIND:...``. The kinds are
+
+* ``file:PATH``: a file that is replaced as a whole by each write
+* ``cmd:COMMAND``: to read, a command that prints the text; to write, one that gets it on
+  standard input. It runs without a shell.
+
+Reading and writing can use different addresses, also of different kinds. What we read was
+written by someone else, so its size is limited. The commands are only ever our own.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import os
+import re
+import secrets
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import IO, Optional
+
+from .frame import looks_like_frame
+from .transport import Transport, TransportBusy, TransportError
+
+MAX_TEXT = 90 * 1024 * 1024  # bytes; the largest frame, of 64 MiB, has 85.3 MiB as text
+COMMAND_TIMEOUT = 5.0        # seconds before a command that hangs is killed
+MAX_COMPLAINT = 200          # characters of what a failed command says that we pass on
+# What we get if only the file is ours to write, not the folder; or if the file is another
+# user's, in a folder like /tmp, where everyone can only replace their own.
+NOT_REPLACEABLE = {errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS}
+
+
+class FileSlot:
+    """Reads and writes ``path``, which the peer may do as another user. A file that doesn't
+    exist, or is empty, holds no text yet."""
+
+    kind = "file"
+    poll = 0.005   # seconds between looks: while nothing changes, one is almost free
+    RECHECK = 0.5  # seconds after which token() changes in any case, as a network drive may
+                   # tell us old times and sizes
+
+    def __init__(self, path: str) -> None:
+        folder, name = os.path.split(os.path.abspath(path))
+        self.path = os.path.join(os.path.realpath(folder), name)
+        self._access: Optional[tuple[int, int]] = None  # mode and group, if it exists
+        if not os.path.isdir(folder):
+            raise TransportError(f"no such folder: {folder}")
+        if os.path.islink(self.path):
+            # Writing would replace the link. And another user may have put it there.
+            raise TransportError(f"{self.path} is a link: give the file itself")
+        with contextlib.suppress(FileNotFoundError):
+            found = os.stat(self.path)
+            if not stat.S_ISREG(found.st_mode):
+                raise TransportError(f"not a file: {self.path}")
+            self._access = stat.S_IMODE(found.st_mode), found.st_gid
+
+    def check_unused(self) -> None:
+        """Raise an error if the file holds anything but a frame, as we would replace it."""
+        try:
+            text = self.read()
+        except TransportBusy:
+            return  # perhaps later. If not, we give up, and have changed nothing
+        if text is not None and not looks_like_frame(text):
+            raise TransportError(f"{self.path} holds something else, which would be lost: "
+                                 "delete it, or choose another file")
+
+    def read(self) -> Optional[str]:
+        try:
+            # Whoever can write to the folder could put a named pipe there, to block us.
+            with open(self._open(os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)), "rb") as fh:
+                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    return ""
+                data = fh.read(MAX_TEXT + 1)
+        except FileNotFoundError:
+            return None
+        except OSError as e:  # on Windows also while the peer replaces it
+            raise TransportBusy(f"can't read {self.path}: {e.strerror}") from None
+        return _text(data)
+
+    def write(self, text: str) -> None:
+        data = text.encode("utf-8")
+        try:
+            try:
+                self._replace(data)
+            except OSError as e:
+                if sys.platform == "win32" or e.errno not in NOT_REPLACEABLE:
+                    raise
+                self._overwrite(data, e)
+        except OSError as e:  # on Windows also while the peer reads it
+            raise TransportBusy(f"can't write {self.path}: {e.strerror}") from None
+
+    def token(self) -> Optional[object]:
+        recheck = int(time.monotonic() / self.RECHECK)
+        try:
+            now = os.stat(self.path)
+        except OSError:  # read() says what is wrong, if anything
+            return recheck
+        return recheck, now.st_mtime_ns, now.st_size, now.st_ino
+
+    def _open(self, flags: int) -> int:
+        return os.open(self.path, flags | getattr(os, "O_BINARY", 0)
+                       | getattr(os, "O_NOFOLLOW", 0))
+
+    def _replace(self, data: bytes) -> None:
+        """In one step, so that nobody sees a part of it. The old file may be someone else's,
+        as only the folder has to be writable."""
+        folder, name = os.path.split(self.path)
+        new = os.path.join(folder, f".{name}.{secrets.token_hex(4)}.tmp")
+        try:
+            with open(new, "xb") as fh:  # with the usual permissions, for the peer to read
+                fh.write(data)
+            self._keep_access(new)
+            os.replace(new, self.path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(new)
+            raise
+
+    def _keep_access(self, new: str) -> None:
+        if self._access is None or sys.platform == "win32":  # there it comes from the folder
+            return
+        (mode, group), made = self._access, os.stat(new)
+        if group != made.st_gid:
+            os.chown(new, -1, group)
+        if mode != stat.S_IMODE(made.st_mode):
+            os.chmod(new, mode)
+
+    def _overwrite(self, data: bytes, why: OSError) -> None:
+        """The peer may see a part, but the checksum doesn't let that pass."""
+        try:
+            fd = self._open(os.O_WRONLY | getattr(os, "O_NONBLOCK", 0))
+        except OSError:
+            raise why from None
+        with open(fd, "wb") as fh:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise why
+            fh.write(data)
+            fh.truncate()
+
+
+class Command:
+    """A command of the user that reads the text, writes it, or prints a token for it."""
+
+    kind = "cmd"
+    poll = 0.03
+    RECHECK = 2.0  # like that of `FileSlot`, but here a look costs more
+
+    def __init__(self, line: str, token: Optional[Command] = None) -> None:
+        self._command = _split(line)
+        # For messages. Not all of it, as it may have secrets.
+        quoted, plain = re.findall(r'"([^"]+)"|(\S+)', line)[0]
+        self._name = os.path.basename(quoted or plain)
+        self._token = token
+        self._complaints = tempfile.TemporaryFile()  # its standard error
+
+    def read(self) -> Optional[str]:
+        # While a command writes to something, that may be empty for a moment. So this must
+        # not pass for a frame that got lost, or we would replace the peer's.
+        return _text(self._output(MAX_TEXT))
+
+    def write(self, text: str) -> None:
+        try:
+            p = subprocess.run(self._command, input=text.encode("utf-8"), check=False,
+                               stdout=subprocess.DEVNULL, stderr=self._fresh_complaints(),
+                               timeout=COMMAND_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise TransportBusy(f"{self._name} did not respond") from None
+        except OSError as e:
+            raise self._cannot_run(e) from None
+        self._check(p.returncode)
+
+    def token(self) -> Optional[object]:
+        if self._token is None:
+            return None
+        # If it prints nothing, or too much, we can't tell.
+        now = self._token._output(1024)
+        return (int(time.monotonic() / self.RECHECK), now) if 0 < len(now) <= 1024 else None
+
+    def _output(self, limit: int) -> bytes:
+        """What it prints, but not much more than ``limit``."""
+        try:
+            p = subprocess.Popen(self._command, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=self._fresh_complaints())
+        except OSError as e:
+            raise self._cannot_run(e) from None
+        end = time.monotonic() + COMMAND_TIMEOUT
+        got: list[bytes] = []
+        out = p.stdout
+        assert out is not None
+
+        def read() -> None:
+            with out:
+                got.append(out.read(limit + 1))
+
+        # In a thread, as whatever the command has started may keep its output open for ever.
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(COMMAND_TIMEOUT)
+        if got and len(got[0]) > limit:
+            p.kill()
+            p.wait()
+            return got[0]
+        try:
+            if not got:
+                raise subprocess.TimeoutExpired(self._name, COMMAND_TIMEOUT)
+            code = p.wait(max(0.0, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            raise TransportBusy(f"{self._name} did not respond") from None
+        self._check(code)
+        return got[0]
+
+    def _fresh_complaints(self) -> IO[bytes]:
+        self._complaints.seek(0)
+        self._complaints.truncate()
+        return self._complaints
+
+    def _check(self, code: int) -> None:
+        if code:
+            self._complaints.seek(0)
+            said = self._complaints.read(4 * MAX_COMPLAINT).decode("utf-8", "replace")
+            said = "".join(c if c.isprintable() else " " for c in said).strip()
+            raise TransportBusy(f"{self._name} exited with status {code}"
+                                + (f": {said[:MAX_COMPLAINT]}" if said else ""))
+
+    def _cannot_run(self, e: OSError) -> TransportError:
+        return TransportError(f"can't run {self._name}: {e.strerror}")
+
+
+class ViaTransport(Transport):
+    """``source``: the address to read from. ``target``: the one to write to, if it is
+    another. ``token``, for a command as ``source``: the address of one that prints
+    something short, and something else after every write."""
+
+    def __init__(self, source: str, target: Optional[str] = None,
+                 token: Optional[str] = None) -> None:
+        (kind, where), (target_kind, to) = parse(source), parse(target or source)
+        if kind == "cmd" and target is None:
+            raise ValueError("reading and writing need different commands")
+        if token is not None and (kind != "cmd" or parse(token)[0] != "cmd"):
+            raise ValueError("a token is only for commands, and comes from one")
+        self._in: FileSlot | Command = (
+            FileSlot(where) if kind == "file"
+            else Command(where, Command(parse(token)[1]) if token else None))
+        self._out: FileSlot | Command = FileSlot(to) if target_kind == "file" else Command(to)
+        if isinstance(self._out, FileSlot):
+            self._out.check_unused()
+        self.name = kind if kind == target_kind else f"{kind}/{target_kind}"
+        self.poll = self._in.poll
+        # Of commands we can't know.
+        self.same_slot = (isinstance(self._in, FileSlot) and isinstance(self._out, FileSlot)
+                          and os.path.normcase(self._in.path) == os.path.normcase(self._out.path))
+
+    def read(self) -> Optional[str]:
+        return self._in.read()
+
+    def write(self, text: str) -> None:
+        self._out.write(text)
+
+    def token(self) -> Optional[object]:
+        return self._in.token()
+
+
+def parse(address: str) -> tuple[str, str]:
+    """-> (kind, the rest). Raises ValueError if that can't be right."""
+    kind, _, rest = address.partition(":")
+    if kind not in ("file", "cmd"):
+        raise ValueError(f"{address!r} must start with file: or cmd:")
+    if not rest.strip():
+        raise ValueError(f"nothing after {kind}:")
+    if kind == "cmd":
+        _split(rest)
+    return kind, rest
+
+
+def _split(line: str) -> str | list[str]:
+    """The arguments of a command. On Windows, each program does that itself."""
+    if sys.platform == "win32":
+        return line
+    try:
+        return shlex.split(line)
+    except ValueError as e:
+        raise ValueError(f"{line!r}: {e}") from None
+
+
+def _text(data: bytes) -> Optional[str]:
+    """The text that a slot holds, or None if it holds nothing: see `Command.read`."""
+    if len(data) > MAX_TEXT:
+        return ""  # no frame of ours, so don't bother
+    return data.decode("utf-8", "replace").rstrip("\r\n") or None

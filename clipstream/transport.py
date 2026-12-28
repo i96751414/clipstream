@@ -1,14 +1,19 @@
 """What the protocol engine needs from its medium: the :class:`Transport` port.
 
-A transport is a single shared text slot, such as a clipboard, with three operations:
+A transport is a shared text slot, such as a clipboard, or one for each direction, with
+three operations:
 
 * ``read()``  -> current text; ``""`` if there certainly is none, as when someone
   copied an image, so that a frame it replaced is known to be lost; ``None`` if the
   slot can't be read right now, so look again
 * ``write(text)``
-* ``token()`` -> a cheap monotonically-changing value when the content may
-  have changed, or ``None`` if the platform can't offer one (then the engine
-  falls back to comparing the text it reads).
+* ``token()`` -> a cheap value that is another one when the content may have
+  changed, or ``None`` if the platform can't offer one (then the engine
+  falls back to comparing the text it reads). It is only compared for equality.
+
+``same_slot`` says that ``write()`` replaces what ``read()`` returns. If there is a slot
+for each direction, or that isn't known, set it to False: or a frame of the peer that
+arrives as we write could pass for our own, and be missed until it is sent again.
 
 A clipboard is shared with every other program, so "busy" is normal: transports
 raise :class:`TransportBusy` for failures worth retrying and a plain
@@ -35,13 +40,15 @@ ClipboardBusy = TransportBusy
 
 
 class Transport:
+    same_slot = True
+
     def read(self) -> Optional[str]:
         raise NotImplementedError
 
     def write(self, text: str) -> None:
         raise NotImplementedError
 
-    def token(self) -> Optional[int]:
+    def token(self) -> Optional[object]:
         return None
 
 

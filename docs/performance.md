@@ -35,6 +35,8 @@ They were measured by `python benchmarks/run.py --scale 4`, with `--mtu 1024` an
 other rows and columns, on 8 MiB of random data and 16 MiB of source code. Smaller transfers are
 somewhat slower. Connecting and closing are not included; they add about 2 s to each transfer.
 
+For files and commands instead of a clipboard, see [there](via.md#speed).
+
 ## Several connections
 
 With [`forward`](forward.md), all connections share this speed, and take turns. As the clipboard carries

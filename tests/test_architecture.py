@@ -23,6 +23,7 @@ ALLOWED = {
     "stream": {"buffers", "frame", "link", "protocol", "secure", "segment", "timer",
                "transport"},
     "clipboard": {"transport"},
+    "via": {"frame", "transport"},
     "transfer": {"stream"},
     "pipe": {"stream"},
     "mux": {"stream"},
@@ -31,8 +32,8 @@ ALLOWED = {
     "console": set(),
     "bootstrap": set(),
     "cli": {"bootstrap", "clipboard", "console", "forward", "pipe", "stream",
-            "transfer", "transport"},
-    "__init__": {"clipboard", "mux", "stream", "transport"},
+            "transfer", "transport", "via"},
+    "__init__": {"clipboard", "mux", "stream", "transport", "via"},
     "__main__": {"cli"},
 }
 

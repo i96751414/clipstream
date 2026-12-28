@@ -16,7 +16,17 @@ read and written, with the time.
 **`... its frames can't be decoded: different password or version?`**: there is a peer, but it uses
 another password, or a version of clipstream with another protocol.
 
-**`no clipboard helper found`**: on Linux, install `wl-clipboard`, `xclip` or `xsel`.
+**`no clipboard helper found`**: on Linux, install `wl-clipboard`, `xclip` or `xsel`. Or do [without
+a clipboard](via.md).
+
+**With [`--via`](via.md)**: both sides must use the same file or key. With one for each direction, what is `--via-in` on
+one side is `--via-out` on the other. For a container, share the folder, not only the file.
+
+**`can't read ...` or `can't write ...`**: the two sides are probably [different
+users](via.md#if-the-two-sides-are-different-users).
+
+**`... holds something else, which would be lost`**: the file isn't one of clipstream's. If you don't need it,
+delete it.
 
 ## The commands don't fit together
 

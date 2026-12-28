@@ -971,6 +971,18 @@ def test_link_knows_since_when_there_is_something_copied():
         assert link.copied_at is None
 
 
+def test_transport_that_only_has_the_methods():
+    class Plain:
+        def __init__(self):
+            slot = Slot(SharedSlot())
+            self.read, self.write, self.token = slot.read, slot.write, slot.token
+
+    link = FrameLink(Plain(), ROLE_ACTIVE, None, 15)
+    assert link.write(Frame(flags=F_ACK, session=7, tx=1))
+    link.transport.read = None                  # so it doesn't read its own frame
+    assert link.read() is None
+
+
 def test_clobbered_frame_is_not_rewritten_twice():
     slot = Slot(SharedSlot())
     slot.slot.write("a human pressed ctrl+c")

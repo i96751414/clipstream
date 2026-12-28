@@ -649,6 +649,11 @@ def test_forward_warns_if_anyone_can_connect_to_everything():
         p = b.cli("forward", *opt, connect=0.2)
         out, _ = p.communicate(timeout=10)
         assert (warning in out) == warns, (opt, out)
+        assert ("any program that can use the shared clipboard can" in out) == warns, out
+    for via in (["--via", "file:" + b.path("slot")],
+                ["--via-in", "file:" + b.path("a"), "--via-out", "file:" + b.path("b")]):
+        out, _ = b.cli("forward", "--allow-all", *via, connect=0.2).communicate(timeout=10)
+        assert "any program that can use what you share can" in out, out
 
 
 def test_unsafe_entries_reported():
