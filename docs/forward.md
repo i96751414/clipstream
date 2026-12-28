@@ -98,6 +98,9 @@ connection may go unnoticed until a program sends something; use `--keep-copy 0`
 Copying the same thing again doesn't start the time again. On Windows and macOS, an empty clipboard counts as something
 copied. On Linux, the first request after you have copied something large can take about half a second longer.
 
+This is only about what is written to the clipboard. To also look at it less often while nothing happens, use
+[`--max-poll`](performance.md#adaptive-polling).
+
 ## What to expect
 
 - **Speed.** All connections share the [speed of the clipboard](performance.md). A small request takes at least

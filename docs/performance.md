@@ -37,6 +37,21 @@ somewhat slower. Connecting and closing are not included; they add about 2 s to 
 
 For files and commands instead of a clipboard, see [there](via.md#speed).
 
+## Adaptive polling
+
+Without a change counter, as on Linux and with [commands](via.md#commands), each look at the clipboard starts a process,
+about 30 times a second, also if nothing happens for hours. With `--max-poll 1`, clipstream does that less and less often
+while nothing is sent or received: after 2 s it starts to wait longer, and after 20 s it looks once a second.
+
+- As soon as there is something to send or something arrives, it looks as often as before. So only the first thing that
+  the other side sends after a while is noticed later, by up to the time you give, and so is an answer that takes long.
+- The delay comes from the side that has the option. What that side sends isn't delayed.
+- The other side may send that first frame two or three times until it is noticed.
+- It isn't the same as [`--keep-copy`](forward.md#copying-and-pasting-meanwhile), which leaves alone what you copy.
+
+It helps most for a `forward` that is idle for long. For a transfer it makes no difference. On Windows and macOS, and for
+files, a look costs almost nothing, so there is little to gain.
+
 ## Several connections
 
 With [`forward`](forward.md), all connections share this speed, and take turns. As the clipboard carries

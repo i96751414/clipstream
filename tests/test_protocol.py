@@ -1,11 +1,12 @@
 """Failure modes of the clipboard wire: loss, delay, leftovers, dead peers."""
 import threading
 import time
+from unittest import mock
 
 from _util import (FAST, LOSSY, Slot, connect, copy, main, one_way, pair, raises, rand_bytes,
                    synced_pair, wait_for)
 
-from clipstream import protocol
+from clipstream import pacing, protocol
 from clipstream.buffers import SendQueue
 from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, F_ZLIB, Frame)
 from clipstream.protocol import State
@@ -447,6 +448,76 @@ def test_what_we_send_does_not_wait_for_the_next_look_at_a_large_copy():
     assert time.monotonic() - t0 < 0.4                # it has looked again, and written
     assert b.recv(timeout=2) == b"x"
     a.abort(); b.abort()
+
+
+def _reads(transport, seconds):
+    """-> how often it is read in that time"""
+    n, real = 0, transport.read
+
+    def read():
+        nonlocal n
+        n += 1
+        return real()
+    transport.read = read
+    time.sleep(seconds)
+    transport.read = real
+    return n
+
+
+def test_adaptive_poll():
+    """Looks less often when nothing happens, which must not slow down anything else."""
+    slot = SharedSlot()
+    ta, tb = Slot(slot, tokens=False), Slot(slot, tokens=False)
+    opts = {**FAST, "poll": 0.01}
+    a = Connection(ta, active=True, **opts)
+    b = Connection(tb, active=False, max_poll=0.3, **opts)      # only one side does it
+    data = rand_bytes(3_000_000)
+
+    def exchange():
+        a.send(data)
+        assert b.recv_exact(len(data), 20) == data
+        t0 = time.monotonic()
+        for _ in range(20):
+            a.send(b"q")
+            assert b.recv(timeout=5) == b"q"
+            b.send(b"r")
+            assert a.recv(timeout=5) == b"r"
+        return time.monotonic() - t0
+
+    # Sooner than usual. The other tests don't mind, as they don't use it.
+    with mock.patch.multiple(pacing, CALM=0.3, CALM_SHARE=4):
+        b.start()
+        time.sleep(1.3)
+        assert _reads(tb, 1) < 10               # also while it waits for someone to connect
+        a.connect(5); b.connect(5)
+        assert exchange() < 2
+        time.sleep(1.3)
+        assert _reads(tb, 1) < 10 and _reads(ta, 0.5) > 20
+        writes, t0 = tb.writes, time.monotonic()
+        b.send(b"at once")
+        wait_for(lambda: tb.writes > writes)
+        assert time.monotonic() - t0 < 0.15     # what we send doesn't wait
+        assert a.recv(timeout=5) == b"at once"
+        time.sleep(1.3)
+        t0 = time.monotonic()
+        a.send(b"?")
+        assert b.recv(timeout=5) == b"?"
+        assert time.monotonic() - t0 < 0.45     # what we get may, but only once:
+        assert exchange() < 2
+        a.close(); b.close(); a.shutdown(); b.shutdown()
+
+
+def test_adaptive_poll_is_not_the_default():
+    slot = Slot(SharedSlot())
+    a = Connection(slot, active=True, poll=0.02)
+    a._protocol._busy_at = a._pause() - 1e6     # the last time was long ago
+    a._protocol.state, a._protocol._owe_now = State.ESTABLISHED, False
+    assert a._pause() == 0.02
+    a.send(b"x")
+    assert not a._wake.is_set()                 # more may follow, to go in the same frame
+    Connection(slot, active=True, max_poll=2)
+    for wrong in (0, -1, 2.1, float("nan")):
+        raises(ValueError, Connection, slot, active=True, max_poll=wrong)
 
 
 def test_idle_connection_with_a_clipboard_each():

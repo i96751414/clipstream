@@ -76,6 +76,14 @@ def test_limits_of_numbers():
         assert "must be positive" in refuses("recv", "--idle-timeout", wrong)
 
 
+def test_looking_less_often_is_an_option():
+    assert connection("recv")["max_poll"] is None
+    assert connection("forward", "--max-poll", "2")["max_poll"] == 2
+    assert "must be at most 2\n" in refuses("recv", "--max-poll", "2.1")
+    for wrong in ("0", "-1", "nan"):
+        assert "must be positive" in refuses("recv", "--max-poll", wrong)
+
+
 def test_wrong_arguments_are_explained():
     assert "'x' is not a port" in refuses("forward", "-D", "x")
     assert "nowhere" in refuses("forward", "-L", "80:nowhere")

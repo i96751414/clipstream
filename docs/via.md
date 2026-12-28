@@ -79,8 +79,11 @@ clipstream recv --via-in "cmd:redis-cli get slot" --via-out "cmd:redis-cli -x se
 - A command that writes should replace the text as a whole. If the other side sees a part of it, that is noticed, but
   costs time.
 
-clipstream runs the first command about 30 times a second (see `--poll`), and gets the whole text each time. If that
-is expensive, let `--via-token` print something short that is different after every write, such as a version or a
+clipstream runs the first command about 30 times a second, and gets the whole text each time. To do that less often while
+nothing happens, use [`--max-poll 1`](performance.md#adaptive-polling); to do it less often all the time, a larger `--poll`,
+which slows down transfers too.
+
+If the text is expensive to get, let `--via-token` print something short that is different after every write, such as a version or a
 counter:
 
 ```bash

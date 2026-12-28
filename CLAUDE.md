@@ -48,7 +48,7 @@ cli ──> transfer, pipe ──> stream ──> frame, secure, transport
 | `buffers` | the two directions: queued, in flight, received |
 | `segment` | cutting and compressing the stream into segments, from a `Source` |
 | `timer` | when to retransmit |
-| `pacing` | when to hold back an ACK, a rewrite or a quick second frame |
+| `pacing` | when to hold back an ACK, a rewrite or a quick second frame, and when to look less often |
 | `link` | reading and writing frames through a `Transport` |
 | `transport` | the port: what the core needs from a clipboard, and its errors |
 | `clipboard` | platform back ends behind `Backend`, and the real `Transport` |

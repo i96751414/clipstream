@@ -102,6 +102,7 @@ class Protocol:
                                          # been silent since
         self._probed_at: Optional[float] = None  # when we first asked it after that
         self._closed_at: Optional[float] = None
+        self._busy_at: Optional[float] = None  # when there last was something to do
         self._repeat_gap = 0.0           # longest wait for a repeated frame since
         self._fin_after_eof = False      # every frame with our FIN acks theirs
 
@@ -139,6 +140,7 @@ class Protocol:
 
     def data_queued(self, now: float) -> None:
         """The app has something, or more, to send."""
+        self._busy_at = now
         self.send.data_added(now)
         if not self.send.filling:  # else the app only makes up for what is being taken
             self._ack_delay.data_queued(now)
@@ -186,6 +188,18 @@ class Protocol:
                 and self.state == State.ESTABLISHED
                 and s.current is None and not s.has_unsent
                 and not (s.closing or self.recv.eof))  # else one side waits for the end
+
+    def quiet(self, now: float) -> float:
+        """For how many seconds nothing has happened that a program would wait for, so that
+        the peer's next frame may be noticed a little later. 0 while we expect an answer."""
+        s = self.send
+        if (self._busy_at is None or self.state not in (State.LISTEN, State.ESTABLISHED)
+                or s.current is not None or s.has_unsent or s.closing or self.recv.eof
+                or self._refusal is not None):
+            self._busy_at = now
+        # Checking whether the peer is still there is no reason to go on looking often.
+        waiting = self._owe_now or self._owe_later or self._ping_due(now)
+        return 0.0 if waiting else now - self._busy_at
 
     def _silence(self, now: float) -> float:
         """How long the peer has been silent although it should have said something."""
@@ -331,6 +345,7 @@ class Protocol:
                 self.timer.frame_answered(f.echo, now)
 
         if f.flags & (F_DATA | F_FIN):
+            self._busy_at = now
             if f.seq == self.recv.next_seq and f.flags & F_DATA and self.recv.refuses_data:
                 self._owe_now = True  # say again that we are full, but not that we have it
             elif f.seq == self.recv.next_seq:

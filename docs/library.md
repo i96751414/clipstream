@@ -30,7 +30,7 @@ it aborts the connection instead, so the peer can't take a partial stream for a 
 Without `with`, call `close()` and then `shutdown()`, or `abort()` on failure.
 
 `Connection(..., password=b"...")` encrypts. The other arguments, such as `mtu` (here in bytes),
-`poll` and `idle_timeout`, are described in the docstring in [`stream.py`](../clipstream/stream.py).
+`poll`, `max_poll` and `idle_timeout`, are described in the docstring in [`stream.py`](../clipstream/stream.py).
 
 So that nobody connects two programs that don't fit, give each a name: with `service="backup"` and
 `expects="restore"` on one side, and the reverse on the other. A peer with another name is refused and told why.
