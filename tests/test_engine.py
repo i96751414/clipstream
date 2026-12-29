@@ -21,7 +21,7 @@ from clipstream.secure import Cipher
 from clipstream.segment import MAX_MTU, unpack
 from clipstream.stream import Connection
 from clipstream.timer import RetransmitTimer
-from clipstream.transport import Holds, SharedSlot
+from clipstream.transport import Holds, InMemoryTransport, SharedSlot
 
 
 def _protocol(active, timeout, **kw):
@@ -1052,6 +1052,13 @@ def test_link_knows_since_when_there_is_something_copied():
         assert link.write(Frame(flags=F_ACK, session=7, tx=1)) and link.copied_at is None
         link.read()
         assert link.copied_at is None
+
+
+def test_transport_in_memory():
+    t = InMemoryTransport(SharedSlot())
+    assert t.read() is None and t.read(2) is None
+    t.write(b"abc")
+    assert [t.read(n) for n in (None, 0, 2, 3, 4)] == [b"abc", b"", b"ab", b"abc", b"abc"]
 
 
 def test_transport_that_only_has_the_methods():

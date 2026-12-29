@@ -302,14 +302,18 @@ def test_file_that_stays_in_use_is_not_waited_for_long():
             nonlocal now
             now += seconds
 
-        clock = mock.Mock(monotonic=lambda: now, sleep=sleep)
+        def monotonic():
+            sleep(1e-6)                         # or it would never end without a sleep
+            return now
+
+        clock = mock.Mock(monotonic=monotonic, sleep=sleep)
         with mock.patch.object(via.sys, "platform", platform), \
                 mock.patch.object(via, "time", clock), \
                 mock.patch.object(os, "replace", side_effect=refused) as tried, \
                 mock.patch.object(t._out, "_overwrite", side_effect=refused):
             assert "in use" in str(raises(TransportBusy, t.write, FRAME))
         assert now - start < 0.2, (platform, error)
-        assert tried.call_count > 20 if patient else tried.call_count == 1, (platform, error)
+        assert 20 < tried.call_count < 200 if patient else tried.call_count == 1, (platform, error)
 
 
 def test_named_pipe_does_not_block_us():
