@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator
 from typing import Any, Optional
 
 from . import command
-from .transport import Transport, TransportBusy, TransportError
+from .transport import Holds, Transport, TransportBusy, TransportError
 
 HELPER_TIMEOUT = 5.0  # seconds before a stuck clipboard helper is killed
 FAST_POLL = 0.005     # with a change counter: while nothing changes, looking is cheap
@@ -30,7 +30,9 @@ class Backend:
     poll = 0.03  # seconds between looks at the clipboard, unless told otherwise
 
     def read(self, n: Optional[int] = None) -> Optional[str]:
-        """All of the text, or at most its first ``n`` characters: see `Transport`."""
+        """All of the text, or at most its first ``n`` characters, always from the beginning.
+        If not all are ASCII, they may be fewer, and the last one may be cut and come as
+        U+FFFD. ``""`` and None are as in `Transport`."""
         raise NotImplementedError
 
     def write(self, text: str) -> None:
@@ -335,16 +337,21 @@ def get_backend() -> Backend:
 
 
 class ClipboardTransport(Transport):
+    """The text of a `Backend` as bytes, in UTF-8."""
+
+    holds = Holds.ASCII
     reads_part = True
 
     def __init__(self, backend: Optional[Backend] = None) -> None:
         self.backend = backend or get_backend()
 
-    def read(self, n: Optional[int] = None) -> Optional[str]:
-        return self.backend.read(n)
+    def read(self, n: Optional[int] = None) -> Optional[bytes]:
+        text = self.backend.read(n)
+        # Windows may have half a character, which can't be encoded.
+        return None if text is None else text.encode("utf-8", "replace")[:n]
 
-    def write(self, text: str) -> None:
-        self.backend.write(text)
+    def write(self, data: bytes) -> None:
+        self.backend.write(data.decode("utf-8"))
 
     def token(self) -> Optional[int]:
         return self.backend.token()

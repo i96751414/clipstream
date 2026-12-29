@@ -7,7 +7,6 @@ To look for more, give a number of inputs for each test, which are then new ones
     .venv/bin/python tests/generated.py 10000
 
 Not one of the test_*.py, as those need nothing but Python."""
-import base64
 import contextlib
 import json
 import os
@@ -24,7 +23,7 @@ from hypothesis import HealthCheck, assume, given, settings, strategies as st
 from test_engine import _add, _connected, _protocol, _segment
 from test_transfer import END, _Script
 
-from clipstream import frame, mux, segment, socks, transfer
+from clipstream import encoding, frame, mux, segment, socks, transfer
 from clipstream.forward import AllowList, Target
 from clipstream.frame import (
     F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame, pack_options, unpack_options,
@@ -85,21 +84,23 @@ PLACE, OTHERS = st.integers(0, 1 << 20), st.binary(min_size=1, max_size=4).filte
 
 @given(FRAMES, PLACE, OTHERS)
 def test_damaged_bytes_are_noticed(f, at, by):
-    blob = base64.b64decode(f.pack()[len(frame.TAG):])
+    blob = encoding.unwrap(f.pack())
     assume(damaged(blob, at, by) != blob)
-    text = frame.TAG + base64.b64encode(damaged(blob, at, by)).decode()
-    assert Frame.unpack(text) is None
+    assert Frame.unpack(encoding.wrap(damaged(blob, at, by))) is None
     sealed = CIPHER.encrypt(blob)
     assert CIPHER.decrypt(sealed) == blob
     assume(damaged(sealed, at, by) != sealed)
     assert CIPHER.decrypt(damaged(sealed, at, by)) is None
 
 
-@given(FRAMES, CIPHERS, PLACE, st.integers(0, 3), st.text(max_size=3))
-def test_damaged_frame_is_never_taken_for_another(f, cipher, at, lost, new):
-    text = f.pack(cipher)
-    at %= len(text) + 1
-    got = Frame.unpack(text[:at] + new + text[at + lost:], cipher)
+ENCODINGS = st.sampled_from(encoding.KNOWN)
+
+
+@given(FRAMES, CIPHERS, ENCODINGS, PLACE, st.integers(0, 3), st.binary(max_size=3))
+def test_damaged_frame_is_never_taken_for_another(f, cipher, form, at, lost, new):
+    held = f.pack(cipher, form)
+    at %= len(held) + 1
+    got = Frame.unpack(held[:at] + new + held[at + lost:], cipher)
     assert got is None or _fields(got) == _fields(f)
 
 
@@ -110,10 +111,20 @@ def test_frame_needs_the_password(f):
     assert Frame.unpack(f.pack(), CIPHER) is None
 
 
-@given(st.text(), CIPHERS)
-def test_any_text_may_be_on_the_clipboard(text, cipher):
-    assert Frame.unpack(text, cipher) is None and Frame.unpack(frame.TAG + text, cipher) is None
-    frame.looks_like_frame(text)
+@given(st.binary(max_size=300), ENCODINGS, PLACE)
+def test_packet_arrives_in_any_form_whatever_a_tool_adds(packet, form, n):
+    held = encoding.wrap(packet, form)
+    for added in (b"", b"\n", b"\r\n"):
+        assert encoding.unwrap(held + added) == packet
+    assert encoding.unwrap(held[:n % len(held)]) is None
+
+
+@given(st.binary() | st.text().map(str.encode), CIPHERS)
+def test_anything_may_be_in_the_slot(junk, cipher):
+    for tag in (b"", encoding.TAG, *(e.tag for e in encoding.KNOWN), encoding.wrap(junk)[:10]):
+        held = tag + junk
+        assert Frame.unpack(held, cipher) is None
+        assert encoding.looks_like_frame(held) or not tag
 
 
 @given(st.dictionaries(BYTE, st.binary(max_size=50)), PLACE, st.binary(max_size=50))

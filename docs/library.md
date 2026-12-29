@@ -91,7 +91,7 @@ at level `DEBUG`.
 
 ## Without a clipboard
 
-A `Transport` is anything that holds one text at a time. `InMemoryTransport` is one for tests:
+A `Transport` is anything that holds one value at a time. `InMemoryTransport` is one for tests:
 
 ```python
 import threading
@@ -125,11 +125,33 @@ with Connection(slot, active=True, poll=slot.poll) as conn:
 slot.close()                               # with commands: if one hangs, don't leave it behind
 ```
 
-For your own, subclass `Transport` and implement `read()`, `write(text)` and, if there is a cheap way
+For your own, subclass `Transport` and implement `read()`, `write(data)` and, if there is a cheap way
 to tell that the content has changed, `token()`. If it reads one place and writes another, set `same_slot = False`.
-`read()` returns the whole text. If yours can also do `read(n)`, which returns at most its first `n` characters and
-always starts at the beginning, set `reads_part = True`: then a huge text that someone has copied isn't loaded
+`read()` returns all that was written. If yours can also do `read(n)`, which returns at most the first `n` bytes and
+always starts at the beginning, set `reads_part = True`: then something huge that someone has copied isn't loaded
 as a whole.
+
+Both work with `bytes`, stored and returned as they are. They can have any value, unless you say that yours only holds
+ASCII text:
+
+```python
+from clipstream import Holds, Transport
+
+class TextTransport(Transport):
+    holds = Holds.ASCII
+
+    def read(self):
+        text = my_store.get()       # None if it can't be read now, "" if it surely holds nothing
+        return None if text is None else text.encode("utf-8", "replace")
+
+    def write(self, data):
+        my_store.set(data.decode())
+```
+
+One that wraps another has to pass on its `holds`, `same_slot` and `reads_part`: without `holds`, a clipboard would get
+bytes that aren't text, and the connection fails.
+
+Before version 4, a `Transport` carried `str`. One written for that needs this change.
 
 The docstring of
 [`transport.py`](../clipstream/transport.py) says what each has to return, and which errors to raise.

@@ -9,18 +9,19 @@ from unittest import mock
 from _util import FAST, Slot, main
 
 from clipstream.buffers import ReceiveBuffer, SendBuffer, SendQueue
+from clipstream.encoding import FOR, KNOWN, unwrap, wrap
 from clipstream.frame import (
     F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, F_ZLIB, Frame, OPT_SERVICE,
     OPT_YIELD, ROLE_ACTIVE, pack_options,
 )
-from clipstream.link import FrameLink, MAX_TEXT
+from clipstream.link import FrameLink, MAX_FRAME
 from clipstream.pacing import adaptive_poll
 from clipstream.protocol import Due, Protocol, State
 from clipstream.secure import Cipher
 from clipstream.segment import MAX_MTU, unpack
 from clipstream.stream import Connection
 from clipstream.timer import RetransmitTimer
-from clipstream.transport import SharedSlot
+from clipstream.transport import Holds, SharedSlot
 
 
 def _protocol(active, timeout, **kw):
@@ -1032,19 +1033,19 @@ def test_link_knows_since_when_there_is_something_copied():
         link = FrameLink(Slot(slot, tokens=tokens), ROLE_ACTIVE, None, 15)
         theirs = Frame(flags=F_ACK, src=1, session=7, tx=1).pack()
         was = None
-        for text, copied, new in (
-                (None, False, False), ("copied", True, True), ("copied", True, False),
-                ("again", True, True), (theirs, False, False), ("again", True, True),
-                ("", True, True),                          # e.g. an image
-                ("CS3:garbage", False, False), ("copied", True, True)):
-            if text is not None:
-                slot.write(text)
+        for held, copied, new in (
+                (None, False, False), (b"copied", True, True), (b"copied", True, False),
+                (b"again", True, True), (theirs, False, False), (b"again", True, True),
+                (b"", True, True),                         # e.g. an image
+                (b"CS4:garbage", False, False), (b"copied", True, True)):
+            if held is not None:
+                slot.write(held)
             time.sleep(0.001)
             now = time.monotonic()
             link.read()
-            assert (link.copied_at is not None) == copied, (text, tokens)
+            assert (link.copied_at is not None) == copied, (held, tokens)
             if copied:
-                assert link.copied_at >= now if new else link.copied_at == was, (text, tokens)
+                assert link.copied_at >= now if new else link.copied_at == was, (held, tokens)
             was = link.copied_at
             link.read()
             assert link.copied_at == was
@@ -1067,6 +1068,18 @@ def test_transport_that_only_has_the_methods():
     assert link.read() is None
 
 
+def test_link_writes_what_the_slot_can_hold_and_reads_anything():
+    for holds in Holds:
+        slot = Slot(SharedSlot())
+        slot.holds = holds
+        link = FrameLink(slot, ROLE_ACTIVE, None, 15)
+        for tx, encoding in enumerate(KNOWN, 2):
+            assert link.write(Frame(flags=F_ACK, session=7, tx=1))
+            assert slot.read().startswith(FOR[holds].tag)
+            slot.write(Frame(flags=F_ACK, src=1, session=7, tx=tx).pack(encoding=encoding))
+            assert link.read().tx == tx
+
+
 def test_link_reads_no_more_than_the_longest_frame():
     class Parts(Slot):
         reads_part = True
@@ -1076,27 +1089,28 @@ def test_link_reads_no_more_than_the_longest_frame():
             return super().read()[:n]
 
     longest = Frame(flags=F_DATA, src=1, session=7, tx=1, payload=bytes(3000)).pack()
-    with mock.patch("clipstream.link.MAX_TEXT", len(longest)):
+    with mock.patch("clipstream.link.MAX_FRAME", len(longest)):
         for tokens in (True, False):
             slot, asked = SharedSlot(), []
             link = FrameLink(Parts(slot, tokens=tokens), ROLE_ACTIVE, None, 15)
-            for text in ("x" * 9000, longest + "x"):
+            for foreign in (b"x" * 9000, longest + b"x"):
                 slot.write(longest)
                 assert link.read().tx == 1 and not link.take_clobbered()
-                slot.write(text)
+                slot.write(foreign)
                 assert link.read() is None and link.take_clobbered()
                 assert link.copied_at is not None and link.undecodable == 0
             assert asked == [len(longest) + 1] * 4
 
 
 def test_link_has_room_for_all_frames():
-    room = len(Frame(flags=F_DATA).pack(Cipher(b"x")))
-    assert room + (MAX_MTU + 2) * 4 // 3 + 4 <= MAX_TEXT
+    packet = len(unwrap(Frame(flags=F_DATA).pack(Cipher(b"x")))) + MAX_MTU
+    for encoding in KNOWN:
+        assert len(wrap(bytes(packet), encoding)) <= MAX_FRAME
 
 
 def test_clobbered_frame_is_not_rewritten_twice():
     slot = Slot(SharedSlot())
-    slot.slot.write("a human pressed ctrl+c")
+    slot.slot.write(b"a human pressed ctrl+c")
     c = Connection(slot, active=True, **{**FAST, "rtx_base": 60, "rtx_cap": 60})
     c._step()
     assert slot.writes == 1  # the SYN, which was due anyway

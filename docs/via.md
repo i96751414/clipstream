@@ -1,6 +1,6 @@
 # Without a clipboard
 
-clipstream can run over anything that holds one text which both sides can read and replace: a file in a
+clipstream can run over anything that holds one value which both sides can read and replace: a file in a
 shared folder, or whatever two commands can get and set, such as a key in Redis. All of `send`, `recv`, `pipe` and
 `forward` can do that, and no clipboard is needed or touched.
 
@@ -26,6 +26,10 @@ If there is a stream already, as with SSH, `kubectl exec` or `adb`, use that ins
 
 `--via-in` and `--via-out` need each other, and can be of different kinds. The other side has to use the same place, but
 may reach it in another way: one by a file, say, and the other by a command.
+
+A file gets the bytes as they are. A command gets them as text (base64), a third larger, as many commands and databases
+change or refuse other bytes. Each side understands both. So a command that reads what the other side writes to a
+**file** has to print all bytes unchanged, as `cat` does. If yours can't, let the other side write with a command too.
 
 ## A file
 
@@ -77,7 +81,7 @@ clipstream recv --via-in "cmd:redis-cli get slot" --via-out "cmd:redis-cli -x se
 - They run without a shell. If you need one, for pipes or variables, start it: `"cmd:sh -c 'a | b'"`. On Windows the
   command gets the line as it is.
 - If there is no value yet, the first should print nothing, and succeed.
-- A line end after the text is ignored. Any other change to it makes the frame invalid.
+- A line end after the content is ignored. Any other change to it makes the frame invalid.
 - They have no terminal, so they can't ask for a password.
 - If a command fails or takes longer than 5 s, clipstream tries again. After 15 s it gives up, with what the command said.
 - One that takes too long is killed, with what it has started. On Windows only the command itself is. So if one hangs when
@@ -102,18 +106,18 @@ clipstream looks at the text every 2 s in any case.
 
 ## What it needs
 
-- Room for about 230 characters, or 270 with a password. That works, but [large frames](performance.md#choosing---mtu)
+- Room for about 230 characters, or 280 with a password. That works, but [large frames](performance.md#choosing---mtu)
   are what makes it fast.
 - An answer within seconds.
 - It may lose or replace values, as a clipboard does.
 
 ## Speed
 
-On one Linux machine, for incompressible data:
+On one Linux machine, for incompressible data and without a password:
 
 | | `--mtu 256` (default) | `--mtu 4096` |
 |---|---:|---:|
-| a file | ~35 MiB/s | ~130 MiB/s |
+| a file | ~35 MiB/s | ~300 MiB/s |
 | commands that take no longer than starting them | ~5 MiB/s | ~50 MiB/s |
 | ... that take 50 ms more | ~1.2 MiB/s | ~16 MiB/s |
 | ... that take 500 ms more | ~0.14 MiB/s | ~2.2 MiB/s |

@@ -11,6 +11,7 @@ from _util import main, raises
 
 import clipstream
 from clipstream import clipboard as cb, command
+from clipstream.encoding import FOR, wrap
 
 
 class _Fake(cb._CommandBackend):
@@ -240,8 +241,8 @@ def test_windows_backend_logic():
     w = _FakeWin()
     b = cb.WindowsBackend.__new__(cb.WindowsBackend)
     b.ctypes, b.u32, b.k32 = ctypes, w, w
-    b.write("CS3:abc=")
-    assert b.read() == "CS3:abc="
+    b.write("CS4:B:abc=")
+    assert b.read() == "CS4:B:abc="
     for flag in ("busy", "reject"):
         setattr(w, flag, True)
         before = len(w.mem)
@@ -278,12 +279,40 @@ def test_part_of_a_text_on_windows():
     assert b.read(1) == "a" and b.read(5) == b.read() == "ab"
 
 
-def test_transport_passes_on_how_much():
-    class Fake(cb.Backend):
-        def read(self, n=None):
-            return f"read {n}"
-    t = cb.ClipboardTransport(Fake())
-    assert t.reads_part and (t.read(), t.read(7)) == ("read None", "read 7")
+class _Holding(cb.Backend):
+    text, asked = None, None
+
+    def read(self, n=None):
+        self.asked = n
+        return self.text and self.text[:n]
+
+    def write(self, text):
+        self.text = text
+
+
+def test_transport_stores_text():
+    b = _Holding()
+    t = cb.ClipboardTransport(b)
+    assert t.reads_part and t.read() is None
+    held = wrap(bytes(range(256)), FOR[t.holds])
+    t.write(held)
+    assert b.text == held.decode()
+    assert t.read() == held and b.asked is None
+    for n in (1, 7, 100, len(held), len(held) + 1):
+        assert t.read(n) == held[:n] and b.asked == n
+    t.write("\N{EURO SIGN}".encode())            # not only ASCII, if it ever has to be
+    assert b.text == "\N{EURO SIGN}" and t.read() == b"\xe2\x82\xac" and t.read(2) == b"\xe2\x82"
+
+
+def test_transport_passes_on_what_someone_copied():
+    b = _Holding()
+    t = cb.ClipboardTransport(b)
+    for text, data in (("", b""), ("copied \N{EURO SIGN}", b"copied \xe2\x82\xac"),
+                       ("half \ud83d", b"half ?"), ("CS4:B:!", b"CS4:B:!")):
+        b.text = text
+        assert t.read() == t.read(100) == data
+    b.text = "x" * 1000
+    assert t.read(100) == b"x" * 100
 
 
 def test_old_error_names():

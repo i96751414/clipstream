@@ -3,8 +3,11 @@
 An address is ``KIND:...``. The kinds are
 
 * ``file:PATH``: a file that is replaced as a whole by each write
-* ``cmd:COMMAND``: to read, a command that prints the text; to write, one that gets it on
+* ``cmd:COMMAND``: to read, a command that prints the content; to write, one that gets it on
   standard input. It runs without a shell.
+
+A file holds any bytes. Of a command we only expect that it can handle ASCII text, as many
+can't handle anything else, or only on some systems.
 
 Reading and writing can use different addresses, also of different kinds. What we read was
 written by someone else, so `FrameLink` limits its size. The commands are only ever our own.
@@ -27,8 +30,8 @@ import time
 from typing import IO, Optional
 
 from . import command
-from .frame import looks_like_frame
-from .transport import Transport, TransportBusy, TransportError
+from .encoding import looks_like_frame
+from .transport import Holds, Transport, TransportBusy, TransportError
 
 COMMAND_TIMEOUT = 5.0        # seconds before a command that hangs is killed
 MAX_COMPLAINT = 200          # characters of what a failed command says that we pass on
@@ -45,9 +48,10 @@ NOT_REPLACEABLE = {errno.EACCES, errno.EPERM, errno.EBUSY, errno.EROFS, errno.EN
 
 class FileSlot:
     """Reads and writes ``path``, which the peer may do as another user. A file that doesn't
-    exist, or is empty, holds no text yet."""
+    exist, or is empty, holds nothing yet."""
 
     kind = "file"
+    holds = Holds.BYTES
     poll = 0.005   # seconds between looks: while nothing changes, one is almost free
     RECHECK = 0.5  # seconds after which token() changes in any case, as a network drive may
                    # tell us old times and sizes
@@ -72,32 +76,31 @@ class FileSlot:
         """Raise an error if the file holds anything but a frame, as we would replace it."""
         for left in reversed(range(FIRST_READS)):
             try:
-                text = self.read(START)
+                held = self.read(START)
                 break
             except TransportBusy as e:  # on Windows perhaps only for a moment
                 if not left:
                     raise TransportError(f"{e}. If it holds something else, that would be lost: "
                                          "delete it, or choose another file") from None
                 time.sleep(RETRY)
-        if text is not None and not looks_like_frame(text):
+        if held is not None and not looks_like_frame(held):
             raise TransportError(f"{self.path} holds something else, which would be lost: "
                                  "delete it, or choose another file")
 
-    def read(self, n: Optional[int] = None) -> Optional[str]:
+    def read(self, n: Optional[int] = None) -> Optional[bytes]:
         try:
             fd = self._open(os.O_RDONLY)
             if fd is None:
-                return ""
+                return b""
             with open(fd, "rb") as fh:
                 data = command.read_from(fh, n)
         except FileNotFoundError:
             return None
         except OSError as e:  # on Windows also while the peer replaces it
             raise TransportBusy(f"can't read {self.path}: {e.strerror}") from None
-        return _text(data, n)
+        return _received(data, n)
 
-    def write(self, text: str) -> None:
-        data = text.encode("utf-8")
+    def write(self, data: bytes) -> None:
         try:
             try:
                 self._replace(data)
@@ -181,7 +184,9 @@ class FileSlot:
                 os.fchown(fd, owner, -1)
 
     def _overwrite(self, data: bytes, why: OSError) -> None:
-        """The peer may see a part, but the checksum doesn't let that pass."""
+        """The peer may see a part, but the checksum doesn't let that pass. As soon as it sees all
+        of the frame it may answer, whatever follows it, so our last step has to be to write.
+        And the file has to grow with that, or token() may not tell a part from all of it."""
         try:
             fd = self._open(os.O_WRONLY)
         except OSError:
@@ -191,14 +196,15 @@ class FileSlot:
         with open(fd, "wb") as fh:
             if os.fstat(fd).st_nlink > 1:
                 raise why  # someone may have linked another file of ours there
+            fh.truncate(0)
             fh.write(data)
-            fh.truncate()
 
 
 class Command:
-    """A command of the user that reads the text, writes it, or prints a token for it."""
+    """A command of the user that reads the slot, writes to it, or prints a token for it."""
 
     kind = "cmd"
+    holds = Holds.ASCII
     poll = 0.03
     RECHECK = 2.0  # like that of `FileSlot`, but here a look costs more
 
@@ -219,14 +225,12 @@ class Command:
         if self._token is not None:
             self._token.close()
 
-    def read(self, n: Optional[int] = None) -> Optional[str]:
+    def read(self, n: Optional[int] = None) -> Optional[bytes]:
         # While a command writes to something, that may be empty for a moment. So this must
         # not pass for a frame that got lost, or we would replace the peer's.
-        return _text(self._output(n), n)
+        return _received(self._output(n), n)
 
-    def write(self, text: str) -> None:
-        data = text.encode("utf-8")
-
+    def write(self, data: bytes) -> None:
         def feed(p: subprocess.Popen[bytes]) -> None:
             assert p.stdin is not None
             with contextlib.suppress(OSError), p.stdin as pipe:  # it may end without reading
@@ -303,15 +307,16 @@ class ViaTransport(Transport):
             self._out.check_unused()
         self.name = kind if kind == target_kind else f"{kind}/{target_kind}"
         self.poll = self._in.poll
+        self.holds = self._out.holds
         # Of commands we can't know.
         self.same_slot = (isinstance(self._in, FileSlot) and isinstance(self._out, FileSlot)
                           and os.path.normcase(self._in.path) == os.path.normcase(self._out.path))
 
-    def read(self, n: Optional[int] = None) -> Optional[str]:
+    def read(self, n: Optional[int] = None) -> Optional[bytes]:
         return self._in.read(n)
 
-    def write(self, text: str) -> None:
-        self._out.write(text)
+    def write(self, data: bytes) -> None:
+        self._out.write(data)
 
     def token(self) -> Optional[object]:
         return self._in.token()
@@ -346,8 +351,8 @@ def _split(line: str) -> str | list[str]:
         raise ValueError(f"{line!r}: {e}") from None
 
 
-def _text(data: bytes, n: Optional[int]) -> Optional[str]:
-    """The text that a slot holds, or None if it holds nothing: see `Command.read`. If there
-    may be more than these ``n`` bytes, line ends may be all that we see of it."""
-    text = data.decode("utf-8", "replace")
-    return text.rstrip("\r\n") or None if n is None or len(data) < n else text
+def _received(held: bytes, n: Optional[int]) -> Optional[bytes]:
+    """What `Transport.read` returns for the first ``n`` bytes of a slot, or for all: None if it
+    holds nothing, see `Command.read`. A command may print a line end even then. But if there
+    may be more, line ends may be all that we see of it."""
+    return held if held.strip(b"\r\n") or n is not None and len(held) >= n else None
