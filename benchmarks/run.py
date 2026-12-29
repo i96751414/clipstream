@@ -75,7 +75,7 @@ METRICS = {
 
 # -- what is measured (runs in a child process) ------------------------------
 class SlowSlot:
-    """One peer's view of the shared clipboard: a `Backend`, which holds text."""
+    """One peer's view of the shared clipboard."""
     jitter = 0.0  # see --jitter
 
     def __init__(self, shared, tokens, op):
@@ -103,6 +103,16 @@ class SlowSlot:
 
     def token(self):
         return self.shared["n"] if self.tokens else None
+
+
+def on_clipboard(view):
+    """``view`` as what this version uses for a clipboard."""
+    from clipstream import clipboard
+
+    if hasattr(clipboard, "ClipboardTransport"):  # before back ends were transports
+        return clipboard.ClipboardTransport(view)
+    view.holds, view.reads_part = clipboard.Backend.holds, clipboard.Backend.reads_part
+    return view
 
 
 def make_payload(kind, where, scale):
@@ -136,7 +146,7 @@ def make_pair(tokens, op, mtu):
     ends = SlowSlot(shared, tokens, op), SlowSlot(shared, tokens, op)
     # Same settings as the command line tool. (Older versions always polled every 30 ms.)
     platform = clipboard.WindowsBackend if tokens else clipboard.Backend
-    a, b = (Connection(clipboard.ClipboardTransport(t), active=t is ends[0],
+    a, b = (Connection(on_clipboard(t), active=t is ends[0],
                        poll=getattr(platform, "poll", 0.03), mtu=mtu * 1024) for t in ends)
     return ends, a, b
 
@@ -305,7 +315,6 @@ def measure_via(name, op, mtu, scale):
 
 def measure_frames(mtu):
     """Best time to encode/decode one full frame, to and from the text on a clipboard."""
-    from clipstream.clipboard import ClipboardTransport
     from clipstream.frame import F_DATA, Frame, ROLE_ACTIVE, ROLE_PASSIVE
     from clipstream.link import FrameLink
     from clipstream.secure import Cipher
@@ -321,8 +330,7 @@ def measure_frames(mtu):
     out = {}
     frame = Frame(flags=F_DATA, payload=random.Random(1).randbytes(mtu * 1024))
     for name, cipher in (("plain", None), ("encrypted", Cipher(b"benchmark"))):
-        slot = ClipboardTransport(SlowSlot({"text": None, "n": 0, "lock": threading.Lock()},
-                                           False, 0))
+        slot = on_clipboard(SlowSlot({"text": None, "n": 0, "lock": threading.Lock()}, False, 0))
         out[f"pack/{name}"] = best(
             lambda c=cipher, t=slot: FrameLink(t, ROLE_ACTIVE, c, 1).write(frame))
         out[f"unpack/{name}"] = best(

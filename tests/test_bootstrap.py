@@ -260,8 +260,8 @@ def test_goes_to_the_clipboard_unless_printed():
 
     code, out = run_cli(Clipboard)
     assert code == 0 and "paste" in out
-    assert written == [bootstrap.script()]
-    assert run_cli(Clipboard, "--print") == (0, written[0])
+    assert written == [bootstrap.script().encode()]
+    assert run_cli(Clipboard, "--print") == (0, written[0].decode())
     assert len(written) == 1
 
 

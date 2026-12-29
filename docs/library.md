@@ -1,9 +1,9 @@
 # Library
 
 ```python
-from clipstream import Connection, ClipboardTransport, get_backend
+from clipstream import Connection, get_backend
 
-with Connection(ClipboardTransport(get_backend()), active=True) as conn:
+with Connection(get_backend(), active=True) as conn:
     conn.connect()       # the other side uses active=False
     conn.send(b"hello")  # socket-like, thread-safe, reliable, ordered
     data = conn.recv()   # b"" at the end of the stream
@@ -151,7 +151,8 @@ class TextTransport(Transport):
 One that wraps another has to pass on its `holds`, `same_slot` and `reads_part`: without `holds`, a clipboard would get
 bytes that aren't text, and the connection fails.
 
-Before version 4, a `Transport` carried `str`. One written for that needs this change.
+Before version 4, a `Transport` carried `str`. One written for that needs this change. What `get_backend()` returns now
+is a `Transport` too, so the `ClipboardTransport` around it is gone.
 
 The docstring of
 [`transport.py`](../clipstream/transport.py) says what each has to return, and which errors to raise.

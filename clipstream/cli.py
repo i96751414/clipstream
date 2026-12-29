@@ -18,7 +18,7 @@ from collections.abc import Callable, Sequence
 from typing import Never, TypeVar
 
 from . import bootstrap
-from .clipboard import Backend, ClipboardTransport, FAST_POLL, get_backend
+from .clipboard import Backend, FAST_POLL, get_backend
 from .console import ConsoleHandler
 from .forward import AllowList, Door, Target, forward
 from .pipe import pipe
@@ -79,7 +79,7 @@ def _open_slot(args: argparse.Namespace) -> Backend | ViaTransport:
 def _make_conn(args: argparse.Namespace, backend: Backend | ViaTransport,
                active: bool) -> Connection:
     return Connection(
-        backend if isinstance(backend, ViaTransport) else ClipboardTransport(backend),
+        backend,
         active=active,
         password=_password(args),
         mtu=args.mtu * 1024,
@@ -394,7 +394,7 @@ def _make_copy(args: argparse.Namespace) -> int:
                 sys.stdout = None  # or Python tries again when it exits, and complains
                 raise
         else:
-            text = bootstrap.script()
+            text = bootstrap.script().encode("utf-8")
             _to_clipboard(get_backend(), text)
             log.info("copied %d KB of text; on the other machine, paste it into a new file, "
                      "such as clip.py, and run: python clip.py --help", len(text) // 1000)
@@ -407,7 +407,7 @@ def _make_copy(args: argparse.Namespace) -> int:
     return 0
 
 
-def _to_clipboard(backend: Backend, text: str) -> None:
+def _to_clipboard(backend: Backend, text: bytes) -> None:
     give_up = time.monotonic() + BUSY_TIMEOUT
     while True:
         try:

@@ -37,18 +37,18 @@ class FileBackend(Backend):
         while STALLED and os.path.exists(STALLED):
             time.sleep(0.05)
         try:
-            with open(PATH) as fh:
+            with open(PATH, "rb") as fh:
                 return fh.read(-1 if n is None else n)
         except FileNotFoundError:
             return None
         except PermissionError as e:  # Windows, while the peer replaces it
             raise TransportBusy(str(e)) from None
 
-    def write(self, text):
+    def write(self, data):
         tmp = f"{PATH}.{os.getpid()}"
         try:
-            with open(tmp, "w") as fh:
-                fh.write(text)
+            with open(tmp, "wb") as fh:
+                fh.write(data)
             replace(tmp)
         # Windows, while the peer reads it, or a virus scanner what an earlier try left
         except PermissionError as e:
