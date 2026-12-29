@@ -34,6 +34,7 @@ COMMAND_TIMEOUT = 5.0        # seconds before a command that hangs is killed
 MAX_COMPLAINT = 200          # characters of what a failed command says that we pass on
 FIRST_READS = 20             # tries to see what a file holds that we are going to replace,
 RETRY = 0.05                 # and seconds between them
+PATIENCE = 0.1               # seconds to wait until a file on Windows isn't in use
 START = 1024                 # bytes that show whether it is a frame
 # What we get if only the file is ours to write, not the folder; or if the file is another
 # user's, in a folder like /tmp, where everyone can only replace their own; or if a drive
@@ -139,11 +140,24 @@ class FileSlot:
             with open(fd, "wb") as fh:
                 self._keep_access(fd)
                 fh.write(data)
-            os.replace(new, self.path)
+            self._swap_in(new)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(new)
             raise
+
+    def _swap_in(self, new: str) -> None:
+        """Windows refuses while someone has the old file open, such as the peer to read it. It may
+        do that most of the time, so with one try per look we might not get a turn for so long
+        that it takes us for gone."""
+        end = time.monotonic() + PATIENCE
+        while True:
+            try:
+                return os.replace(new, self.path)
+            except PermissionError:
+                if sys.platform != "win32" or time.monotonic() >= end:
+                    raise
+            time.sleep(0.001)
 
     def _keep_access(self, fd: int) -> None:
         """Not by name: another user may have put a link in its place."""

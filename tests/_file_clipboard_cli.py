@@ -21,6 +21,15 @@ PATH = os.environ["CLIPSTREAM_TEST_CLIP"]
 STALLED = os.environ.get("CLIPSTREAM_TEST_STALLED")  # while this exists, the clipboard hangs
 
 
+def replace(tmp):
+    """With the patience that `WindowsBackend` has if someone else uses the clipboard."""
+    for _ in range(9):
+        with contextlib.suppress(PermissionError):
+            return os.replace(tmp, PATH)
+        time.sleep(0.005)
+    os.replace(tmp, PATH)
+
+
 class FileBackend(Backend):
     name = "file"
 
@@ -40,7 +49,7 @@ class FileBackend(Backend):
         try:
             with open(tmp, "w") as fh:
                 fh.write(text)
-            os.replace(tmp, PATH)
+            replace(tmp)
         # Windows, while the peer reads it, or a virus scanner what an earlier try left
         except PermissionError as e:
             raise TransportBusy(str(e)) from None

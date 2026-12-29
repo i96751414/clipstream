@@ -253,6 +253,58 @@ def test_file_that_is_in_use():
     assert t.read() == FRAME                    # only written in place if it has to be
 
 
+def test_write_gets_its_turn_while_the_file_is_read():
+    """On Windows, a file can't be replaced while someone has it open. If the other side reads it
+    most of the time, a single try would nearly always fail, and it would take us for gone."""
+    path, stop, reading = slot(), threading.Event(), threading.Lock()
+    t = ViaTransport("file:" + path)
+    t.write(FRAME)
+    real = os.replace
+
+    def replace(new, old):
+        if not reading.acquire(blocking=False):
+            raise PermissionError(errno.EACCES, "in use")
+        real(new, old)
+        reading.release()
+
+    def peer():
+        while not stop.is_set():
+            with reading:
+                if WINDOWS:
+                    with contextlib.suppress(PermissionError), open(path, "rb"):
+                        time.sleep(0.02)
+                else:
+                    time.sleep(0.02)
+            time.sleep(0.005)
+
+    reader = threading.Thread(target=peer)
+    reader.start()
+    try:
+        with contextlib.nullcontext() if WINDOWS else mock.patch.object(os, "replace", replace), \
+                mock.patch.object(via.sys, "platform", "win32"):
+            failed = 0
+            for i in range(20):
+                try:
+                    t.write(FRAME + str(i))
+                except TransportBusy:
+                    failed += 1
+    finally:
+        stop.set()
+        reader.join()
+    assert failed <= 2, failed
+
+
+def test_file_that_stays_in_use_is_not_waited_for_long():
+    t, refused = ViaTransport("file:" + slot()), PermissionError(errno.EACCES, "in use")
+    for platform, patient in (("win32", True), ("linux", False)):   # there it won't get better
+        with mock.patch.object(via.sys, "platform", platform), \
+                mock.patch.object(via, "PATIENCE", 0.05), \
+                mock.patch.object(os, "replace", side_effect=refused) as tried, \
+                mock.patch.object(t._out, "_overwrite", side_effect=refused):
+            assert "in use" in str(raises(TransportBusy, t.write, FRAME))
+        assert tried.call_count > 2 if patient else tried.call_count == 1, platform
+
+
 def test_named_pipe_does_not_block_us():
     if WINDOWS:
         return
