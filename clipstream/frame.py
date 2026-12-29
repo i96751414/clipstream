@@ -5,7 +5,7 @@ a tag before it, and turns it into what the transport can hold.
 
 Binary layout (big-endian), before optional encryption::
 
-    magic   4s   b'CST4'
+    magic   4s   b'CST1'
     version B    protocol version
     flags   B    bitfield (see F_* constants)
     src     B    role of the sender (0 = active/client, 1 = passive/server)
@@ -35,8 +35,8 @@ from typing import Optional, Protocol
 
 from .encoding import Encoding, RAW, unwrap, wrap
 
-MAGIC = b"CST4"
-VERSION = 4  # and `encoding.TAG`
+MAGIC = b"CST1"
+VERSION = 1  # and `encoding.TAG`
 
 # Flag bits.
 F_SYN = 0x01   # handshake (payload: options)
@@ -53,7 +53,7 @@ _HEADER = struct.Struct(">4sBBBQIIIII")
 _CRC = struct.Struct(">I")
 
 # Options that a peer gives in the handshake. One that is unknown is ignored, so a new one
-# breaks nothing, and a peer that gives none may be an older version.
+# breaks nothing, and a peer may give none.
 OPT_SERVICE = 1  # what its app is: see `Connection`
 OPT_YIELD = 2    # how many seconds (a double) it leaves other content on the clipboard alone
 _OPTION = struct.Struct(">BH")  # number, length

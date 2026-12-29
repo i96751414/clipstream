@@ -150,8 +150,5 @@ class TextTransport(Transport):
 One that wraps another has to pass on its `holds` and `same_slot`. Without `holds`, a clipboard would get bytes that
 aren't text: on Windows the connection fails at once, and elsewhere it may work only until something changes them.
 
-Before version 4, a `Transport` carried `str`. One written for that needs this change. What `get_backend()` returns now
-is a `Transport` too, so the `ClipboardTransport` around it is gone.
-
 The docstring of
 [`transport.py`](../clipstream/transport.py) says what each has to return, and which errors to raise.

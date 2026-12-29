@@ -11,9 +11,11 @@ resurface. Work through this in order.
 1. **State the change**: which invariant in `CLAUDE.md` it touches and why it still holds.
    If one no longer holds, stop and ask the user.
 2. **Compatibility.** Can an unchanged peer misread the new frames, or the other way round?
-   Then bump `VERSION` and `MAGIC` in `frame.py` and `TAG` in `encoding.py` together, and `__version__`. That
-   includes any change to the header, flag meanings, compression or key derivation.
-   Mixed versions must fail with the "different password or version?" hint, not hang.
+   That includes any change to the header, flag meanings, compression or key derivation.
+   Nothing has been released yet, so the version stays at 1 until then: only say in the pull
+   request that both sides need the same commit. After the first release, bump `VERSION` and
+   `MAGIC` in `frame.py` and `TAG` in `encoding.py` together, and `__version__`: mixed versions
+   must fail with the "different password or version?" hint, not hang.
 3. **Walk the failures** for each new or changed frame. What happens if it is
    - lost, or overwritten by the peer or a human before it is read?
    - delivered twice, or seen again much later (`tx`, `session`)?

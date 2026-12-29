@@ -1037,7 +1037,7 @@ def test_link_knows_since_when_there_is_something_copied():
                 (None, False, False), (b"copied", True, True), (b"copied", True, False),
                 (b"again", True, True), (theirs, False, False), (b"again", True, True),
                 (b"", True, True),                         # e.g. an image
-                (b"CS4:garbage", False, False), (b"copied", True, True)):
+                (b"CS1:garbage", False, False), (b"copied", True, True)):
             if held is not None:
                 slot.write(held)
             time.sleep(0.001)

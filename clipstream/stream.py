@@ -90,8 +90,7 @@ class Connection:
                   is told
     expects       refuse a peer that gives another name for its ``service``, and tell it so.
                   Give it on the passive side, which then goes on waiting; if only the active
-                  one refuses, both fail. A peer that gives none is accepted, as older
-                  versions don't
+                  one refuses, both fail. A peer that gives none is accepted
     keep_copy     while there is nothing to send, leave alone for so many seconds what someone
                   copies, instead of replacing it to see if the peer is still there. 0 =
                   don't, None = for ever. Needed on both sides; the shorter time counts. A

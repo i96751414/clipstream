@@ -244,8 +244,7 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
     Returns the number of bytes sent once the receiver has *extracted*
     everything (it closes its side only then); raises if that isn't confirmed.
     Entries that it has left out, as they are unsafe, are described to ``on_skip``, but only
-    the first few of them; without that they raise `RuntimeError`, at the end. (A receiver
-    before version 3.1 doesn't tell.)
+    the first few of them; without that they raise `RuntimeError`, at the end.
     ``progress`` gets the bytes acknowledged by the peer, not merely queued. On
     any failure the peer is told, so it doesn't wait for the rest."""
     try:
@@ -304,7 +303,7 @@ class SkipList:
 
 def _write_result(conn: Connection, skipped: SkipList) -> None:
     """Tell the sender what became of its files: a JSON object, of which it ignores what it
-    doesn't know. Versions before 3.1 send none, and ignore all of it."""
+    doesn't know."""
     conn.send(json.dumps({"skipped": skipped.lines()}).encode())
 
 

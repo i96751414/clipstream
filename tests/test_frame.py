@@ -37,7 +37,7 @@ def test_foreign_content_rejected():
 
 def test_foreign_and_undecodable_told_apart():
     assert not looks_like_frame(b"just some clipboard text") and not looks_like_frame(b"")
-    assert looks_like_frame(b"CS3:from-an-older-version")
+    assert looks_like_frame(b"CS2:from-another-version")
     assert looks_like_frame(Frame().pack(Cipher(b"other password")))
 
 
