@@ -277,14 +277,15 @@ def test_part_of_a_text_on_windows():
     api = mock.Mock(wraps=ctypes, c_wchar=ctypes.c_wchar)
     b.ctypes, b.u32, b.k32 = api, w, w
     b.write(b"abcdef")
-    assert b.read(3) == b"abc" and api.wstring_at.call_args.args[1] == 3
+    assert b.read(2) == b"ab" and api.wstring_at.call_args.args[1] == 3  # one more, see below
     for n in (1, 5, 6, 7, 1000):                # there is no more memory than for these 6
         assert b.read(n) == b"abcdef"[:n]
     assert b.read(2) == b.read(2) == b"ab"      # always from the beginning
-    text = b"x" + EURO * 3
-    b.write(text)
-    for n in (1, 2, 4, 9, 10, 11):
-        assert b.read(n) == text[:n]
+    # On Windows, a smiley is two characters.
+    for text in (b"x" + EURO * 3, "x\N{GRINNING FACE}y".encode()):
+        b.write(text)
+        for n in range(1, len(text) + 2):
+            assert b.read(n) == text[:n]
     b.write(b"ab\0cdef")                        # more room than text
     assert b.read(1) == b"a" and b.read(5) == b.read() == b"ab"
 
@@ -298,7 +299,7 @@ def test_half_a_character_on_windows():
 def test_what_a_back_end_is():
     for b in (cb.WindowsBackend, cb.MacBackend, cb.WaylandBackend, cb.XclipBackend, cb.XselBackend):
         assert issubclass(b, Transport)
-        assert (b.holds, b.same_slot, b.reads_part) == (Holds.ASCII, True, True)
+        assert (b.holds, b.same_slot) == (Holds.ASCII, True)
     anything = bytes(range(256))                # what someone has copied isn't always UTF-8
     b = _backend(paste="sys.stdout.buffer.write(bytes(range(256)))")
     assert b.read() == anything and b.read(200) == anything[:200]

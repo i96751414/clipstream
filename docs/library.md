@@ -125,11 +125,10 @@ with Connection(slot, active=True, poll=slot.poll) as conn:
 slot.close()                               # with commands: if one hangs, don't leave it behind
 ```
 
-For your own, subclass `Transport` and implement `read()`, `write(data)` and, if there is a cheap way
+For your own, subclass `Transport` and implement `read(n)`, `write(data)` and, if there is a cheap way
 to tell that the content has changed, `token()`. If it reads one place and writes another, set `same_slot = False`.
-`read()` returns all that was written. If yours can also do `read(n)`, which returns at most the first `n` bytes and
-always starts at the beginning, set `reads_part = True`: then something huge that someone has copied isn't loaded
-as a whole.
+`read(n)` returns at most the first `n` bytes, always from the beginning, and `read()` all of them. If yours can, load
+only those: someone may have copied something huge.
 
 Both work with `bytes`, stored and returned as they are. They can have any value, unless you say that yours only holds
 ASCII text:
@@ -140,16 +139,16 @@ from clipstream import Holds, Transport
 class TextTransport(Transport):
     holds = Holds.ASCII
 
-    def read(self):
+    def read(self, n=None):
         text = my_store.get()       # None if it can't be read now, "" if it surely holds nothing
-        return None if text is None else text.encode("utf-8", "replace")
+        return None if text is None else text.encode("utf-8", "replace")[:n]
 
     def write(self, data):
         my_store.set(data.decode())
 ```
 
-One that wraps another has to pass on its `holds`, `same_slot` and `reads_part`: without `holds`, a clipboard would get
-bytes that aren't text, and the connection fails.
+One that wraps another has to pass on its `holds` and `same_slot`. Without `holds`, a clipboard would get bytes that
+aren't text: on Windows the connection fails at once, and elsewhere it may work only until something changes them.
 
 Before version 4, a `Transport` carried `str`. One written for that needs this change. What `get_backend()` returns now
 is a `Transport` too, so the `ClipboardTransport` around it is gone.

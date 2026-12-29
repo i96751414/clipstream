@@ -213,7 +213,6 @@ def test_part_of_a_file():
     t = ViaTransport("file:" + path)
     t.write(FRAME)
     size = len(FRAME)
-    assert t.reads_part
     assert t.read() == t.read(size) == t.read(size + 1) == FRAME
     assert t.read(5) == t.read(5) == FRAME[:5]  # always from the beginning
     with mock.patch.object(via.command, "read_from", return_value=b"CS4:B:") as read:
@@ -294,14 +293,23 @@ def test_write_gets_its_turn_while_the_file_is_read():
 
 
 def test_file_that_stays_in_use_is_not_waited_for_long():
-    t, refused = ViaTransport("file:" + slot()), PermissionError(errno.EACCES, "in use")
-    for platform, patient in (("win32", True), ("linux", False)):   # there it won't get better
+    t, start = ViaTransport("file:" + slot()), 100.0
+    for platform, error, patient in (("win32", errno.EACCES, True), ("win32", errno.EIO, False),
+                                     ("linux", errno.EACCES, False)):   # won't get better
+        now, refused = start, OSError(error, "in use")
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        clock = mock.Mock(monotonic=lambda: now, sleep=sleep)
         with mock.patch.object(via.sys, "platform", platform), \
-                mock.patch.object(via, "PATIENCE", 0.05), \
+                mock.patch.object(via, "time", clock), \
                 mock.patch.object(os, "replace", side_effect=refused) as tried, \
                 mock.patch.object(t._out, "_overwrite", side_effect=refused):
             assert "in use" in str(raises(TransportBusy, t.write, FRAME))
-        assert tried.call_count > 2 if patient else tried.call_count == 1, platform
+        assert now - start < 0.2, (platform, error)
+        assert tried.call_count > 20 if patient else tried.call_count == 1, (platform, error)
 
 
 def test_named_pipe_does_not_block_us():

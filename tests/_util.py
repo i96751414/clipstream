@@ -32,9 +32,10 @@ class Slot(Transport):
         self.slot, self.op, self.tokens = slot, op, tokens
         self.writes = 0
 
-    def read(self):
+    def read(self, n=None):
         time.sleep(self.op)
-        return self.slot.read()
+        held = self.slot.read()
+        return held and held[:n]
 
     def write(self, text):
         time.sleep(self.op)

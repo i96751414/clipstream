@@ -3,9 +3,9 @@
 A transport is a shared slot, such as a clipboard, or one for each direction, with
 three operations:
 
-* ``read()``  -> the bytes it holds now; ``b""`` if there certainly are none, as when
-  someone copied an image, so that a frame it replaced is known to be lost; ``None`` if
-  the slot can't be read right now, so look again
+* ``read(n)`` -> the bytes it holds now, or at most the first ``n``; ``b""`` if there
+  certainly are none, as when someone copied an image, so that a frame it replaced is known
+  to be lost; ``None`` if the slot can't be read right now, so look again
 * ``write(data)``: a frame. ``holds`` says which bytes it may have
 * ``token()`` -> a cheap value that is another one when the content may have
   changed, or ``None`` if the platform can't offer one (then the engine
@@ -19,10 +19,9 @@ none of its business.
 for each direction, or that isn't known, set it to False: or a frame of the peer that
 arrives as we write could pass for our own, and be missed until it is sent again.
 
-``reads_part`` says that there is also ``read(n)``. It returns at most the first ``n``
-bytes, and always from the beginning: unlike with a file, the next call doesn't go on from
-there. ``read()`` returns all of them. So we needn't load all of what someone has copied,
-however much that is.
+``read()`` always starts at the beginning: unlike with a file, the next call doesn't go on
+from where the last one ended. We only ask for as much as a frame can have, so that not all
+of what someone has copied has to be loaded, however much that is.
 
 A clipboard is shared with every other program, so "busy" is normal: transports
 raise :class:`TransportBusy` for failures worth retrying and a plain
@@ -58,9 +57,8 @@ class Holds(Enum):
 class Transport:
     holds = Holds.BYTES
     same_slot = True
-    reads_part = False
 
-    def read(self) -> Optional[bytes]:
+    def read(self, n: Optional[int] = None) -> Optional[bytes]:
         raise NotImplementedError
 
     def write(self, data: bytes) -> None:
@@ -98,8 +96,9 @@ class InMemoryTransport(Transport):
     def __init__(self, slot: SharedSlot) -> None:
         self.slot = slot
 
-    def read(self) -> Optional[bytes]:
-        return self.slot.read()
+    def read(self, n: Optional[int] = None) -> Optional[bytes]:
+        held = self.slot.read()
+        return held and held[:n]
 
     def write(self, data: bytes) -> None:
         self.slot.write(data)

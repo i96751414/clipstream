@@ -1082,11 +1082,9 @@ def test_link_writes_what_the_slot_can_hold_and_reads_anything():
 
 def test_link_reads_no_more_than_the_longest_frame():
     class Parts(Slot):
-        reads_part = True
-
         def read(self, n=None):
             asked.append(n)
-            return super().read()[:n]
+            return super().read(n)
 
     longest = Frame(flags=F_DATA, src=1, session=7, tx=1, payload=bytes(3000)).pack()
     with mock.patch("clipstream.link.MAX_FRAME", len(longest)):

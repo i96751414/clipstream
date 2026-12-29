@@ -198,8 +198,8 @@ def test_transient_clipboard_failures():
             self.n += 1
             return self.n % 5 == 0
 
-        def read(self):
-            return None if self._busy() else super().read()
+        def read(self, n=None):
+            return None if self._busy() else super().read(n)
 
         def write(self, text):
             if self._busy():
@@ -260,11 +260,11 @@ def test_failed_read_is_retried_at_once():
     class FailOnce(Slot):
         fail = False
 
-        def read(self):
+        def read(self, n=None):
             if self.fail:
                 self.fail = False
                 return None
-            return super().read()
+            return super().read(n)
 
     s = SharedSlot()
     tb = FailOnce(s)
@@ -290,9 +290,9 @@ def test_permanently_busy_clipboard_is_reported():
 
 def test_hung_clipboard_does_not_block_api():
     class Hung(Slot):
-        def read(self):
+        def read(self, n=None):
             time.sleep(1.5)
-            return super().read()
+            return super().read(n)
 
     s = SharedSlot()
     s.write(b"x")
@@ -373,7 +373,7 @@ def test_program_that_hangs_after_something_was_copied_from_it():
     class Hanging(Slot):
         hangs = False
 
-        def read(self):
+        def read(self, n=None):
             text = self.slot.read()
             if self.hangs and text == b"copied":
                 raise TransportBusy("no answer")
@@ -402,7 +402,7 @@ def test_large_copy_is_not_read_all_the_time():
             super().__init__(*args, **kw)
             self.took = []
 
-        def read(self):
+        def read(self, n=None):
             text = self.slot.read()
             if text == b"large":
                 t0 = time.monotonic()
@@ -429,7 +429,7 @@ def test_what_we_send_does_not_wait_for_the_next_look_at_a_large_copy():
     class Slow(Slot):
         looked_at = 0.0
 
-        def read(self):
+        def read(self, n=None):
             text = self.slot.read()
             if text == b"large":
                 time.sleep(0.1)
@@ -455,9 +455,9 @@ def _reads(seconds, *transports):
     counts, real = [0] * len(transports), [t.read for t in transports]
 
     def counted(i):
-        def read():
+        def read(n):
             counts[i] += 1
-            return real[i]()
+            return real[i](n)
         return read
     for i, t in enumerate(transports):
         t.read = counted(i)
@@ -503,7 +503,7 @@ def test_adaptive_poll():
         is_calm()
         seen, writes = threading.Event(), tb.writes
         real = tb.read
-        tb.read = lambda: (seen.set(), real())[1]
+        tb.read = lambda n: (seen.set(), real(n))[1]
         assert seen.wait(5)                     # the next look is a second away,
         t0 = time.monotonic()
         b.send(b"at once")

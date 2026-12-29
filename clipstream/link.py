@@ -25,8 +25,6 @@ class FrameLink:
         # One that isn't derived from `Transport` may not have these.
         self._encoding = FOR[getattr(transport, "holds", Holds.BYTES)]
         self._same_slot: bool = getattr(transport, "same_slot", True)
-        reads_part: bool = getattr(transport, "reads_part", False)
-        self._how_much = (MAX_FRAME + 1,) if reads_part else ()  # to ask for
         self._role = role
         self._name = "active" if role == ROLE_ACTIVE else "passive"  # in the log
         self._cipher = cipher
@@ -59,7 +57,7 @@ class FrameLink:
         ok, tok = self._io("token")
         if not ok or (tok is not None and tok == self._seen_token and not force):
             return None
-        ok, held = self._io("read", *self._how_much)
+        ok, held = self._io("read", MAX_FRAME + 1)
         if not ok or held is None:
             return None  # token not recorded: we'll look again next time
         self._seen_token = tok

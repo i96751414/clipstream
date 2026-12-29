@@ -290,8 +290,6 @@ class ViaTransport(Transport):
     another. ``token``, for a command as ``source``: the address of one that prints
     something short, and something else after every write."""
 
-    reads_part = True
-
     def __init__(self, source: str, target: Optional[str] = None,
                  token: Optional[str] = None) -> None:
         (kind, where), (target_kind, to) = parse(source), parse(target or source)
