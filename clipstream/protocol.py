@@ -291,7 +291,7 @@ class Protocol:
         read on either side."""
         theirs = unpack_options(f.payload).get(OPT_SERVICE)
         if not (theirs and self._expects) or theirs == self._expects.encode():
-            return None  # one that gives no name is an older version, or doesn't care
+            return None  # one that gives no name doesn't care
         name = "".join(c if c.isprintable() else "?"
                        for c in theirs[:MAX_SERVICE].decode("utf-8", "replace"))
         return f"expected '{self._expects}' on the other side, but found '{name}'"

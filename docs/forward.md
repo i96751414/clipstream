@@ -89,8 +89,8 @@ You can change the time with `--keep-copy`, in seconds. If the two sides differ,
 What you copy can still be lost early:
 
 - if you copy at the very moment of a check. Then just copy it again.
-- within about 10 s if one side is older than version 3.1, or if it doesn't reach the other machine's clipboard, such as
-  an image over a link that only passes on text.
+- within about 10 s if it doesn't reach the other machine's clipboard, such as an image over a link that only passes on
+  text.
 
 A program that keeps changing or clearing the clipboard counts as you copying, again and again. While it does, a lost
 connection may go unnoticed until a program sends something; use `--keep-copy 0` then.

@@ -408,7 +408,7 @@ def test_receiver_that_has_everything_succeeds_whatever_the_sender_does():
 
 
 def test_what_the_receiver_may_answer():
-    """None at all comes from an older version. Anything we don't know is no success."""
+    """None at all is fine. Anything we don't know is no success."""
     src = _tree(a=b"x")
     path = os.path.join(src, "a")
     good = {b"": [], b"{}": [], b'{"skipped": ["a\\nb"], "new": 1}': ["a?b"]}

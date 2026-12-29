@@ -4,8 +4,8 @@ Each `Encoding` starts with a tag that says which one it is, so that a peer can 
 its own from foreign content (e.g. a human pressing Ctrl+C), without decoding or a password.
 After the tag come the packet's length (4 bytes, big-endian) and the packet, encoded::
 
-    CS4:R:   as they are
-    CS4:B:   as base64
+    CS1:R:   as they are
+    CS1:B:   as base64
 
 What we write to decides which one we use: see `FOR`. To read, only the tag counts, as the
 peer may write with another: with ``--via``, one side can use a file and the other commands
@@ -27,7 +27,7 @@ from typing import Optional
 
 from .transport import Holds
 
-TAG = b"CS4:"
+TAG = b"CS1:"
 _ANY_TAG = re.compile(rb"CS\d+:")
 _LENGTH = struct.Struct(">I")
 

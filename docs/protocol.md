@@ -63,8 +63,8 @@ write to can hold, after a tag that says how:
 
 | tag | what follows | written to what can hold |
 |---|---|---|
-| `CS4:R:` | length and packet as they are | any bytes: files |
-| `CS4:B:` | base64 of them | ASCII text: clipboards and [commands](via.md#commands) |
+| `CS1:R:` | length and packet as they are | any bytes: files |
+| `CS1:B:` | base64 of them | ASCII text: clipboards and [commands](via.md#commands) |
 
 A transport only says what it can hold. To read, only the tag counts, as one side may use a file and the other
 commands for the same place. The tag also lets a peer cheaply reject foreign content, such as someone's Ctrl+C,
@@ -75,7 +75,7 @@ The packet:
 
 | field | bytes | meaning |
 |---|---:|---|
-| `magic` | 4 | `CST4` |
+| `magic` | 4 | `CST1` |
 | `version` | 1 | protocol version |
 | `flags` | 1 | see below |
 | `src` | 1 | role of the sender: 0 = active, 1 = passive. So a peer never mistakes its own frame for the other's |
@@ -91,7 +91,7 @@ The packet:
 All numbers are big-endian.
 
 The payload of a SYN holds options: for each a number (1 byte), a length (2 bytes) and a value. An option that is
-unknown is ignored, and so are all of them by versions before 3.1. So more can be added without a new protocol version.
+unknown is ignored, so more can be added without a new protocol version.
 
 | option | meaning |
 |---:|---|

@@ -26,7 +26,7 @@ def check_back_end():
     for size in (10, 350_000, 1_400_000):
         times = []
         for i in range(10):
-            text = b"CS4:B:%d" % i + b"x" * size
+            text = b"CS1:B:%d" % i + b"x" * size
             t0 = time.perf_counter()
             b.write(text)
             t1 = time.perf_counter()

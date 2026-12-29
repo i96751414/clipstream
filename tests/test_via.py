@@ -158,7 +158,7 @@ def test_what_cannot_be_a_slot():
         assert "would be lost" in str(raises(TransportError, ViaTransport, other, "file:" + path))
         ViaTransport("file:" + path, other)     # we would only read it
         assert content(path) == precious
-    for fine in (b"", FRAME, b"CS3:an older version"):
+    for fine in (b"", FRAME, b"CS2:another version"):
         put(path, fine)
         ViaTransport("file:" + path)
     if not WINDOWS:
@@ -215,7 +215,7 @@ def test_part_of_a_file():
     size = len(FRAME)
     assert t.read() == t.read(size) == t.read(size + 1) == FRAME
     assert t.read(5) == t.read(5) == FRAME[:5]  # always from the beginning
-    with mock.patch.object(via.command, "read_from", return_value=b"CS4:B:") as read:
+    with mock.patch.object(via.command, "read_from", return_value=b"CS1:B:") as read:
         ViaTransport("file:" + path)            # to see what it holds, the start is enough
         assert read.call_args.args[1] < 2000
     put(path, FRAME + b"\r\n")                  # by a command of the other side
@@ -583,7 +583,7 @@ def test_slot_that_may_be_written_but_not_replaced():
     if WINDOWS:
         return
     path = slot()
-    put(path, b"CS4:B:" + b"x" * 1000)
+    put(path, b"CS1:B:" + b"x" * 1000)
     t = ViaTransport("file:" + path)
     denied = PermissionError(errno.EPERM, "not yours")
     with mock.patch.object(os, "replace", side_effect=denied):
@@ -761,7 +761,7 @@ def test_commands_do_not_get_at_our_standard_files():
         sys.path.insert(0, {PROJECT!r})
         from clipstream.via import ViaTransport
         t = ViaTransport({tool()("echo")!r}, {tool()("echo")!r})
-        t.write(b"CS4:R:0000frame")
+        t.write(b"CS1:R:0000frame")
         assert t.read().rstrip() == b"got", t.read()
         assert sys.stdin.read() == "data"
         print("output")"""
@@ -991,7 +991,7 @@ def test_foreign_content():
     path = slot()
     t = ViaTransport("file:" + path)
     a, b = connect(t, ViaTransport("file:" + path), **FAST)
-    for junk in (b"hello", b"", b"CS4:B:AAAA", bytes(1000), b"CS4:B:" + b"A" * 5_000_000):
+    for junk in (b"hello", b"", b"CS1:B:AAAA", bytes(1000), b"CS1:B:" + b"A" * 5_000_000):
         for _ in range(100):                    # Windows, while the other side has it open
             with contextlib.suppress(PermissionError):
                 put(path, junk)

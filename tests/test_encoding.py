@@ -15,8 +15,8 @@ PACKETS = [b"", b"\n", b"\r\n", b"\0", b"x\r\n", b"=", bytes(range(256)), TAG, R
 
 def test_layout():
     """What peers of this version have to agree on."""
-    assert wrap(b"abc\n") == wrap(b"abc\n", RAW) == b"CS4:R:\0\0\0\4abc\n"
-    assert wrap(b"abc\n", BASE64) == b"CS4:B:AAAABGFiYwo="
+    assert wrap(b"abc\n") == wrap(b"abc\n", RAW) == b"CS1:R:\0\0\0\4abc\n"
+    assert wrap(b"abc\n", BASE64) == b"CS1:B:AAAABGFiYwo="
 
 
 def test_each_encoding_gives_the_packet():
@@ -47,16 +47,16 @@ def test_part_of_one():
 
 
 def test_foreign_content():
-    for held in (b"", b"copied\n", b"\xff\0", b"CS3:AAAA", b"CS4:", b"CS4:X:AAAAAA==",
-                 b"CS4:R:", b"CS4:R:\0\0\0", b"CS4:B:", b"CS4:B:!AAA", b"CS4:B:AAA",
-                 b"CS4:B:AAAA\nAA==", b"CS4:B:\xff", base64.b64encode(b"copied")):
+    for held in (b"", b"copied\n", b"\xff\0", b"CS2:AAAA", b"CS1:", b"CS1:X:AAAAAA==",
+                 b"CS1:R:", b"CS1:R:\0\0\0", b"CS1:B:", b"CS1:B:!AAA", b"CS1:B:AAA",
+                 b"CS1:B:AAAA\nAA==", b"CS1:B:\xff", base64.b64encode(b"copied")):
         assert unwrap(held) is None, held
 
 
 def test_what_looks_like_a_frame():
-    for held in (wrap(b"abc"), wrap(b"abc", BASE64), b"CS4:B:!", b"CS3:AAAA", b"CS12:x"):
+    for held in (wrap(b"abc"), wrap(b"abc", BASE64), b"CS1:B:!", b"CS2:AAAA", b"CS12:x"):
         assert looks_like_frame(held), held
-    for held in (b"", b"copied", b"CS:", b"CS4", b" " + wrap(b"abc")):
+    for held in (b"", b"copied", b"CS:", b"CS1", b" " + wrap(b"abc")):
         assert not looks_like_frame(held), held
 
 
