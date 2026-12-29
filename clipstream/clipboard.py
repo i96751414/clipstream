@@ -26,17 +26,10 @@ FAST_POLL = 0.005     # with a change counter: while nothing changes, looking is
 
 
 class Backend(Transport):
-    """The text on a clipboard, as UTF-8."""
+    """A clipboard. It holds text, which is UTF-8 here, but someone may have copied anything."""
     name = "base"
     poll = 0.03  # seconds between looks at the clipboard, unless told otherwise
     holds = Holds.ASCII
-    reads_part = True
-
-    def read(self, n: Optional[int] = None) -> Optional[bytes]:
-        raise NotImplementedError
-
-    def token(self) -> Optional[int]:
-        return None
 
 
 # --------------------------------------------------------------------------
@@ -100,7 +93,7 @@ class WindowsBackend(Backend):
 
     def read(self, n: Optional[int] = None) -> Optional[bytes]:
         text = self._text(n)
-        # It may have half a character, which can't be encoded.
+        # It may have half a character, which can't be encoded: copied like that, or cut.
         return None if text is None else text.encode("utf-8", "replace")[:n]
 
     def _text(self, n: Optional[int]) -> Optional[str]:
@@ -120,7 +113,8 @@ class WindowsBackend(Backend):
                 if n is None:
                     return self.ctypes.c_wchar_p(ptr).value
                 room = self.k32.GlobalSize(handle) // self.ctypes.sizeof(self.ctypes.c_wchar)
-                return self.ctypes.wstring_at(ptr, min(room, n)).partition("\0")[0]
+                # One more, as we may cut the last character in half.
+                return self.ctypes.wstring_at(ptr, min(room, n + 1)).partition("\0")[0]
             finally:
                 self.k32.GlobalUnlock(handle)
         finally:

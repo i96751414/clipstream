@@ -111,7 +111,7 @@ def on_clipboard(view):
 
     if hasattr(clipboard, "ClipboardTransport"):  # before back ends were transports
         return clipboard.ClipboardTransport(view)
-    view.holds, view.reads_part = clipboard.Backend.holds, clipboard.Backend.reads_part
+    view.holds = clipboard.Backend.holds
     return view
 
 
