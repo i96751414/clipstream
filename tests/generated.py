@@ -304,12 +304,13 @@ def test_no_frame_breaks_the_protocol(listens, frames):
 
 # -- files -----------------------------------------------------------------------
 class _Recorder:
-    """A connection that keeps what `send_path` sends."""
+    """A connection that keeps what `send_path` sends, to a receiver that leaves nothing out."""
 
     bytes_acked = 0
 
     def __init__(self):
         self.data = bytearray()
+        self.answer = [b'{"skipped": []}', b""]
 
     def send(self, data):
         self.data += data
@@ -321,7 +322,7 @@ class _Recorder:
         return True
 
     def recv(self):
-        return b""
+        return self.answer.pop(0)
 
     def abort(self, reason):
         pass

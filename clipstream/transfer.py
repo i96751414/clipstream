@@ -242,7 +242,8 @@ def send_path(conn: Connection, path: str, progress: ProgressCB = None,
     Links inside a directory are sent as links.
 
     Returns the number of bytes sent once the receiver has *extracted*
-    everything (it closes its side only then); raises if that isn't confirmed.
+    everything (it says what it left out, and closes its side, only then); raises if that
+    isn't confirmed.
     Entries that it has left out, as they are unsafe, are described to ``on_skip``, but only
     the first few of them; without that they raise `RuntimeError`, at the end.
     ``progress`` gets the bytes acknowledged by the peer, not merely queued. On
@@ -307,19 +308,23 @@ def _write_result(conn: Connection, skipped: SkipList) -> None:
     conn.send(json.dumps({"skipped": skipped.lines()}).encode())
 
 
+NO_ANSWER = "the receiver didn't properly say what it left out, so files may be missing"
+
+
 def _read_result(conn: Connection) -> list[str]:
-    """-> what was left out. This is up to the end of the stream."""
+    """-> what was left out. This is up to the end of the stream. Without it we don't know that
+    all has arrived, so that is an error."""
     data = bytearray()
     while chunk := conn.recv():
         data += chunk
         if len(data) > MAX_RESULT:
-            raise RuntimeError("invalid answer from the receiver")
+            raise RuntimeError(NO_ANSWER)
     try:
-        skipped = json.loads(data).get("skipped", []) if data else []
+        skipped = json.loads(data)["skipped"]
         if not isinstance(skipped, list) or not all(isinstance(why, str) for why in skipped):
             raise ValueError
-    except (ValueError, TypeError, AttributeError, RecursionError):
-        raise RuntimeError("invalid answer from the receiver") from None
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise RuntimeError(NO_ANSWER) from None
     return ["".join(c if c.isprintable() else "?" for c in why) for why in skipped]
 
 

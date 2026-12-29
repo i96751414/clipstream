@@ -135,7 +135,7 @@ FIN is numbered like data, so the end of a stream is delivered as reliably as th
 sent the last ACK lingers about a second in case it got lost, or up to 5 s if the other keeps retrying.
 
 `send` succeeds only after the receiver has extracted everything. In the last frame, `recv` tells it what it has
-left out.
+left out, even if that is nothing. Without this, `send` fails.
 
 ## When things go wrong
 
