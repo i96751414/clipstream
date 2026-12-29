@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator
-from typing import Any, Optional
+from typing import Optional
 
 from . import command
 from .transport import Holds, Transport, TransportBusy, TransportError
@@ -174,51 +174,45 @@ class _CommandBackend(Backend):
     list_cmd: list[str] = []   # shows the available formats, if paste_cmd may fail for
                                # lack of text
 
-    def _run(self, cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[bytes]:
-        with self._explained(cmd):
-            return subprocess.run(cmd, check=False, timeout=HELPER_TIMEOUT, **kw)
-
     @staticmethod
-    @contextlib.contextmanager
-    def _explained(cmd: list[str]) -> Iterator[None]:
+    def _run(cmd: list[str], talk: command.Talk, stdin: int, stdout: int) -> int:
+        """Run it, and ``talk`` to it meanwhile -> its exit status"""
         try:
-            yield
+            return command.run(cmd, talk, HELPER_TIMEOUT, own_group=False, stdin=stdin,
+                               stdout=stdout, stderr=subprocess.DEVNULL)
         except FileNotFoundError:
             raise TransportError(f"{cmd[0]} not found") from None
         except subprocess.TimeoutExpired:
             raise TransportBusy(f"{cmd[0]} did not respond") from None
 
     def read(self, n: Optional[int] = None) -> Optional[bytes]:
-        code, data = self._paste(n)
+        code, data = self._output(self.paste_cmd, n)
         if code != 0 and (n is None or len(data) < n):  # else because we have stopped reading
             return b"" if self._no_text() else None
         return data
 
-    def _paste(self, n: Optional[int]) -> tuple[int, bytes]:
-        """-> (exit status, what it prints)"""
+    def _output(self, cmd: list[str], n: Optional[int]) -> tuple[int, bytes]:
+        """-> (exit status, all that it prints, or at most the first ``n`` bytes)"""
         got: list[bytes] = []
-        with self._explained(self.paste_cmd):
-            code = command.run(self.paste_cmd, command.into(got, n), HELPER_TIMEOUT,
-                               own_group=False, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        code = self._run(cmd, command.into(got, n), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE)
         return code, got[0]
 
     def _no_text(self) -> bool:
         """True if there is something, but no text. False if we can't tell."""
         if not self.list_cmd:
             return False
-        out = self._run(self.list_cmd, stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        return (out.returncode == 0 and b"TARGETS" in out.stdout  # always in the list
-                and b"STRING" not in out.stdout)
+        code, formats = self._output(self.list_cmd, None)
+        return (code == 0 and b"TARGETS" in formats  # always in the list
+                and b"STRING" not in formats)
 
     def write(self, data: bytes) -> None:
         # The X11/Wayland helpers fork a daemon that keeps serving the
         # selection; don't let it inherit (and hold open) our stdout/stderr.
-        p = self._run(self.copy_cmd, input=data,
-                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if p.returncode != 0:
-            raise TransportBusy(f"{self.copy_cmd[0]} exited {p.returncode}")
+        code = self._run(self.copy_cmd, command.feed(data), stdin=subprocess.PIPE,
+                         stdout=subprocess.DEVNULL)
+        if code != 0:
+            raise TransportBusy(f"{self.copy_cmd[0]} exited {code}")
 
 
 def _pasteboard_counter() -> Callable[[], Optional[int]]:

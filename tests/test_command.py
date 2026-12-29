@@ -27,6 +27,16 @@ def test_what_it_prints():
     raises(OSError, command.run, ["/nonexistent"], command.into([], None), 20, own_group=False)
 
 
+def test_what_it_is_given():
+    data = b"x" * (1 << 20)                     # more than a pipe holds
+    read = "sys.exit(len(sys.stdin.buffer.read()) != 1 << 20)"
+    for code, status in ((read, 0), ("sys.exit(3)", 3)):  # it needn't read
+        assert command.run(_python(code), command.feed(data), 20, own_group=False,
+                           stdin=subprocess.PIPE) == status
+    raises(subprocess.TimeoutExpired, command.run, _python("time.sleep(30)"),
+           command.feed(data), 0.5, own_group=False, stdin=subprocess.PIPE)
+
+
 def test_reading_from_a_source():
     asked = []
 

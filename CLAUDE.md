@@ -53,6 +53,7 @@ cli ──> transfer, pipe ──> stream ──> frame, secure, encoding, trans
 | `link` | reading and writing frames through a `Transport`, and how much of what it holds that takes |
 | `transport` | the port: what the core needs from a clipboard, and its errors |
 | `command` | running a command for `clipboard` and `via`: only for so long, and only so much of its output |
+| `util` | helpers too small for a module of their own, that any module may use. No I/O, no imports of ours |
 | `clipboard` | a `Backend` for each platform: the real `Transport` |
 | `via` | a file or commands as the `Transport`, instead of a clipboard |
 | `transfer` | files and folders as a tar stream over a connection |

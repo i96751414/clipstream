@@ -11,6 +11,7 @@ PACKAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 # module -> clipstream modules it may import. A new module must be added here.
 ALLOWED = {
+    "util": set(),
     "encoding": {"transport"},
     "frame": {"encoding"},
     "secure": set(),
@@ -19,16 +20,16 @@ ALLOWED = {
     "buffers": {"frame", "segment"},
     "timer": set(),
     "pacing": set(),
-    "protocol": {"buffers", "frame", "pacing", "timer"},
+    "protocol": {"buffers", "frame", "pacing", "timer", "util"},
     "link": {"encoding", "frame", "transport"},
     "stream": {"buffers", "frame", "link", "pacing", "protocol", "secure", "segment",
                "timer", "transport"},
     "command": set(),
     "clipboard": {"command", "transport"},
-    "via": {"command", "encoding", "transport"},
-    "transfer": {"stream"},
+    "via": {"command", "encoding", "transport", "util"},
+    "transfer": {"stream", "util"},
     "pipe": {"stream"},
-    "mux": {"stream"},
+    "mux": {"stream", "util"},
     "socks": set(),
     "forward": {"mux", "socks", "stream"},
     "console": set(),
