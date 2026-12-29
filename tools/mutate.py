@@ -44,6 +44,7 @@ TESTS = {
     "timer": ENGINE,
     "transport": ENGINE,
     "command": ["command", "clipboard", "via"],
+    "util": ["util"],
     "clipboard": ["clipboard"],
     "via": ["via"],
     "console": ["console"],

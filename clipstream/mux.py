@@ -33,6 +33,7 @@ from types import TracebackType
 from typing import Optional, Self
 
 from .stream import Connection, ConnectionError, ConnectionTimeout
+from .util import printable
 
 HELLO = b"CSMUX\x01"         # the last byte is the version
 HELLO_TIMEOUT = 30.0
@@ -583,7 +584,7 @@ class Mux:
         elif kind == OPENED and ours:
             s._opened = True
         elif kind == RESET and payload:
-            self._drop(s, StreamError(_printable(payload[1:]), payload[0]))
+            self._drop(s, StreamError(printable(payload[1:][:MAX_REASON]), payload[0]))
         elif kind == WINDOW_UPDATE and len(payload) == 4:
             s._credit += int.from_bytes(payload, "big")
             self._schedule(s)
@@ -612,12 +613,6 @@ class Mux:
 def _chunk(s: Stream, kind: int, payload: bytes = b"") -> bytes:
     ours, number = s._key
     return HEADER.pack(kind | (BY_SENDER if ours else 0), number, len(payload)) + payload
-
-
-def _printable(text: bytes) -> str:
-    """Text from the peer, safe to show."""
-    return "".join(c if c.isprintable() else "?"
-                   for c in text[:MAX_REASON].decode("utf-8", "replace"))
 
 
 def _wait(cond: threading.Condition, pred: Callable[[], object],

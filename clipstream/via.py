@@ -32,6 +32,7 @@ from typing import IO, Optional
 from . import command
 from .encoding import looks_like_frame
 from .transport import Holds, Transport, TransportBusy, TransportError
+from .util import printable
 
 COMMAND_TIMEOUT = 5.0        # seconds before a command that hangs is killed
 MAX_COMPLAINT = 200          # characters of what a failed command says that we pass on
@@ -231,12 +232,7 @@ class Command:
         return _received(self._output(n), n)
 
     def write(self, data: bytes) -> None:
-        def feed(p: subprocess.Popen[bytes]) -> None:
-            assert p.stdin is not None
-            with contextlib.suppress(OSError), p.stdin as pipe:  # it may end without reading
-                pipe.write(data)
-
-        self._run(feed, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        self._run(command.feed(data), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
 
     def token(self) -> Optional[object]:
         if self._token is None:
@@ -279,8 +275,7 @@ class Command:
     def _check(self, code: int) -> None:
         if code:
             self._complaints.seek(0)
-            said = self._complaints.read(4 * MAX_COMPLAINT).decode("utf-8", "replace")
-            said = "".join(c if c.isprintable() else " " for c in said).strip()
+            said = printable(self._complaints.read(4 * MAX_COMPLAINT), " ").strip()
             raise TransportBusy(f"{self._name} exited with status {code}"
                                 + (f": {said[:MAX_COMPLAINT]}" if said else ""))
 

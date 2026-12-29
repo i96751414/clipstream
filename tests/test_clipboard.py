@@ -39,7 +39,8 @@ def test_command_results():
         b.list_cmd = [sys.executable, "-c", "import sys\n" + formats]
         assert b.read() == data, formats
     _backend(copy="assert sys.stdin.read() == 'data'").write(b"data")
-    raises(cb.TransportBusy, _backend(copy="sys.exit(3)").write, b"x")
+    error = raises(cb.TransportBusy, _backend(copy="sys.exit(3)").write, b"x")
+    assert str(error) == f"{sys.executable} exited 3"
     missing = _Fake()
     missing.copy_cmd = missing.paste_cmd = ["/nonexistent-helper"]
     for call in (missing.read, lambda: missing.write(b"x")):
@@ -48,7 +49,7 @@ def test_command_results():
 
 def test_mac_counter():
     now, count = 100.0, 7
-    real = cb._pasteboard_counter, cb.time
+    real = cb._pasteboard_counter, cb.time, command.run
 
     class Clock:
         @staticmethod
@@ -71,11 +72,16 @@ def test_mac_counter():
         # The count changes a moment before the text is there.
         held, written = b"", []
 
-        def run(cmd, input, **kw):
-            written.append(input)
-            return subprocess.CompletedProcess(cmd, 0)
-        b._run = run
-        b._paste = lambda n: (0, held[:n])
+        class Pipe(io.BytesIO):
+            def write(self, data):
+                written.append(data)
+
+        def run(cmd, talk, seconds, **kw):
+            assert cmd in (b.copy_cmd, b.paste_cmd)
+            talk(mock.Mock(stdin=Pipe()) if cmd == b.copy_cmd else
+                 mock.Mock(stdout=io.BytesIO(held)))
+            return 0
+        command.run = run
         for start_over in (lambda: b.write(b"ours"), b.read, lambda: None):
             assert b.read() is None
             now += 0.09
@@ -97,22 +103,18 @@ def test_mac_counter():
             b = cb.MacBackend()
             assert b.token() is None and b.poll == 0.03
     finally:
-        cb._pasteboard_counter, cb.time = real
+        cb._pasteboard_counter, cb.time, command.run = real
 
 
 def test_xclip_is_asked_for_the_formats():
     b, calls = cb.XclipBackend(), []
 
-    def paste(cmd, talk, seconds, **kw):
+    def run(cmd, talk, seconds, **kw):
         calls.append(cmd[1:])
-        talk(mock.Mock(stdout=io.BytesIO()))
-        return 1
-
-    def run(cmd, **kw):
-        calls.append(cmd[1:])
-        return subprocess.CompletedProcess(cmd, 0, b"TARGETS\nimage/png\n")
-    b._run = run
-    with mock.patch.object(command, "run", paste):
+        listing = "TARGETS" in cmd
+        talk(mock.Mock(stdout=io.BytesIO(b"TARGETS\nimage/png\n" if listing else b"")))
+        return 0 if listing else 1
+    with mock.patch.object(command, "run", run):
         assert b.read() == b""
     show = ["-selection", "clipboard", "-o"]
     assert calls == [show, [*show, "-t", "TARGETS"]]

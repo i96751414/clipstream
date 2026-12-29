@@ -26,6 +26,15 @@ def into(got: list[bytes], n: Optional[int]) -> Talk:
     return talk
 
 
+def feed(data: bytes) -> Talk:
+    """For `run`: gives the command ``data`` on its standard input."""
+    def talk(p: subprocess.Popen[bytes]) -> None:
+        assert p.stdin is not None
+        with contextlib.suppress(OSError), p.stdin as pipe:  # it may end without reading
+            pipe.write(data)
+    return talk
+
+
 def read_from(source: IO[bytes], n: Optional[int]) -> bytes:
     """All that is left in it, or at most the next ``n`` bytes."""
     if n is None:

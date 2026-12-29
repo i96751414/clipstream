@@ -21,6 +21,7 @@ from .frame import (
 )
 from .pacing import AckDelay, FrameSpacing, RewriteLimit
 from .timer import RetransmitTimer
+from .util import printable
 
 ANSWER_TIMEOUT = 30.0        # stop repeating a SYN-ACK nobody answers after this
 SMALL = 4096                 # payload of a frame that arrives about as fast as an ACK
@@ -292,9 +293,8 @@ class Protocol:
         theirs = unpack_options(f.payload).get(OPT_SERVICE)
         if not (theirs and self._expects) or theirs == self._expects.encode():
             return None  # one that gives no name doesn't care
-        name = "".join(c if c.isprintable() else "?"
-                       for c in theirs[:MAX_SERVICE].decode("utf-8", "replace"))
-        return f"expected '{self._expects}' on the other side, but found '{name}'"
+        return (f"expected '{self._expects}' on the other side, "
+                f"but found '{printable(theirs[:MAX_SERVICE])}'")
 
     def _on_refused(self, f: Frame) -> None:
         if self.role == ROLE_PASSIVE and f.session != self.session:
@@ -398,8 +398,7 @@ class Protocol:
 
     @staticmethod
     def _rst_text(f: Frame) -> str:
-        why = f.payload[:500].decode("utf-8", "replace")
-        why = "".join(c if c.isprintable() else "?" for c in why)
+        why = printable(f.payload[:500])
         return "connection reset by peer" + (f": {why}" if why else "")
 
     # -- outbound -------------------------------------------------------------

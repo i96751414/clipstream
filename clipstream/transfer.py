@@ -22,6 +22,7 @@ from collections.abc import Callable
 from typing import IO, Never, Optional, Self
 
 from .stream import Connection, ConnectionError
+from .util import printable
 
 log = logging.getLogger("clipstream")
 
@@ -325,7 +326,7 @@ def _read_result(conn: Connection) -> list[str]:
             raise ValueError
     except (ValueError, TypeError, KeyError, RecursionError):
         raise RuntimeError(NO_ANSWER) from None
-    return ["".join(c if c.isprintable() else "?" for c in why) for why in skipped]
+    return [printable(why) for why in skipped]
 
 
 def recv_path(conn: Connection, dest: str = ".", progress: ProgressCB = None,
