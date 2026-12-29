@@ -33,7 +33,7 @@ def _run_pair(password=None, noise=False, size_a=40_000, size_b=25_000,
         while not stop_noise.is_set():
             time.sleep(rng.uniform(0.01, 0.04))
             if rng.random() < 0.5:
-                slot.write("garbage-" + str(rng.random()))
+                slot.write(b"garbage-%f" % rng.random())
 
     def sender(conn, data):
         conn.send(data)

@@ -1,14 +1,11 @@
 """Wire frame for the clipboard stream protocol.
 
-A frame is a small binary packet that is (optionally) encrypted, then
-base64-encoded and prefixed with an ASCII tag so both peers can cheaply
-recognise one of their own frames sitting on the clipboard and reject
-foreign content (e.g. a human pressing Ctrl+C) without a full decode.
-(base64 rather than base85: it is ~40x faster in CPython for ~7% more text.)
+A frame is a small binary packet that is (optionally) encrypted. `encoding` puts
+a tag before it, and turns it into what the transport can hold.
 
 Binary layout (big-endian), before optional encryption::
 
-    magic   4s   b'CST3'
+    magic   4s   b'CST4'
     version B    protocol version
     flags   B    bitfield (see F_* constants)
     src     B    role of the sender (0 = active/client, 1 = passive/server)
@@ -17,7 +14,7 @@ Binary layout (big-endian), before optional encryption::
     seq     I    sequence number of the segment carried here (if F_DATA/F_FIN)
     ack     I    cumulative ack: next segment index expected from the peer
     tx      I    transmission counter, unique per frame a peer writes. It
-                 orders frames and makes every retransmission distinct text, so
+                 orders frames and makes every retransmission distinct, so
                  clipboard-sync software can't drop it as "unchanged"
     echo    I    ``tx`` of the newest frame received from the peer; gives
                  unambiguous round-trip samples even after retransmissions
@@ -32,16 +29,14 @@ When a password is used the whole packet is encrypted-then-MAC'd (see
 
 from __future__ import annotations
 
-import base64
-import re
 import struct
 import zlib
 from typing import Optional, Protocol
 
-MAGIC = b"CST3"
-VERSION = 3
-TAG = "CS3:"  # ASCII prefix on the clipboard text; cheap foreign-content reject
-_ANY_TAG = re.compile(r"CS\d+:")
+from .encoding import Encoding, RAW, unwrap, wrap
+
+MAGIC = b"CST4"
+VERSION = 4  # and `encoding.TAG`
 
 # Flag bits.
 F_SYN = 0x01   # handshake (payload: options)
@@ -65,12 +60,6 @@ _OPTION = struct.Struct(">BH")  # number, length
 
 ROLE_ACTIVE = 0
 ROLE_PASSIVE = 1
-
-
-def looks_like_frame(text: str) -> bool:
-    """True if ``text`` was written by some clipstream peer, even one we can't
-    decode (different password or protocol version)."""
-    return bool(text) and _ANY_TAG.match(text) is not None
 
 
 def pack_options(options: dict[int, bytes]) -> bytes:
@@ -113,7 +102,7 @@ class Frame:
         self.payload = payload
 
     # -- encoding -----------------------------------------------------------
-    def pack(self, cipher: Optional[FrameCipher] = None) -> str:
+    def pack(self, cipher: Optional[FrameCipher] = None, encoding: Encoding = RAW) -> bytes:
         body = _HEADER.pack(
             MAGIC, VERSION, self.flags, self.src, self.session,
             self.seq, self.ack, self.tx, self.echo, len(self.payload),
@@ -121,15 +110,12 @@ class Frame:
         blob = body + _CRC.pack(zlib.crc32(body))
         if cipher is not None:
             blob = cipher.encrypt(blob)
-        return TAG + base64.b64encode(blob).decode("ascii")
+        return wrap(blob, encoding)
 
     @classmethod
-    def unpack(cls, text: str, cipher: Optional[FrameCipher] = None) -> Optional[Frame]:
-        if not text or not text.startswith(TAG):
-            return None
-        try:
-            blob = base64.b64decode(text[len(TAG):].rstrip(), validate=True)
-        except ValueError:
+    def unpack(cls, held: bytes, cipher: Optional[FrameCipher] = None) -> Optional[Frame]:
+        blob = unwrap(held)
+        if blob is None:
             return None
         if cipher is not None:
             plain = cipher.decrypt(blob)

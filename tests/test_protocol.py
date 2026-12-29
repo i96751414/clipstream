@@ -27,7 +27,7 @@ def test_lost_acks_oneway():
                 self.n += 1
                 if self.n % 3 == 0:
                     self.dropped += 1
-                    text = "a human pressed ctrl+c"
+                    text = b"a human pressed ctrl+c"
             super().write(text)
 
     for tokens in (True, False):
@@ -58,7 +58,7 @@ def test_oneway_noise():
 
         def noise():
             while not stop.wait(rng.uniform(0.01, 0.04)):
-                s.write(f"garbage {rng.random()}")
+                s.write(b"garbage %f" % rng.random())
 
         threading.Thread(target=noise, daemon=True).start()
         try:
@@ -180,7 +180,7 @@ def test_ghost_syn_is_not_a_connection():
 
 def test_active_giving_up_frees_passive():
     s = SharedSlot()
-    s.write("nothing yet")
+    s.write(b"nothing yet")
     b = Connection(Slot(s), active=False, **FAST)
     b.start()
     b._protocol.on_frame(Frame(flags=F_SYN, session=9 << 32, tx=1), None, 0.0)
@@ -219,7 +219,7 @@ def test_image_copied_over_a_frame_is_noticed():
             super().write(text)
             if self.armed:
                 self.armed = False
-                threading.Timer(0.05, self.slot.write, ("",)).start()
+                threading.Timer(0.05, self.slot.write, (b"",)).start()
 
     for tokens in (True, False):
         s = SharedSlot()
@@ -240,7 +240,7 @@ def test_clipboard_that_is_always_cleared():
     class Cleared(Slot):
         def write(self, text):
             super().write(text)
-            threading.Timer(0.002, self.slot.write, ("",)).start()
+            threading.Timer(0.002, self.slot.write, (b"",)).start()
 
     for pause, least, most in ((0.5, 9, 16), (0, 17, 1000)):
         # With a change counter, a clearing just before we read that goes unnoticed for long.
@@ -295,7 +295,7 @@ def test_hung_clipboard_does_not_block_api():
             return super().read()
 
     s = SharedSlot()
-    s.write("x")
+    s.write(b"x")
     a = Connection(Hung(s), active=True, **FAST)
     t0 = time.monotonic()
     raises(ConnectionTimeout, a.connect, 0.2)
@@ -332,7 +332,7 @@ def test_idle_connection_stays_up():
 
 def test_idle_connection_does_not_touch_what_was_copied():
     for tokens in (True, False):
-        for copied in ("the user's text", ""):       # "": something that isn't text
+        for copied in (b"the user's text", b""):       # "": something that isn't text
             slot = SharedSlot()
             a, b = connect(Slot(slot, tokens=tokens), Slot(slot, tokens=tokens),
                            idle_timeout=0.4, keep_copy=600)
@@ -357,7 +357,7 @@ def test_idle_connection_does_not_touch_what_was_copied():
 def test_what_was_copied_is_only_kept_for_so_long():
     slot = SharedSlot()
     a, b = connect(Slot(slot), Slot(slot), idle_timeout=0.4, keep_copy=1)
-    copy("copied", slot)
+    copy(b"copied", slot)
     b._stop.set()
     b._thread.join()
     t0 = time.monotonic()
@@ -375,7 +375,7 @@ def test_program_that_hangs_after_something_was_copied_from_it():
 
         def read(self):
             text = self.slot.read()
-            if self.hangs and text == "copied":
+            if self.hangs and text == b"copied":
                 raise TransportBusy("no answer")
             return text
 
@@ -383,14 +383,14 @@ def test_program_that_hangs_after_something_was_copied_from_it():
         slot = SharedSlot()
         ends = [Hanging(slot, tokens=False) for _ in range(2)]
         a, b = connect(*ends, idle_timeout=2, io_timeout=1, keep_copy=600)
-        copy("copied", slot)
+        copy(b"copied", slot)
         for t in ends:
             t.hangs = True
         time.sleep(lasts)
         for t in ends:
             t.hangs = False
         time.sleep(0.6)
-        assert (slot.read() == "copied") == (lasts < 1)   # a moment does no harm
+        assert (slot.read() == b"copied") == (lasts < 1)   # a moment does no harm
         a.send(b"x")
         assert b.recv(timeout=2) == b"x"
         a.abort(); b.abort()
@@ -404,7 +404,7 @@ def test_large_copy_is_not_read_all_the_time():
 
         def read(self):
             text = self.slot.read()
-            if text == "large":
+            if text == b"large":
                 t0 = time.monotonic()
                 time.sleep(0.02)
                 self.took.append(time.monotonic() - t0)
@@ -413,7 +413,7 @@ def test_large_copy_is_not_read_all_the_time():
     slot = SharedSlot()
     ta, tb = Slow(slot, tokens=False), Slow(slot, tokens=False)
     a, b = connect(ta, tb, keep_copy=600)
-    copy("large", slot)
+    copy(b"large", slot)
     before, t0 = len(ta.took), time.monotonic()
     wait_for(lambda: len(ta.took) >= before + 6)      # it does look again,
     reading = sum(ta.took[before:])
@@ -431,7 +431,7 @@ def test_what_we_send_does_not_wait_for_the_next_look_at_a_large_copy():
 
         def read(self):
             text = self.slot.read()
-            if text == "large":
+            if text == b"large":
                 time.sleep(0.1)
                 self.looked_at = time.monotonic()
             return text
@@ -439,7 +439,7 @@ def test_what_we_send_does_not_wait_for_the_next_look_at_a_large_copy():
     slot = SharedSlot()
     ta = Slow(slot, tokens=False)
     a, b = connect(ta, Slot(slot), keep_copy=600)
-    copy("large", slot)
+    copy(b"large", slot)
     seen = ta.looked_at
     wait_for(lambda: ta.looked_at != seen)            # the next look is half a second away
     before, t0 = ta.writes, time.monotonic()
@@ -543,13 +543,13 @@ def test_idle_connection_with_a_clipboard_each():
     """What was copied may reach only one of them, e.g. if the link doesn't pass on images."""
     ta, tb = synced_pair(0.01)
     a, b = connect(ta, tb, idle_timeout=0.4, keep_copy=600)
-    ta.slot.write("")
+    ta.slot.write(b"")
     time.sleep(1.2)
     a.send(b"still here")
     assert b.recv(timeout=2) == b"still here"
-    copy("copied", ta.slot, tb.slot)
+    copy(b"copied", ta.slot, tb.slot)
     time.sleep(1.0)
-    assert ta.slot.read() == tb.slot.read() == "copied"
+    assert ta.slot.read() == tb.slot.read() == b"copied"
     a.abort(); b.abort()
 
 

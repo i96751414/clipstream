@@ -49,7 +49,7 @@ fit in one frame. Duplicates are acknowledged again, never delivered again.
 round trip, with exponential backoff and jitter, so that two waiting peers don't keep colliding.
 
 **Numbered transmissions.** Every frame a peer writes has a new number. That keeps round-trip samples
-exact, exposes old frames, and makes retransmissions distinct text, so that sync tools don't skip them
+exact, exposes old frames, and makes retransmissions distinct, so that sync tools don't skip them
 as unchanged.
 
 **Flow control.** A receiver with 8 MiB of unread data asks the sender to pause. If that goes on sending, what
@@ -58,12 +58,24 @@ it sends is neither taken nor acknowledged.
 ## Wire format
 
 `frame.py` packs a binary header, the payload and a checksum, encrypts them if there is a
-[password](security.md), and writes them as base64 after the tag `CS3:`. The tag lets a peer cheaply
-reject foreign content, such as someone's Ctrl+C, without decoding it.
+[password](security.md). `encoding.py` turns the length of that packet (4 bytes) and the packet into what the place we
+write to can hold, after a tag that says how:
+
+| tag | what follows | written to what can hold |
+|---|---|---|
+| `CS4:R:` | length and packet as they are | any bytes: files |
+| `CS4:B:` | base64 of them | ASCII text: clipboards and [commands](via.md#commands) |
+
+A transport only says what it can hold. To read, only the tag counts, as one side may use a file and the other
+commands for the same place. The tag also lets a peer cheaply reject foreign content, such as someone's Ctrl+C,
+without decoding it. Some tools add a line end. The length shows where the packet ends, as its last byte may look like
+one too.
+
+The packet:
 
 | field | bytes | meaning |
 |---|---:|---|
-| `magic` | 4 | `CST3` |
+| `magic` | 4 | `CST4` |
 | `version` | 1 | protocol version |
 | `flags` | 1 | see below |
 | `src` | 1 | role of the sender: 0 = active, 1 = passive. So a peer never mistakes its own frame for the other's |
@@ -175,7 +187,8 @@ happen now and then.
 
 | | |
 |---|---|
-| [`frame.py`](../clipstream/frame.py) | the wire format |
+| [`encoding.py`](../clipstream/encoding.py) | how a packet is stored: raw or as base64 |
+| [`frame.py`](../clipstream/frame.py) | the wire format of a packet |
 | [`protocol.py`](../clipstream/protocol.py) | the state machine: what a frame means, what to write next |
 | [`timer.py`](../clipstream/timer.py) | when to retransmit |
 | [`pacing.py`](../clipstream/pacing.py) | when to hold a frame back for a moment, and when to look less often |

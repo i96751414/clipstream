@@ -31,17 +31,18 @@ like without asking.** They overwrite the user's real clipboard. Use the models 
 Dependencies point inwards, from the edges to the core:
 
 ```
-cli ──> transfer, pipe ──> stream ──> frame, secure, transport
- ├────> forward ──> mux ─────┘                            │
- │         └──────> socks                                 │
- ├────> clipboard (platform adapters) ──> command ────────┤
- ├────> via (files, commands) ──> command, frame ─────────┘
+cli ──> transfer, pipe ──> stream ──> frame, secure, encoding, transport
+ ├────> forward ──> mux ─────┘                                    │
+ │         └──────> socks                                         │
+ ├────> clipboard (platform adapters) ──> command ────────────────┤
+ ├────> via (files, commands) ──> command, encoding (its tag) ────┘
  └────> console, bootstrap, transport (its errors)
 ```
 
 | module | its one job |
 |---|---|
-| `frame` | wire format: bytes <-> clipboard text. No I/O, no state |
+| `encoding` | how a frame's packet is stored: the encodings, their tags, and which one fits what a transport holds |
+| `frame` | wire format of a packet: `Frame` <-> bytes. No I/O, no state |
 | `secure` | encryption of a frame's bytes |
 | `stream` | `Connection`: public API, engine thread, locking; wires up the parts below |
 | `protocol` | the state machine: what a frame means, what to write next. No I/O, threads or clock |
@@ -49,7 +50,7 @@ cli ──> transfer, pipe ──> stream ──> frame, secure, transport
 | `segment` | cutting and compressing the stream into segments, from a `Source` |
 | `timer` | when to retransmit |
 | `pacing` | when to hold back an ACK, a rewrite or a quick second frame, and when to look less often |
-| `link` | reading and writing frames through a `Transport`, and how much of a text that takes |
+| `link` | reading and writing frames through a `Transport`, and how much of what it holds that takes |
 | `transport` | the port: what the core needs from a clipboard, and its errors |
 | `command` | running a command for `clipboard` and `via`: only for so long, and only so much of its output |
 | `clipboard` | platform back ends behind `Backend`, and the real `Transport` |
@@ -66,8 +67,10 @@ cli ──> transfer, pipe ──> stream ──> frame, secure, transport
 `tests/test_architecture.py` enforces this. New modules must be added there; do not add
 exceptions to `KNOWN`.
 
-- The core knows the clipboard only as a `Transport`. Anything that
+- The core knows the clipboard only as a `Transport`, which carries bytes. Anything that
   differs per platform stays in `clipboard.py`.
+- A transport says what it can hold (`Holds`), and stores bytes as they are. Only `encoding`
+  knows how a frame is made to fit, and only `link` asks for it.
 - Add behaviour with a new class behind an existing interface (a `Backend`, a
   `Transport`), not with platform or mode checks in the core.
 - Keep `Connection` to threads, locks and the public API. Protocol decisions go in
@@ -88,7 +91,7 @@ and the modules only it uses).
   segment in flight per direction. No sliding window.
 - A frame carries everything its sender still needs to say (unacked segment and
   cumulative ACK), so overwriting an older frame loses nothing.
-- Every write is distinct text (`tx`), or sync tools drop it as unchanged.
+- Every write is distinct (`tx`), or sync tools drop it as unchanged.
 - End of stream is only reported if the peer's FIN arrived in order. Every failure raises.
 - Only the engine thread touches the transport. Clipboard access, compression and
   encoding happen without the lock held.

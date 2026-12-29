@@ -3,8 +3,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from clipstream.encoding import RAW, looks_like_frame, wrap
 from clipstream.frame import (
-    F_ACK, F_DATA, Frame, OPT_SERVICE, TAG, looks_like_frame, pack_options, unpack_options,
+    F_ACK, F_DATA, Frame, OPT_SERVICE, pack_options, unpack_options,
 )
 from clipstream.secure import Cipher
 
@@ -12,13 +13,13 @@ from clipstream.secure import Cipher
 def test_roundtrip_plain():
     f = Frame(flags=F_DATA | F_ACK, src=1, session=4242, seq=7, ack=3,
               payload=b"hello world" * 100, tx=12, echo=34)
-    text = f.pack()
-    assert text.startswith(TAG)
-    g = Frame.unpack(text)
+    raw = f.pack()
+    assert raw.startswith(RAW.tag)
+    g = Frame.unpack(raw)
     assert g is not None
     assert (g.flags, g.src, g.session, g.seq, g.ack, g.tx, g.echo, g.payload) == \
            (f.flags, f.src, f.session, f.seq, f.ack, f.tx, f.echo, f.payload)
-    assert Frame.unpack(text + "\r\n") is not None  # appended by some tools
+    assert Frame.unpack(raw + b"\r\n") is not None  # appended by some tools
 
 
 def test_options():
@@ -29,25 +30,23 @@ def test_options():
         assert unpack_options(pack_options({OPT_SERVICE: b"send"})[:-n]) == {}
 
 
-def test_foreign_text_rejected():
-    assert Frame.unpack("just some clipboard text") is None
-    assert Frame.unpack("") is None
-    assert Frame.unpack(TAG + "!!!not-base64!!!") is None
+def test_foreign_content_rejected():
+    for foreign in (b"just some clipboard text", b"", RAW.tag, wrap(b""), wrap(b"x" * 100)):
+        assert Frame.unpack(foreign) is None, foreign
 
 
 def test_foreign_and_undecodable_told_apart():
-    assert not looks_like_frame("just some clipboard text")
-    assert not looks_like_frame(None)
-    assert looks_like_frame("CS2:from-an-older-version")
+    assert not looks_like_frame(b"just some clipboard text") and not looks_like_frame(b"")
+    assert looks_like_frame(b"CS3:from-an-older-version")
     assert looks_like_frame(Frame().pack(Cipher(b"other password")))
 
 
 def test_corruption_detected():
-    text = Frame(flags=F_DATA, session=1, seq=1, payload=b"abcdef").pack()
-    for i in range(len(text)):
-        bad = text[:i] + ("A" if text[i] != "A" else "B") + text[i + 1:]
-        assert Frame.unpack(bad) is None, i
-        assert Frame.unpack(text[:i]) is None, i
+    raw = Frame(flags=F_DATA, session=1, seq=1, payload=b"abcdef").pack()
+    for i in range(len(raw)):
+        for bit in range(8):
+            assert Frame.unpack(raw[:i] + bytes([raw[i] ^ 1 << bit]) + raw[i + 1:]) is None, i
+        assert Frame.unpack(raw[:i]) is None, i
 
 
 def test_encrypted_roundtrip_and_auth():
@@ -56,10 +55,10 @@ def test_encrypted_roundtrip_and_auth():
     c3 = Cipher(b"wrong password")
     f = Frame(flags=F_DATA | F_ACK, src=0, session=99, seq=5, ack=2,
               payload=os.urandom(5000))
-    text = f.pack(c1)
-    assert Frame.unpack(text, c2).payload == f.payload   # right key decrypts
-    assert Frame.unpack(text, c3) is None                # wrong key: auth fails
-    assert Frame.unpack(text) is None                    # no key on ciphertext
+    raw = f.pack(c1)
+    assert Frame.unpack(raw, c2).payload == f.payload   # right key decrypts
+    assert Frame.unpack(raw, c3) is None                # wrong key: auth fails
+    assert Frame.unpack(raw) is None                    # no key on ciphertext
 
 
 def test_encrypted_data_cannot_be_changed():

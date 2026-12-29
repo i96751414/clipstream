@@ -1,6 +1,7 @@
 """A file or commands instead of the clipboard."""
 import contextlib
 import errno
+import io
 import os
 import shutil
 import stat
@@ -15,25 +16,28 @@ import _util
 from _util import FAST, SharedSlot, Slot, connect, main, one_way, raises, rand_bytes, wait_for
 
 import clipstream
-from clipstream import via
+from clipstream import command, via
+from clipstream.encoding import BASE64, looks_like_frame
 from clipstream.frame import F_ACK, Frame, ROLE_ACTIVE
 from clipstream.link import FrameLink
-from clipstream.transport import Transport, TransportBusy, TransportError
+from clipstream.transport import Holds, Transport, TransportBusy, TransportError
 from clipstream.via import ViaTransport
 
 WINDOWS = sys.platform == "win32"
 PROJECT = os.path.dirname(os.path.dirname(via.__file__))
 FRAME = Frame(flags=F_ACK, tx=1).pack()
+TEXT = Frame(flags=F_ACK, tx=1).pack(encoding=BASE64)
 
 TOOL = '''
 import os, sys, time
 what, path = sys.argv[1:3]
 if what == "get":                       # like redis-cli, adds a line end
     try:
-        with open(path) as fh:
-            print(fh.read())
+        with open(path, "rb") as fh:
+            held = fh.read()
     except OSError:
-        print()
+        held = b""
+    sys.stdout.buffer.write(held + os.linesep.encode())
 elif what == "set":
     with open(path + ".new", "w") as fh:
         fh.write(sys.stdin.read())
@@ -120,7 +124,7 @@ def test_file():
     put(path, b"")
     assert t.read() is None                     # someone is about to write it
     put(path, b"\xff\xfe other \n")
-    assert "other" in t.read()
+    assert t.read() == b"\xff\xfe other \n"
     assert os.listdir(os.path.dirname(path)) == ["slot"]
     assert clipstream.ViaTransport is ViaTransport
 
@@ -131,7 +135,7 @@ def test_token_of_a_file():
     with mock.patch.object(via, "time", mock.Mock(monotonic=lambda: now)):
         t = ViaTransport("file:" + path)
         seen = t.token()
-        for text in (FRAME, FRAME, FRAME + "\n"):       # also if it is the same
+        for text in (FRAME, FRAME, FRAME + b"\n"):       # also if it is the same
             t.write(text)
             assert t.token() != seen
             seen = t.token()
@@ -147,14 +151,14 @@ def test_what_cannot_be_a_slot():
     assert "no such folder" in str(raises(TransportError, ViaTransport, f"file:{where}/no/slot"))
     assert "not a file" in str(raises(TransportError, ViaTransport, f"file:{where}"))
     path = os.path.join(where, "thesis.txt")
-    for precious in (b"years of work", b"x" * 100):
+    for precious in (b"years of work", b"x" * 100, b" \n"):
         put(path, precious)
         assert "would be lost" in str(raises(TransportError, ViaTransport, "file:" + path))
         other = "file:" + os.path.join(where, "slot")
         assert "would be lost" in str(raises(TransportError, ViaTransport, other, "file:" + path))
         ViaTransport("file:" + path, other)     # we would only read it
         assert content(path) == precious
-    for fine in (b"", FRAME.encode(), b"CS2:an older version"):
+    for fine in (b"", FRAME, b"CS3:an older version"):
         put(path, fine)
         ViaTransport("file:" + path)
     if not WINDOWS:
@@ -176,7 +180,7 @@ def test_file_that_we_cannot_read_is_not_replaced():
         raises(TransportError, ViaTransport, "file:" + path)
         raises(TransportError, ViaTransport, f"file:{path}.other", "file:" + path)
 
-    put(path + ".slot", FRAME.encode())         # Windows, while the peer replaces it
+    put(path + ".slot", FRAME)         # Windows, while the peer replaces it
     real, left = os.open, [denied] * 3
 
     def busy(*args):
@@ -196,7 +200,7 @@ def test_slot_that_becomes_a_folder():
     free = os.dup(0)
     os.close(free)
     for _ in range(5):
-        assert t.read() == ""
+        assert t.read() == b""
         assert "can't write" in str(raises(TransportBusy, t.write, FRAME))
     after = os.dup(0)
     os.close(after)
@@ -212,15 +216,11 @@ def test_part_of_a_file():
     assert t.reads_part
     assert t.read() == t.read(size) == t.read(size + 1) == FRAME
     assert t.read(5) == t.read(5) == FRAME[:5]  # always from the beginning
-    with mock.patch.object(via.command, "read_from", return_value=b"CS3:") as read:
+    with mock.patch.object(via.command, "read_from", return_value=b"CS4:B:") as read:
         ViaTransport("file:" + path)            # to see what it holds, the start is enough
-        assert read.call_args.args[1] == 1024
-    with open(path, "a", newline="") as fh:     # as an editor or a command adds it
-        fh.write("\r\n")
-    assert t.read() == t.read(size + 3) == t.read(size) == FRAME
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("a\N{EURO SIGN}")
-    assert t.read(2) == "a\N{REPLACEMENT CHARACTER}" and t.read(4) == "a\N{EURO SIGN}"
+        assert read.call_args.args[1] < 2000
+    put(path, FRAME + b"\r\n")                  # by a command of the other side
+    assert t.read(size) == FRAME and Frame.unpack(t.read()).tx == 1
 
 
 def test_large_file_that_is_no_frame():
@@ -229,15 +229,14 @@ def test_large_file_that_is_no_frame():
         with open(path, "w", newline="") as fh:
             fh.write(text)
         assert "something else" in str(raises(TransportError, ViaTransport, "file:" + path))
-        with open(path, newline="") as fh:
-            assert fh.read() == text
+        assert content(path) == text.encode()
     os.remove(path)
     t = ViaTransport("file:" + path)
     frames = FrameLink(t, ROLE_ACTIVE, None, 5)
     with open(path, "w", newline="") as fh:
         fh.write(text)
     assert frames.read() is None and frames.take_clobbered()
-    assert t.read(50) == "\n" * 50 and t.read() == text
+    assert t.read(50) == b"\n" * 50 and t.read() == text.encode()
 
 
 def test_file_that_is_in_use():
@@ -249,7 +248,7 @@ def test_file_that_is_in_use():
     assert t.read() is None and os.listdir(os.path.dirname(t._in.path)) == []
     t.write(FRAME)
     with mock.patch.object(os, "replace", side_effect=OSError(errno.EIO, "in use")):
-        raises(TransportBusy, t.write, FRAME + "x")
+        raises(TransportBusy, t.write, FRAME + b"x")
     assert t.read() == FRAME                    # only written in place if it has to be
 
 
@@ -285,7 +284,7 @@ def test_write_gets_its_turn_while_the_file_is_read():
             failed = 0
             for i in range(20):
                 try:
-                    t.write(FRAME + str(i))
+                    t.write(FRAME + b"%d" % i)
                 except TransportBusy:
                     failed += 1
     finally:
@@ -312,7 +311,7 @@ def test_named_pipe_does_not_block_us():
     t = ViaTransport("file:" + path)
     os.mkfifo(path)
     t0 = time.monotonic()
-    assert t.read() == ""
+    assert t.read() == b""
     with mock.patch.object(os, "replace", side_effect=PermissionError(errno.EPERM, "not yours")):
         raises(TransportBusy, t.write, FRAME)
     assert time.monotonic() - t0 < 1
@@ -346,7 +345,7 @@ def test_group_of_a_shared_slot_is_kept():
     if WINDOWS:
         return
     path = slot()
-    put(path, FRAME.encode())
+    put(path, FRAME)
     os.chmod(path, 0o640)
     t = ViaTransport("file:" + path)
     calls, (_, me, group) = [], t._out._access
@@ -366,7 +365,7 @@ def test_slot_of_a_group_that_we_are_not_in():
     for was, now in ((0o644, 0o644), (0o664, 0o644), (0o660, 0o600), (0o666, 0o666),
                      (0o604, 0o600)):
         for why in (errno.EPERM, errno.EINVAL):         # the second is for one that a
-            put(path, FRAME.encode())                   # container can't express
+            put(path, FRAME)                   # container can't express
             os.chmod(path, was)
             t = ViaTransport("file:" + path)
             t._out._access = was, os.getuid(), t._out._access[2] + 1
@@ -381,7 +380,7 @@ def test_owner_is_kept_if_we_may():
     if WINDOWS:
         return
     path = slot()
-    put(path, FRAME.encode())
+    put(path, FRAME)
     t = ViaTransport("file:" + path)
     mode, me, group = t._out._access
     t._out._access = mode, me + 1, group
@@ -411,14 +410,14 @@ def test_drive_without_permissions():
     path = slot()
     for error in (errno.EPERM, errno.ENOTSUP, errno.ENOSYS):
         for new_ones, in_place in ((0o777, False), (0o700, True)):
-            put(path, FRAME.encode())
+            put(path, FRAME)
             with (mock.patch.object(os, "stat", shows(os.stat, 0o777)),
                   mock.patch.object(os, "fstat", shows(os.fstat, new_ones)),
                   mock.patch.object(os, "fchmod", side_effect=OSError(error, "can't"))):
                 t = ViaTransport("file:" + path)
                 before = os.stat(path).st_ino
-                t.write(FRAME + "x")
-                assert t.read() == FRAME + "x"
+                t.write(FRAME + b"x")
+                assert t.read() == FRAME + b"x"
                 assert (os.stat(path).st_ino == before) == in_place, (error, new_ones)
             assert os.listdir(os.path.dirname(path)) == ["slot"]
 
@@ -428,7 +427,7 @@ def test_only_the_slot_gets_its_permissions():
     if WINDOWS:
         return
     path, victim = slot(), slot()
-    put(path, FRAME.encode())
+    put(path, FRAME)
     os.chmod(path, 0o6777)
     t = ViaTransport("file:" + path)
     put(victim, b"secret")
@@ -450,7 +449,7 @@ def test_only_the_slot_gets_its_permissions():
     assert swapped and access(victim) == 0o600
 
     os.unlink(path)                             # it has become the link
-    put(path, FRAME.encode())
+    put(path, FRAME)
     os.chmod(path, 0o6777)
     ViaTransport("file:" + path).write(FRAME)
     assert access(path) == 0o666                # nobody has to run it
@@ -462,7 +461,7 @@ def test_private_slot_is_never_open_to_others():
     path, seen, stop = slot(), set(), threading.Event()
     old = os.umask(0o022)
     try:
-        put(path, FRAME.encode())
+        put(path, FRAME)
         os.chmod(path, 0o600)
         t = ViaTransport("file:" + path)
 
@@ -474,7 +473,7 @@ def test_private_slot_is_never_open_to_others():
         watcher = threading.Thread(target=watch)
         watcher.start()
         for _ in range(5):
-            t.write("x" * 20_000_000)
+            t.write(b"x" * 20_000_000)
         real = os.fstat                         # from the start, as a file stays open to
                                                 # whoever has opened it
 
@@ -526,11 +525,11 @@ def test_between_real_users():
                     with user(*people[me]):
                         ends[me] = ViaTransport("file:" + path)
                 for me, peer in ((a, b), (b, a), (a, b)):
-                    text = f"{FRAME}{session}{me}"
+                    sent = Frame(flags=F_ACK, tx=session, payload=me.encode()).pack()
                     with user(*people[me]):
-                        ends[me].write(text)
+                        ends[me].write(sent)
                     with user(*people[peer]):
-                        assert ends[peer].read() == text, (a, b, session)
+                        assert ends[peer].read() == sent, (a, b, session)
 
     for me, peer in (("one", "root"), ("root", "one")):
         path = at(0o777)                        # nobody but its owner, and root
@@ -543,9 +542,9 @@ def test_between_real_users():
                 ends[name] = ViaTransport("file:" + path)
         for a, b in ((me, peer), (peer, me), (me, peer)):
             with user(*people[a]):
-                ends[a].write(FRAME + a)
+                ends[a].write(FRAME + a.encode())
             with user(*people[b]):
-                assert ends[b].read() == FRAME + a
+                assert ends[b].read() == FRAME + a.encode()
             assert access(path) == 0o600
 
     path = at(0o1777)                           # like /tmp
@@ -572,13 +571,13 @@ def test_slot_that_may_be_written_but_not_replaced():
     if WINDOWS:
         return
     path = slot()
-    put(path, b"CS3:" + b"x" * 1000)
+    put(path, b"CS4:B:" + b"x" * 1000)
     t = ViaTransport("file:" + path)
     denied = PermissionError(errno.EPERM, "not yours")
     with mock.patch.object(os, "replace", side_effect=denied):
         inode = os.stat(path).st_ino
         t.write(FRAME)
-        assert content(path) == FRAME.encode() and os.stat(path).st_ino == inode
+        assert content(path) == FRAME and os.stat(path).st_ino == inode
         assert os.listdir(os.path.dirname(path)) == ["slot"]
         os.unlink(path)
         assert "not yours" in str(raises(TransportBusy, t.write, FRAME))    # there is none
@@ -597,7 +596,7 @@ def test_slot_that_may_be_written_but_not_replaced():
     if os.geteuid() == 0:
         return                                  # may do anything
     os.unlink(path)
-    put(path, FRAME.encode())
+    put(path, FRAME)
     os.chmod(os.path.dirname(path), 0o555)
     try:
         ta, tb = ViaTransport("file:" + path), ViaTransport("file:" + path)
@@ -608,14 +607,92 @@ def test_slot_that_may_be_written_but_not_replaced():
         os.chmod(os.path.dirname(path), 0o755)
 
 
+@contextlib.contextmanager
+def only_in_place(look):
+    """The file can't be replaced. Calls ``look`` after each change to it, also halfway through."""
+    class Watched(io.FileIO):
+        def write(self, data):
+            half = len(data) // 2
+            for part in (data[:half], data[half:]):
+                super().write(part)
+                look()
+            return len(data)
+
+        def truncate(self, size=None):
+            done = super().truncate(size)
+            look()
+            return done
+
+    denied = PermissionError(errno.EPERM, "not yours")
+    with mock.patch.object(os, "replace", side_effect=denied), \
+            mock.patch.object(via, "open", create=True,
+                              new=lambda fd, mode: (Watched if mode == "wb" else open)(fd, mode)):
+        yield
+
+
+def frame_of(size, tx):
+    return Frame(flags=F_ACK, tx=tx, payload=rand_bytes(size)).pack()
+
+
+def test_answer_to_a_frame_written_in_place_stays():
+    """The peer may answer as soon as it can read the new frame. Whatever the sizes, we must
+    not change the file after that."""
+    if WINDOWS:
+        return
+    for old, new, answer in ((5000, 100, 3000), (3000, 5000, 6000), (100, 100, 100)):
+        path, reply, answered = slot(), frame_of(answer, 3), []
+        ours, peer = ViaTransport("file:" + path), ViaTransport("file:" + path)
+        ours.write(frame_of(old, 1))
+
+        def look(peer=peer, path=path, reply=reply, answered=answered):
+            seen = Frame.unpack(peer.read() or b"")
+            if seen is not None and seen.tx == 2:
+                put(path, reply)
+                answered.append(True)
+
+        with only_in_place(look):
+            ours.write(frame_of(new, 2))
+        assert answered == [True] and content(path) == reply
+
+
+def test_frame_written_in_place_is_noticed():
+    """If the peer has seen a part of it, it must see that there is more now. The time of the
+    file doesn't always tell: it is set when a write starts, and may be coarse."""
+    if WINDOWS:
+        return
+    new = frame_of(3000, 2)
+    for old in (b"", frame_of(100, 1), frame_of(3000, 1), frame_of(5000, 1)):
+        path, seen = slot(), []
+        put(path, old)
+        ours, peer = ViaTransport("file:" + path), ViaTransport("file:" + path)
+
+        def look(path=path, peer=peer, seen=seen):
+            os.utime(path, (1, 1))
+            seen.append((peer.token(), peer.read()))
+
+        with only_in_place(look), mock.patch.object(via.FileSlot, "RECHECK", 1e9):
+            ours.write(new)
+        done, held = seen[-1]
+        assert held == new
+        # While it reads as nothing, `FrameLink` looks again anyway.
+        parts = [token for token, held in seen if held not in (None, old, new)]
+        assert parts and done not in parts, len(old)
+        # Else the peer would take it for something else that has been copied.
+        assert all(held is None or looks_like_frame(held) for _, held in seen), len(old)
+
+
 # -- commands ----------------------------------------------------------------------
 def test_commands():
     path, cmd = slot(), tool()
     t = ViaTransport(cmd("get", path), cmd("set", path))
     assert (t.name, t.poll, t.same_slot, t.token()) == ("cmd", 0.03, False, None)
     assert t.read() is None
-    t.write(FRAME)
-    assert t.read() == FRAME                    # without the line end that it adds
+    t.write(TEXT)
+    assert content(path) == TEXT
+    assert t.read() == TEXT + os.linesep.encode() and Frame.unpack(t.read()).tx == 1
+    put(path, FRAME)                            # if the other side uses it as a file
+    assert Frame.unpack(t.read()).tx == 1
+    t.write(TEXT)
     assert t.token() is None
 
     t = ViaTransport(cmd("get", path), cmd("set", path), cmd("stamp", path))
@@ -672,8 +749,8 @@ def test_commands_do_not_get_at_our_standard_files():
         sys.path.insert(0, {PROJECT!r})
         from clipstream.via import ViaTransport
         t = ViaTransport({tool()("echo")!r}, {tool()("echo")!r})
-        t.write("frame")
-        assert t.read() == "got ", t.read()
+        t.write(b"CS4:R:0000frame")
+        assert t.read().rstrip() == b"got", t.read()
         assert sys.stdin.read() == "data"
         print("output")"""
     p = subprocess.run([sys.executable, "-c", code], input="data", capture_output=True,
@@ -704,12 +781,12 @@ def test_commands_that_hang():
     with mock.patch.object(via, "COMMAND_TIMEOUT", 0.5):
         t0 = time.monotonic()
         # Not all of the large one fits in a pipe.
-        for call in (t.read, lambda: t.write("x" * 1_000_000), t.token, leaving.read,
+        for call in (t.read, lambda: t.write(b"x" * 1_000_000), t.token, leaving.read,
                      lingering.read):
             assert "did not respond" in str(raises(TransportBusy, call))
         assert 2.4 < time.monotonic() - t0 < 3.6
     with mock.patch.object(threading, "excepthook") as failed:
-        leaving.write("x" * 1_000_000)          # it isn't read, but it did succeed
+        leaving.write(b"x" * 1_000_000)          # it isn't read, but it did succeed
     assert not failed.called
 
 
@@ -771,13 +848,14 @@ def test_command_line_tool_leaves_no_command():
 
 def test_part_of_what_a_command_prints():
     path = slot()
-    with open(path, "w") as fh:
-        fh.write("\n" * 9)
+    put(path, b"\n" * 50)
     t = ViaTransport(tool()("get", path), "cmd:x")
-    assert t.read(1) == "\n" * (not WINDOWS) + "\r" * WINDOWS   # not nothing: there may be more
-    assert t.read() is None
+    assert t.read(1) == b"\n"                   # not nothing: there may be more
+    assert t.read() is None and t.read(100) is None
     t = ViaTransport(tool()("flood"), "cmd:x")
-    assert t.read(1000) == "x" * 1000
+    with mock.patch.object(command, "into", wraps=command.into) as into:
+        assert t.read(1000) == b"x" * 1000
+        assert into.call_args.args[1] == 1000   # and it doesn't get all of it first
 
 
 def test_command_line():
@@ -797,6 +875,13 @@ def test_command_line():
 
 
 # -- one slot or two ---------------------------------------------------------------
+def test_what_they_hold():
+    a, cmd = "file:" + slot(), "cmd:x"
+    for source, target, holds in ((a, a, Holds.BYTES), (cmd, a, Holds.BYTES),
+                                  (a, cmd, Holds.ASCII), (cmd, cmd, Holds.ASCII)):
+        assert ViaTransport(source, target).holds is holds      # where we write to
+
+
 def test_which_are_the_same_slot():
     where = folder()
     a, b = f"file:{where}/a", f"file:{where}/b"
@@ -844,7 +929,7 @@ def test_own_frame_in_what_turns_out_to_be_one_slot():
         link = FrameLink(Two(slot, slot, tokens), ROLE_ACTIVE, None, 15)
         assert link.write(Frame(flags=F_ACK, session=7, tx=1))
         assert link.read() is None and not link.take_clobbered()
-        slot.write("copied")
+        slot.write(b"copied")
         assert link.read() is None and link.take_clobbered()
 
 
@@ -894,7 +979,7 @@ def test_foreign_content():
     path = slot()
     t = ViaTransport("file:" + path)
     a, b = connect(t, ViaTransport("file:" + path), **FAST)
-    for junk in (b"hello", b"", b"CS3:AAAA", bytes(1000), b"CS3:" + b"A" * 5_000_000):
+    for junk in (b"hello", b"", b"CS4:B:AAAA", bytes(1000), b"CS4:B:" + b"A" * 5_000_000):
         for _ in range(100):                    # Windows, while the other side has it open
             with contextlib.suppress(PermissionError):
                 put(path, junk)
@@ -959,8 +1044,8 @@ def test_no_helpers_are_left():
     t = ViaTransport(cmd("get", path), cmd("set", path), cmd("stamp", path))
     before = threading.active_count()
     for _ in range(5):
-        t.write(FRAME)
-        assert t.token() and t.read() == FRAME
+        t.write(TEXT)
+        assert t.token() and t.read().startswith(TEXT)
     assert threading.active_count() <= before
 
 

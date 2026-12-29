@@ -32,6 +32,7 @@ MIN_CAUGHT = 0.8  # some mutants change nothing that matters, such as a wait of 
 # before them don't.
 ENGINE = ["frame", "engine", "stream", "protocol"]
 TESTS = {
+    "encoding": ["encoding", "frame", "engine"],
     "frame": ENGINE,
     "secure": ["frame", "stream"],
     "buffers": ENGINE,

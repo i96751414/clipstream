@@ -119,7 +119,7 @@ def test_receiver_after_failed_sender():
     b = Bench()
     b.make(1000)
     finish(b.cli("send", b.src, connect=0.5), 1, "handshake timed out")
-    with open(b.path("clip")) as fh:  # no connection request left behind
+    with open(b.path("clip"), "rb") as fh:  # no connection request left behind
         assert Frame.unpack(fh.read()).flags & F_RST
     r = b.cli("recv", "--dest", b.dst)
     time.sleep(0.5)
@@ -417,7 +417,7 @@ def test_peer_is_told_even_if_nobody_sees_our_messages():
     p.stderr.close()
     p.send_signal(signal.SIGHUP)
     assert p.wait(5) == 130
-    with open(b.path("clip")) as fh:  # no connection request left behind
+    with open(b.path("clip"), "rb") as fh:  # no connection request left behind
         assert Frame.unpack(fh.read()).flags & F_RST
 
 

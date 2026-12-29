@@ -75,21 +75,21 @@ METRICS = {
 
 # -- what is measured (runs in a child process) ------------------------------
 class SlowSlot:
-    """One peer's view of the shared clipboard."""
+    """One peer's view of the shared clipboard: a `Backend`, which holds text."""
     jitter = 0.0  # see --jitter
 
     def __init__(self, shared, tokens, op):
         self.shared, self.tokens, self.op = shared, tokens, op
         self.reads = self.writes = 0
 
-    def read(self):
+    def read(self, n=None):
         # The text is fetched somewhere in between. Taking it at the end would let a
         # peer that is always reading see each frame early, faster than is possible.
         self.spend(self.op / 2)
         text = self.shared["text"]
         self.spend(self.op / 2)
         self.reads += 1
-        return text
+        return text and text[:n]
 
     def spend(self, seconds):
         time.sleep(seconds * random.uniform(1 - self.jitter, 1 + self.jitter))
@@ -136,8 +136,8 @@ def make_pair(tokens, op, mtu):
     ends = SlowSlot(shared, tokens, op), SlowSlot(shared, tokens, op)
     # Same settings as the command line tool. (Older versions always polled every 30 ms.)
     platform = clipboard.WindowsBackend if tokens else clipboard.Backend
-    a, b = (Connection(t, active=t is ends[0], poll=getattr(platform, "poll", 0.03),
-                       mtu=mtu * 1024) for t in ends)
+    a, b = (Connection(clipboard.ClipboardTransport(t), active=t is ends[0],
+                       poll=getattr(platform, "poll", 0.03), mtu=mtu * 1024) for t in ends)
     return ends, a, b
 
 
@@ -304,8 +304,10 @@ def measure_via(name, op, mtu, scale):
 
 
 def measure_frames(mtu):
-    """Best time to encode/decode one full frame."""
-    from clipstream.frame import F_DATA, Frame
+    """Best time to encode/decode one full frame, to and from the text on a clipboard."""
+    from clipstream.clipboard import ClipboardTransport
+    from clipstream.frame import F_DATA, Frame, ROLE_ACTIVE, ROLE_PASSIVE
+    from clipstream.link import FrameLink
     from clipstream.secure import Cipher
 
     def best(fn):
@@ -319,9 +321,12 @@ def measure_frames(mtu):
     out = {}
     frame = Frame(flags=F_DATA, payload=random.Random(1).randbytes(mtu * 1024))
     for name, cipher in (("plain", None), ("encrypted", Cipher(b"benchmark"))):
-        text = frame.pack(cipher)
-        out[f"pack/{name}"] = best(lambda c=cipher: frame.pack(c))
-        out[f"unpack/{name}"] = best(lambda c=cipher, t=text: Frame.unpack(t, c))
+        slot = ClipboardTransport(SlowSlot({"text": None, "n": 0, "lock": threading.Lock()},
+                                           False, 0))
+        out[f"pack/{name}"] = best(
+            lambda c=cipher, t=slot: FrameLink(t, ROLE_ACTIVE, c, 1).write(frame))
+        out[f"unpack/{name}"] = best(
+            lambda c=cipher, t=slot: FrameLink(t, ROLE_PASSIVE, c, 1).read())
     return out
 
 

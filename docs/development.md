@@ -100,9 +100,10 @@ flowchart LR
     cli --> transfer & pipe & forward & clipboard & via & console & bootstrap & transport
     forward --> mux & socks
     transfer & pipe & forward & mux --> stream
-    stream --> frame & secure & transport
+    stream --> frame & secure & transport & encoding
+    frame --> encoding --> transport
     clipboard & via --> command & transport
-    via --> frame
+    via --> encoding
 ```
 
 `stream` stands for the whole engine here: `Connection`, and the modules only it uses (`protocol`,

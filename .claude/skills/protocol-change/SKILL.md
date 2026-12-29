@@ -11,7 +11,7 @@ resurface. Work through this in order.
 1. **State the change**: which invariant in `CLAUDE.md` it touches and why it still holds.
    If one no longer holds, stop and ask the user.
 2. **Compatibility.** Can an unchanged peer misread the new frames, or the other way round?
-   Then bump `VERSION`, `MAGIC` and `TAG` in `frame.py` together, and `__version__`. That
+   Then bump `VERSION` and `MAGIC` in `frame.py` and `TAG` in `encoding.py` together, and `__version__`. That
    includes any change to the header, flag meanings, compression or key derivation.
    Mixed versions must fail with the "different password or version?" hint, not hang.
 3. **Walk the failures** for each new or changed frame. What happens if it is
@@ -29,4 +29,4 @@ resurface. Work through this in order.
 6. **Look for flakiness**: run `python3 tests/test_protocol.py` five times. A test that
    fails once is a bug until explained. Never fix it by only raising a timeout.
 7. **Run the `perf-check` skill.** More writes or reads per transfer is a regression.
-8. **Update** the layout in the `frame.py` docstring, and `docs/protocol.md`.
+8. **Update** the layout in the docstrings of `frame.py` and `encoding.py`, and `docs/protocol.md`.

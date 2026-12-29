@@ -1,0 +1,64 @@
+"""The forms in which a frame is stored."""
+import base64
+
+from _util import main, rand_bytes
+
+from clipstream.encoding import (
+    BASE64, FOR, KNOWN, RAW, TAG, looks_like_frame, unwrap, wrap,
+)
+from clipstream.transport import Holds
+
+# Those that some tools add or take for something else, at the end too
+PACKETS = [b"", b"\n", b"\r\n", b"\0", b"x\r\n", b"=", bytes(range(256)), TAG, RAW.tag, BASE64.tag,
+           *(rand_bytes(n, n) for n in range(1, 40))]
+
+
+def test_layout():
+    """What peers of this version have to agree on."""
+    assert wrap(b"abc\n") == wrap(b"abc\n", RAW) == b"CS4:R:\0\0\0\4abc\n"
+    assert wrap(b"abc\n", BASE64) == b"CS4:B:AAAABGFiYwo="
+
+
+def test_each_encoding_gives_the_packet():
+    for encoding in KNOWN:
+        for packet in PACKETS:
+            for added in (b"", b"\n", b"\r\n", b"\r\n\n", b" "):    # by a tool
+                assert unwrap(wrap(packet, encoding) + added) == packet
+
+
+def test_everything_that_a_slot_can_hold_has_an_encoding():
+    assert set(FOR) == set(Holds) and set(FOR.values()) <= set(KNOWN)
+    assert all(wrap(packet, FOR[Holds.ASCII]).isascii() for packet in PACKETS)
+    assert FOR[Holds.BYTES] is RAW              # the smallest
+
+
+def test_tags_are_told_apart():
+    for a in KNOWN:
+        assert looks_like_frame(a.tag) and a.tag.startswith(TAG)
+        assert not any(b.tag.startswith(a.tag) for b in KNOWN if b is not a)
+
+
+def test_part_of_one():
+    for encoding in KNOWN:
+        held = wrap(b"abcdefg", encoding)
+        for n in range(len(held)):
+            assert unwrap(held[:n]) is None, n
+        assert unwrap(b"x" + held) is None
+
+
+def test_foreign_content():
+    for held in (b"", b"copied\n", b"\xff\0", b"CS3:AAAA", b"CS4:", b"CS4:X:AAAAAA==",
+                 b"CS4:R:", b"CS4:R:\0\0\0", b"CS4:B:", b"CS4:B:!AAA", b"CS4:B:AAA",
+                 b"CS4:B:AAAA\nAA==", b"CS4:B:\xff", base64.b64encode(b"copied")):
+        assert unwrap(held) is None, held
+
+
+def test_what_looks_like_a_frame():
+    for held in (wrap(b"abc"), wrap(b"abc", BASE64), b"CS4:B:!", b"CS3:AAAA", b"CS12:x"):
+        assert looks_like_frame(held), held
+    for held in (b"", b"copied", b"CS:", b"CS4", b" " + wrap(b"abc")):
+        assert not looks_like_frame(held), held
+
+
+if __name__ == "__main__":
+    main(globals())

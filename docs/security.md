@@ -2,7 +2,7 @@
 
 ## Without a password
 
-Frames are plain base64. Anything that can read the clipboard can read the data, and anything that
+Frames are plain base64, or raw bytes in a file. Anything that can read the clipboard can read the data, and anything that
 can write to it can interfere. That includes other programs on both machines, clipboard managers,
 and whatever synchronises the clipboard between them.
 

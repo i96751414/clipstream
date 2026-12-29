@@ -14,7 +14,9 @@ read and written, with the time.
 - copying text by hand works, in both directions. Some remote desktops only allow one.
 
 **`... its frames can't be decoded: different password or version?`**: there is a peer, but it uses
-another password, or a version of clipstream with another protocol.
+another password, or a version of clipstream with another protocol. With [`--via`](via.md), it may also be that one
+side writes to a file, and the command that the other reads it with doesn't print all bytes unchanged. Let the first
+write with a command too, then the file only holds text.
 
 **`no clipboard helper found`**: on Linux, install `wl-clipboard`, `xclip` or `xsel`. Or do [without
 a clipboard](via.md).
