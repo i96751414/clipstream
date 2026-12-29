@@ -26,7 +26,7 @@ def check_back_end():
     for size in (10, 350_000, 1_400_000):
         times = []
         for i in range(10):
-            text = f"CS4:B:{i}" + "x" * size
+            text = b"CS4:B:%d" % i + b"x" * size
             t0 = time.perf_counter()
             b.write(text)
             t1 = time.perf_counter()
@@ -39,7 +39,7 @@ def check_back_end():
     # it misses changes, the text must still get through.
     code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
             "from clipstream.clipboard import get_backend\n"
-            "get_backend().write(sys.argv[2])")
+            "get_backend().write(sys.argv[2].encode())")
     if b.name in ("windows", "macos"):
         assert b.token() is not None
 
@@ -54,7 +54,7 @@ def check_back_end():
         subprocess.run([sys.executable, "-c", code, ROOT, f"from outside {i}"],
                        check=True, timeout=30)
         assert before is None or count() != before, "the counter missed a change"
-        assert b.read() == f"from outside {i}"
+        assert b.read() == b"from outside %d" % i
     print(f"{b.name}: counter {b.token()}, looks every {b.poll * 1000:g} ms")
 
 
@@ -104,7 +104,7 @@ def check_bootstrap(data=b"data"):
     with tempfile.TemporaryDirectory(prefix="clipstream_real_") as tmp:
         clip, src = os.path.join(tmp, "clip.py"), os.path.join(tmp, "data.bin")
         subprocess.run([*CLI, "bootstrap"], cwd=ROOT, check=True, timeout=30)
-        with open(clip, "w", encoding="utf-8") as fh:
+        with open(clip, "wb") as fh:
             fh.write(get_backend().read())
         with open(src, "wb") as fh:
             fh.write(data)

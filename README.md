@@ -85,9 +85,9 @@ clipstream forward -L 5432:localhost:5432 --via file:/shared/slot               
 **Works as a library.** `Connection` is a socket-like object:
 
 ```python
-from clipstream import Connection, ClipboardTransport, get_backend
+from clipstream import Connection, get_backend
 
-with Connection(ClipboardTransport(get_backend()), active=True) as conn:
+with Connection(get_backend(), active=True) as conn:
     conn.connect()       # the other side uses active=False
     conn.send(b"hello")  # thread-safe, reliable, ordered
     data = conn.recv()   # b"" at the end of the stream

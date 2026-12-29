@@ -1,4 +1,4 @@
-"""Cross-platform clipboard access: the back ends behind a real `Transport`.
+"""Cross-platform clipboard access: a `Transport` for each platform.
 
 On Windows and macOS ``token()`` is the system's change counter, which lets the
 engine skip the (potentially large) read when nothing changed — the main
@@ -25,17 +25,14 @@ HELPER_TIMEOUT = 5.0  # seconds before a stuck clipboard helper is killed
 FAST_POLL = 0.005     # with a change counter: while nothing changes, looking is cheap
 
 
-class Backend:
+class Backend(Transport):
+    """The text on a clipboard, as UTF-8."""
     name = "base"
     poll = 0.03  # seconds between looks at the clipboard, unless told otherwise
+    holds = Holds.ASCII
+    reads_part = True
 
-    def read(self, n: Optional[int] = None) -> Optional[str]:
-        """All of the text, or at most its first ``n`` characters, always from the beginning.
-        If not all are ASCII, they may be fewer, and the last one may be cut and come as
-        U+FFFD. ``""`` and None are as in `Transport`."""
-        raise NotImplementedError
-
-    def write(self, text: str) -> None:
+    def read(self, n: Optional[int] = None) -> Optional[bytes]:
         raise NotImplementedError
 
     def token(self) -> Optional[int]:
@@ -101,7 +98,13 @@ class WindowsBackend(Backend):
             time.sleep(0.005)
         return False
 
-    def read(self, n: Optional[int] = None) -> Optional[str]:
+    def read(self, n: Optional[int] = None) -> Optional[bytes]:
+        text = self._text(n)
+        # It may have half a character, which can't be encoded.
+        return None if text is None else text.encode("utf-8", "replace")[:n]
+
+    def _text(self, n: Optional[int]) -> Optional[str]:
+        """All of it, or enough for ``n`` bytes."""
         if not self._open():
             return None
         try:
@@ -137,9 +140,9 @@ class WindowsBackend(Backend):
             if hwnd:
                 self.u32.DestroyWindow(hwnd)
 
-    def write(self, text: str) -> None:
+    def write(self, data: bytes) -> None:
         # Build the buffer before opening, so the clipboard is held briefly.
-        buf = self.ctypes.create_unicode_buffer(text)  # adds the NUL
+        buf = self.ctypes.create_unicode_buffer(data.decode("utf-8"))  # adds the NUL
         size = self.ctypes.sizeof(buf)
         h = self.k32.GlobalAlloc(self.GMEM_MOVEABLE, size)
         if not h:
@@ -191,11 +194,11 @@ class _CommandBackend(Backend):
         except subprocess.TimeoutExpired:
             raise TransportBusy(f"{cmd[0]} did not respond") from None
 
-    def read(self, n: Optional[int] = None) -> Optional[str]:
+    def read(self, n: Optional[int] = None) -> Optional[bytes]:
         code, data = self._paste(n)
         if code != 0 and (n is None or len(data) < n):  # else because we have stopped reading
-            return "" if self._no_text() else None
-        return data.decode("utf-8", "replace")
+            return b"" if self._no_text() else None
+        return data
 
     def _paste(self, n: Optional[int]) -> tuple[int, bytes]:
         """-> (exit status, what it prints)"""
@@ -215,10 +218,10 @@ class _CommandBackend(Backend):
         return (out.returncode == 0 and b"TARGETS" in out.stdout  # always in the list
                 and b"STRING" not in out.stdout)
 
-    def write(self, text: str) -> None:
+    def write(self, data: bytes) -> None:
         # The X11/Wayland helpers fork a daemon that keeps serving the
         # selection; don't let it inherit (and hold open) our stdout/stderr.
-        p = self._run(self.copy_cmd, input=text.encode("utf-8"),
+        p = self._run(self.copy_cmd, input=data,
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if p.returncode != 0:
             raise TransportBusy(f"{self.copy_cmd[0]} exited {p.returncode}")
@@ -270,21 +273,21 @@ class MacBackend(_CommandBackend):
         if self.token() is not None:
             self.poll = FAST_POLL
 
-    def read(self, n: Optional[int] = None) -> Optional[str]:
-        text = super().read(n)
-        if text != "":
+    def read(self, n: Optional[int] = None) -> Optional[bytes]:
+        data = super().read(n)
+        if data != b"":
             self._empty_since = None
-            return text
+            return data
         # Programs clear the pasteboard, which changes the count, and then set the text.
         # In between, that must not pass for a frame that got lost, or we would overwrite
         # the peer's.
         now = time.monotonic()
         if self._empty_since is None:
             self._empty_since = now
-        return "" if now - self._empty_since >= self.NO_TEXT else None
+        return b"" if now - self._empty_since >= self.NO_TEXT else None
 
-    def write(self, text: str) -> None:
-        super().write(text)
+    def write(self, data: bytes) -> None:
+        super().write(data)
         self._empty_since = None
 
     def token(self) -> Optional[int]:
@@ -334,24 +337,3 @@ def get_backend() -> Backend:
     raise TransportError(
         "no clipboard helper found; install wl-clipboard, xclip or xsel"
     )
-
-
-class ClipboardTransport(Transport):
-    """The text of a `Backend` as bytes, in UTF-8."""
-
-    holds = Holds.ASCII
-    reads_part = True
-
-    def __init__(self, backend: Optional[Backend] = None) -> None:
-        self.backend = backend or get_backend()
-
-    def read(self, n: Optional[int] = None) -> Optional[bytes]:
-        text = self.backend.read(n)
-        # Windows may have half a character, which can't be encoded.
-        return None if text is None else text.encode("utf-8", "replace")[:n]
-
-    def write(self, data: bytes) -> None:
-        self.backend.write(data.decode("utf-8"))
-
-    def token(self) -> Optional[int]:
-        return self.backend.token()

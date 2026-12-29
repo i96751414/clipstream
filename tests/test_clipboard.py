@@ -12,6 +12,9 @@ from _util import main, raises
 import clipstream
 from clipstream import clipboard as cb, command
 from clipstream.encoding import FOR, wrap
+from clipstream.transport import Holds, Transport
+
+EURO = "\N{EURO SIGN}".encode()
 
 
 class _Fake(cb._CommandBackend):
@@ -26,20 +29,20 @@ def _backend(copy="pass", paste="pass"):
 
 
 def test_command_results():
-    assert _backend(paste="print('hi', end='')").read() == "hi"
+    assert _backend(paste="print('hi', end='')").read() == b"hi"
     b = _backend(paste="sys.exit(1)")
     assert b.read() is None                # may be any failure
-    for formats, text in (("print('TARGETS\\nimage/png')", ""),
+    for formats, data in (("print('TARGETS\\nimage/png')", b""),
                           ("print('TARGETS\\nUTF8_STRING\\nSTRING')", None),  # refused
                           ("print('\\x01\\x02')", None),  # not a list of names
                           ("print('TARGETS'); sys.exit(1)", None), ("", None)):
         b.list_cmd = [sys.executable, "-c", "import sys\n" + formats]
-        assert b.read() == text, formats
-    _backend(copy="assert sys.stdin.read() == 'data'").write("data")
-    raises(cb.TransportBusy, _backend(copy="sys.exit(3)").write, "x")
+        assert b.read() == data, formats
+    _backend(copy="assert sys.stdin.read() == 'data'").write(b"data")
+    raises(cb.TransportBusy, _backend(copy="sys.exit(3)").write, b"x")
     missing = _Fake()
     missing.copy_cmd = missing.paste_cmd = ["/nonexistent-helper"]
-    for call in (missing.read, lambda: missing.write("x")):
+    for call in (missing.read, lambda: missing.write(b"x")):
         assert not isinstance(raises(cb.TransportError, call), cb.TransportBusy)
 
 
@@ -66,21 +69,26 @@ def test_mac_counter():
         assert b.token() != seen
 
         # The count changes a moment before the text is there.
-        held = b""
-        b._run = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0)
+        held, written = b"", []
+
+        def run(cmd, input, **kw):
+            written.append(input)
+            return subprocess.CompletedProcess(cmd, 0)
+        b._run = run
         b._paste = lambda n: (0, held[:n])
-        for start_over in (lambda: b.write("ours"), b.read, lambda: None):
+        for start_over in (lambda: b.write(b"ours"), b.read, lambda: None):
             assert b.read() is None
             now += 0.09
             assert b.read() is None
             now += 0.02
-            assert b.read() == b.read() == ""   # an image, say
+            assert b.read() == b.read() == b""  # an image, say
             held = b"text"
             start_over()
             held = b""
-        assert b.read() == ""                   # it never saw the last text
+        assert b.read() == b""                  # it never saw the last text
+        assert written == [b"ours"]
         held = b"text"
-        assert b.read(2) == b.read(2) == "te" and b.read() == "text"
+        assert b.read(2) == b.read(2) == b"te" and b.read() == b"text"
 
         def missing():
             raise OSError("no such library")
@@ -105,7 +113,7 @@ def test_xclip_is_asked_for_the_formats():
         return subprocess.CompletedProcess(cmd, 0, b"TARGETS\nimage/png\n")
     b._run = run
     with mock.patch.object(command, "run", paste):
-        assert b.read() == ""
+        assert b.read() == b""
     show = ["-selection", "clipboard", "-o"]
     assert calls == [show, [*show, "-t", "TARGETS"]]
 
@@ -114,15 +122,14 @@ def test_part_of_a_text():
     # Not endless, or a mistake would fill the memory.
     b = _backend(paste="for _ in range(500): sys.stdout.write('x' * 65536)")
     b.list_cmd = ["/nonexistent-helper"]        # that would be one more call for nothing
-    assert b.read(1000) == "x" * 1000
+    assert b.read(1000) == b"x" * 1000
     b = _backend(paste="sys.stdout.buffer.write(b'x' + b'\\xe2\\x82\\xac' * 3)")
-    euro = "\N{EURO SIGN}"
-    assert b.read() == b.read(10) == b.read(11) == "x" + euro * 3
-    assert b.read(4) == "x" + euro
-    assert b.read(6) == "x" + euro + "\N{REPLACEMENT CHARACTER}"  # a part of the next one
-    assert b.read(4) == b.read(4)               # always from the beginning
+    text = b"x" + EURO * 3
+    for n in (1, 4, 6, 4, 10, 11):              # always from the beginning
+        assert b.read(n) == text[:n]
+    assert b.read() == text
     b = _backend(paste="print('abc', end=''); sys.exit(1)")
-    assert b.read(3) == "abc"                   # perhaps only as we took no more
+    assert b.read(3) == b"abc"                  # perhaps only as we took no more
     assert b.read(4) is None and b.read() is None
 
 
@@ -132,7 +139,7 @@ def test_stuck_helper_is_killed():
         b = _backend(copy="time.sleep(30)", paste="time.sleep(30)")
         t0 = time.monotonic()
         raises(cb.TransportBusy, b.read)
-        raises(cb.TransportBusy, b.write, "x")
+        raises(cb.TransportBusy, b.write, b"x")
         assert time.monotonic() - t0 < 5
     finally:
         cb.HELPER_TIMEOUT = old
@@ -142,7 +149,8 @@ def test_helper_leaves_our_input_and_messages_alone():
     code = ("import sys; sys.path[:0] = %r\n"
             "from test_clipboard import _backend\n"
             "b = _backend(paste='print(1, file=sys.stderr); print(repr(sys.stdin.read()))')\n"
-            "print(b.read(), sys.stdin.read())" % [os.path.dirname(os.path.abspath(__file__))])
+            "print(b.read().decode(), sys.stdin.read())"
+            % [os.path.dirname(os.path.abspath(__file__))])
     out = subprocess.run([sys.executable, "-c", code], input=b"data", capture_output=True,
                          timeout=20)
     assert out.stdout.split() == [b"''", b"data"] and not out.stderr, out
@@ -150,7 +158,7 @@ def test_helper_leaves_our_input_and_messages_alone():
 
 def test_ctrl_c_also_ends_a_helper():
     if hasattr(os, "getpgrp"):  # the terminal tells the whole process group
-        assert _backend(paste="print(os.getpgrp(), end='')").read() == str(os.getpgrp())
+        assert _backend(paste="print(os.getpgrp(), end='')").read() == b"%d" % os.getpgrp()
 
 
 def test_selection_daemon_does_not_hold_our_stdout():
@@ -159,7 +167,7 @@ def test_selection_daemon_does_not_hold_our_stdout():
         return
     code = ("import sys; sys.path[:0] = %r\n"
             "from test_clipboard import _backend\n"
-            "_backend(copy='if os.fork() == 0: time.sleep(4)').write('x')\n"
+            "_backend(copy='if os.fork() == 0: time.sleep(4)').write(b'x')\n"
             "print('done')" % [os.path.dirname(os.path.abspath(__file__))])
     t0 = time.monotonic()
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=20)
@@ -241,23 +249,24 @@ def test_windows_backend_logic():
     w = _FakeWin()
     b = cb.WindowsBackend.__new__(cb.WindowsBackend)
     b.ctypes, b.u32, b.k32 = ctypes, w, w
-    b.write("CS4:B:abc=")
-    assert b.read() == "CS4:B:abc="
+    held = wrap(bytes(range(256)), FOR[b.holds])
+    b.write(held)
+    assert b.read() == held
     for flag in ("busy", "reject"):
         setattr(w, flag, True)
         before = len(w.mem)
-        raises(cb.TransportBusy, b.write, "x")
+        raises(cb.TransportBusy, b.write, b"x")
         assert len(w.mem) == before, "leaked global memory"
         assert w.opened == 0, "clipboard left open"
         assert not w.windows, "leaked a window"
         setattr(w, flag, False)
     w.no_windows = True
-    b.write("no owner")  # in case this Windows accepts it
-    assert b.read() == "no owner"
+    b.write(b"no owner")  # in case this Windows accepts it
+    assert b.read() == b"no owner"
     w.unreadable = True
     assert b.read() is None  # there is text, so try again
     w.clip = None
-    assert b.read() == ""    # an image, say
+    assert b.read() == b""   # an image, say
     w.busy = True
     assert b.read() is None
 
@@ -267,52 +276,32 @@ def test_part_of_a_text_on_windows():
     b = cb.WindowsBackend.__new__(cb.WindowsBackend)
     api = mock.Mock(wraps=ctypes, c_wchar=ctypes.c_wchar)
     b.ctypes, b.u32, b.k32 = api, w, w
-    b.write("abcdef")
-    assert b.read(3) == "abc" and api.wstring_at.call_args.args[1] == 3
+    b.write(b"abcdef")
+    assert b.read(3) == b"abc" and api.wstring_at.call_args.args[1] == 3
     for n in (1, 5, 6, 7, 1000):                # there is no more memory than for these 6
-        assert b.read(n) == "abcdef"[:n]
-    assert b.read(2) == b.read(2) == "ab"       # always from the beginning
-    euro = "\N{EURO SIGN}"
-    b.write("x" + euro * 3)
-    assert [b.read(n) for n in (1, 2, 4, 9)] == ["x", "x" + euro, b.read(), b.read()]
-    b.write("ab\0cdef")                         # more room than text
-    assert b.read(1) == "a" and b.read(5) == b.read() == "ab"
+        assert b.read(n) == b"abcdef"[:n]
+    assert b.read(2) == b.read(2) == b"ab"      # always from the beginning
+    text = b"x" + EURO * 3
+    b.write(text)
+    for n in (1, 2, 4, 9, 10, 11):
+        assert b.read(n) == text[:n]
+    b.write(b"ab\0cdef")                        # more room than text
+    assert b.read(1) == b"a" and b.read(5) == b.read() == b"ab"
 
 
-class _Holding(cb.Backend):
-    text, asked = None, None
-
-    def read(self, n=None):
-        self.asked = n
-        return self.text and self.text[:n]
-
-    def write(self, text):
-        self.text = text
+def test_half_a_character_on_windows():
+    b = cb.WindowsBackend.__new__(cb.WindowsBackend)
+    with mock.patch.object(b, "_text", lambda n: "half \ud83d"):
+        assert b.read() == b.read(100) == b"half ?"
 
 
-def test_transport_stores_text():
-    b = _Holding()
-    t = cb.ClipboardTransport(b)
-    assert t.reads_part and t.read() is None
-    held = wrap(bytes(range(256)), FOR[t.holds])
-    t.write(held)
-    assert b.text == held.decode()
-    assert t.read() == held and b.asked is None
-    for n in (1, 7, 100, len(held), len(held) + 1):
-        assert t.read(n) == held[:n] and b.asked == n
-    t.write("\N{EURO SIGN}".encode())            # not only ASCII, if it ever has to be
-    assert b.text == "\N{EURO SIGN}" and t.read() == b"\xe2\x82\xac" and t.read(2) == b"\xe2\x82"
-
-
-def test_transport_passes_on_what_someone_copied():
-    b = _Holding()
-    t = cb.ClipboardTransport(b)
-    for text, data in (("", b""), ("copied \N{EURO SIGN}", b"copied \xe2\x82\xac"),
-                       ("half \ud83d", b"half ?"), ("CS4:B:!", b"CS4:B:!")):
-        b.text = text
-        assert t.read() == t.read(100) == data
-    b.text = "x" * 1000
-    assert t.read(100) == b"x" * 100
+def test_what_a_back_end_is():
+    for b in (cb.WindowsBackend, cb.MacBackend, cb.WaylandBackend, cb.XclipBackend, cb.XselBackend):
+        assert issubclass(b, Transport)
+        assert (b.holds, b.same_slot, b.reads_part) == (Holds.ASCII, True, True)
+    anything = bytes(range(256))                # what someone has copied isn't always UTF-8
+    b = _backend(paste="sys.stdout.buffer.write(bytes(range(256)))")
+    assert b.read() == anything and b.read(200) == anything[:200]
 
 
 def test_old_error_names():
