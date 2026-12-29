@@ -408,11 +408,11 @@ def test_receiver_that_has_everything_succeeds_whatever_the_sender_does():
 
 
 def test_what_the_receiver_may_answer():
-    """None at all is fine. Anything we don't know is no success."""
+    """If it doesn't say what it left out, that is no success."""
     src = _tree(a=b"x")
     path = os.path.join(src, "a")
-    good = {b"": [], b"{}": [], b'{"skipped": ["a\\nb"], "new": 1}': ["a?b"]}
-    for answer in (*good, b"junk", b"[]", b'{"skipped": 3}', b'{"skipped": "abc"}',
+    good = {b'{"skipped": []}': [], b'{"skipped": ["a\\nb"], "new": 1}': ["a?b"]}
+    for answer in (*good, b"", b"{}", b"junk", b"[]", b'{"skipped": 3}', b'{"skipped": "abc"}',
                    b'{"skipped": [' + b'"",' * 100_000 + b'""]}', b'{"skipped": [3]}', b"\xff",
                    b"[" * 100_000, bytes(2_000_000)):
         a, b = pair()
@@ -430,7 +430,8 @@ def test_what_the_receiver_may_answer():
             send_path(a, path, on_skip=told.append)
             assert told == good[answer]
         else:
-            raises(RuntimeError, send_path, a, path, on_skip=told.append)
+            error = raises(RuntimeError, send_path, a, path, on_skip=told.append)
+            assert "files may be missing" in str(error)
         t.join(10)
         assert not t.is_alive()
         a.shutdown(); b.shutdown()
