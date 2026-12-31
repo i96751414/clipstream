@@ -51,23 +51,26 @@ STOP_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP")
 
 
 def _password(args: argparse.Namespace) -> bytes | None:
-    given: str | None = args.password
-    if given is not None:
-        return given.encode("utf-8")
-    if args.ask_password:
-        with warnings.catch_warnings():
-            if args.cmd == "pipe" or sys.stdin is None:
-                # Without a terminal, getpass would warn and take it from the data, or crash.
-                warnings.simplefilter("error", getpass.GetPassWarning)
-            try:
-                return getpass.getpass("Shared password: ").encode("utf-8")
-            except getpass.GetPassWarning:
-                raise RuntimeError("no terminal to ask for the password; "
-                                   "set CLIPSTREAM_PASSWORD instead") from None
-            except EOFError:  # Ctrl+D, or no input at all
-                raise RuntimeError("no password given") from None
-    env = os.environ.get("CLIPSTREAM_PASSWORD")
-    return env.encode("utf-8") if env else None
+    password: str | None = args.password
+    if password is None:
+        password = (_ask_password(args) if args.ask_password
+                    else os.environ.get("CLIPSTREAM_PASSWORD") or None)
+    # The bytes that were given, also if they aren't UTF-8
+    return None if password is None else password.encode("utf-8", "surrogateescape")
+
+
+def _ask_password(args: argparse.Namespace) -> str:
+    with warnings.catch_warnings():
+        if args.cmd == "pipe" or sys.stdin is None:
+            # Without a terminal, getpass would warn and take it from the data, or crash.
+            warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass("Shared password: ")
+        except getpass.GetPassWarning:
+            raise RuntimeError("no terminal to ask for the password; "
+                               "set CLIPSTREAM_PASSWORD instead") from None
+        except EOFError:  # Ctrl+D, or no input at all
+            raise RuntimeError("no password given") from None
 
 
 def _has_password(args: argparse.Namespace) -> bool:
