@@ -26,6 +26,9 @@ It takes the same [options](usage.md#options) as `send` and `recv`, apart from `
 - **Exit status 0** means that the other `pipe` has the data, not that it could write it or that the
   program behind it accepted it. Only both sides' status tells.
 - **If the program feeding `pipe` fails**, the other side just sees the data end.
+- **Ctrl+C** ends the whole pipeline. The other side then sees an error, not the end of the data. On Windows, `pipe`
+  may hear of Ctrl+C later than of the end of its input. It waits a moment for that, but on a very busy machine
+  the other side could still take what has arrived for everything.
 - **Passwords:** `--ask-password` needs a terminal. Elsewhere, set `CLIPSTREAM_PASSWORD`.
 
 ## SSH

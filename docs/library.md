@@ -39,6 +39,12 @@ may use it, and it can be used again after `close()`.
 
 Without `with`, call `close()` and then `shutdown()`, or `abort()` on failure.
 
+If your program can be stopped with Ctrl+C and the peer has to hear of it every time, use the connection in a thread
+of its own, and let the main thread only wait and then call `abort()`. Python raises `KeyboardInterrupt` in the main
+thread at any point. If that is just as the connection takes a lock, the lock stays taken, and the peer only notices
+once its `idle_timeout` is over, if it has one. The command line does this too: see `_Work` in
+[`cli.py`](../clipstream/cli.py).
+
 `Connection(..., password=b"...")` encrypts. The other arguments, such as `mtu` (here in bytes),
 `poll`, `max_poll` and `idle_timeout`, are described in the docstring in [`stream.py`](../clipstream/stream.py).
 

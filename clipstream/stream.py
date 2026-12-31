@@ -165,22 +165,28 @@ class Connection:
         return self._send.bytes_acked
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, name="clipstream", daemon=True)
-        self._thread.start()
+        with self._lock:  # or `abort` could miss a thread that is just starting
+            if self._thread is not None:
+                return
+            thread = threading.Thread(target=self._run, name="clipstream", daemon=True)
+            thread.start()
+            self._thread = thread  # only now, as one that doesn't run can't be waited for
 
     def connect(self, timeout: float = 30.0) -> None:
-        if self._thread is None:
-            self.start()
+        self.start()
         with self._cond:
-            if not self._wait(lambda: not self._protocol.connecting, timeout):
+            if not self._wait(lambda: self._dead() or not self._protocol.connecting, timeout):
                 hint = f" ({self._protocol.refused})" if self._protocol.refused else ""
                 if self._link.undecodable:
                     hint = (" (a clipstream peer is there but its frames can't be"
                             " decoded: different password or version?)")
                 raise ConnectionTimeout("handshake timed out" + hint)
-            if self._protocol.error or (self._protocol.state != State.ESTABLISHED
-                                        and not self._protocol.closed_cleanly):
-                raise self._failure()
+            if not self._protocol.error and (self._protocol.state == State.ESTABLISHED
+                                             or self._protocol.closed_cleanly):
+                return
+            failure = self._failure()
+        self.abort()  # returns once the peer has been told of the error, if that is possible
+        raise failure
 
     def send(self, data: bytes, timeout: Optional[float] = None) -> None:
         """Queue ``data``, blocking while the send buffer is full. After a
@@ -303,11 +309,11 @@ class Connection:
     def shutdown(self, timeout: float = 5.0) -> None:
         """Stop the engine. After `close()` or `send_eof()` this first waits up to ``timeout``
         for the peer to close too; otherwise the peer is told we're gone."""
-        t = self._thread
-        if t is None or t is threading.current_thread():
-            self._stop.set()
-            return
         with self._cond:
+            t = self._thread
+            if t is None or t is threading.current_thread():
+                self._stop.set()
+                return
             if self._send.closing:
                 self._wait(self._dead, timeout)
             p = self._protocol
@@ -324,15 +330,14 @@ class Connection:
         with self._cond:
             self._protocol.abort(reason)
             self._cond.notify_all()
+            t = self._thread
         self._wake.set()
-        t = self._thread
         if t is not None and t is not threading.current_thread():
             t.join(timeout=RST_LINGER + 2.0)
         self._stop.set()
 
     def __enter__(self) -> Self:
-        if self._thread is None:
-            self.start()
+        self.start()
         return self
 
     def __exit__(self, exc_type: Optional[type[BaseException]], exc: Optional[BaseException],

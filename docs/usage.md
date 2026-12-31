@@ -65,7 +65,8 @@ clipstream send ./a_whole_folder      # ... or a folder
 
 - Files and folders are sent as a streamed tar, with no temporary copy.
 - A file only gets its name, and replaces an older one, once it is complete. Until then it is
-  called `.<random>.part`. If a transfer breaks off, the files already complete stay.
+  called `.<random>.part`. If a transfer breaks off, the files already complete stay. A
+  `.part` file only stays if clipstream is killed, or if the disk hangs for more than 5 s.
 - If the path to send is a symlink, what it points to is sent, under the link's name. Symlinks
   inside a folder are sent as links.
 - Entries that could write outside the destination are left out and listed. That includes

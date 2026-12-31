@@ -4,7 +4,9 @@ import os
 import signal
 import sys
 import tarfile
+import threading
 import time
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # A shell may start background jobs with SIGINT ignored; undo that.
@@ -65,5 +67,51 @@ if os.environ.get("CLIPSTREAM_TEST_OLD_TAR"):
 limit = os.environ.get("CLIPSTREAM_TEST_FOLDER_LIMIT")
 if limit:
     transfer.MAX_FOLDERS = int(limit)
+slow = float(os.environ.get("CLIPSTREAM_TEST_SLOW_FILES") or 0)
+if slow:
+    def replace_slowly(source, target, real=os.replace):
+        if source.endswith(".part"):  # and not for the clipboard
+            time.sleep(slow)
+        real(source, target)
+
+    os.replace = replace_slowly
+if os.environ.get("CLIPSTREAM_TEST_LATE_SIGNALS"):
+    # As on Windows before Python 3.14: a signal doesn't interrupt what the main thread waits for.
+    # Another thread gets it.
+    threading.Thread(target=threading.Event().wait, daemon=True).start()
+    signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT])
+    cli.SIGNAL_PAUSE = 2.0  # and not by chance soon enough
+nth = int(os.environ.get("CLIPSTREAM_TEST_INTERRUPT_LOCK") or 0)
+
+
+class InterruptedLock(threading._PyRLock):
+    """For a connection. Once there is a peer, Ctrl+C comes just as the thread that does the work
+    has taken it, for the ``nth`` time."""
+    counting = False
+
+    def __enter__(self):
+        global nth
+        super().__enter__()
+        if self.counting and threading.current_thread().name in ("MainThread", "clipstream-work"):
+            nth -= 1
+            if nth == 0:
+                signal.raise_signal(signal.SIGINT)
+        return self
+
+
+class InterruptedConnection(Connection):
+    def __init__(self, *args, **kw):
+        with mock.patch.object(threading, "RLock", InterruptedLock):
+            super().__init__(*args, **kw)
+
+    def connect(self, timeout):
+        super().connect(timeout)
+        InterruptedLock.counting = True
+
+
+if nth:
+    cli.Connection = InterruptedConnection
+if sys.platform == "win32":
+    cli.STOP_SIGNALS.append(signal.SIGBREAK)
 cli.get_backend = FileBackend
 sys.exit(cli.main())
