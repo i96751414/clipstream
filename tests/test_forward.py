@@ -211,16 +211,86 @@ def test_broken_connections_never_look_complete():
         assert is_reset(sock)
 
     # ... or the program
-    seen = []
-    s = Service(lambda sock: seen.append(is_reset(sock)))
+    seen, started = [], threading.Event()
+
+    def listens(sock):
+        assert sock.recv(4) == b"part"
+        started.set()
+        seen.append(is_reset(sock))
+    s = Service(listens)
     door = Door(0, s.target)
     Forwarding([door], [str(s.target)])
     sock = socket.create_connection((LOCAL, door.port), 10)
     sock.sendall(b"part")
-    time.sleep(0.2)
+    assert started.wait(5)
     reset(sock)
     wait_for(lambda: seen)
     assert seen == [True]
+
+
+def test_connection_to_a_service_breaks_if_we_die_just_after_it_was_made():
+    seen = []
+    s = Service(lambda sock: seen.append(is_reset(sock)))
+    forward_module._connect(s.target, 5).close()  # as the system does when a process ends
+    wait_for(lambda: seen)
+    assert seen == [True]
+
+
+def test_connection_to_a_service_is_set_to_break_before_it_is_made():
+    s, before = Service(echo), []
+
+    def connect_and_note(sock, address, real=socket.socket.connect):
+        before.append(sock.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8))
+        real(sock, address)
+    with mock.patch.object(socket.socket, "connect", connect_and_note):
+        forward_module._connect(s.target, 5).close()
+    assert any(before[0][:4]), before
+
+
+def test_connection_of_a_program_breaks_if_we_die_just_after_we_accepted_it():
+    if sys.platform == "darwin":
+        return  # it doesn't pass the setting on to the connections it accepts
+    door = Door(0, Target("somewhere", 80))
+    door.open()
+    with socket.create_connection((LOCAL, door.port), 10) as sock:
+        door.sock.accept()[0].close()  # as the system does when a process ends
+        assert is_reset(sock)
+
+
+def test_all_addresses_of_a_target_are_tried():
+    s, nobody = Service(echo), Unreachable()
+    addresses = [(99, socket.SOCK_STREAM, 0, "", None)]  # an address family that we don't have
+    addresses += [(socket.AF_INET, socket.SOCK_STREAM, 0, "", t) for t in (nobody.target, s.target)]
+    with mock.patch.object(socket, "getaddrinfo", lambda *_, **__: addresses):
+        with forward_module._connect(Target("somewhere", 80), 5) as sock:
+            assert sock.getpeername() == s.target and sock.gettimeout() == 5
+        addresses.pop()
+        raises(ConnectionRefusedError, forward_module._connect, Target("somewhere", 80), 5)
+        addresses.clear()
+        assert "no address" in str(raises(OSError, forward_module._connect, Target("a", 80), 5))
+
+
+def test_connection_that_breaks_while_we_connect_to_the_service_never_looks_complete():
+    seen, connecting, broken = [], threading.Event(), threading.Event()
+    s = Service(lambda sock: seen.append(is_reset(sock)))
+    door = Door(0, s.target)
+
+    def connect_slowly(target, timeout, real=forward_module._connect):
+        sock = real(target, timeout)
+        connecting.set()
+        broken.wait(5)
+        return sock
+
+    a = Forwarding([door], [str(s.target)])
+    with mock.patch.object(forward_module, "_connect", connect_slowly):
+        sock = socket.create_connection((LOCAL, door.port), 10)
+        sock.sendall(b"part")
+        assert connecting.wait(5)
+        reset(sock)
+        time.sleep(0.5)  # until both sides know
+        broken.set()
+        wait_for(lambda: seen)
+    assert seen == [True] and not a.errors
 
 
 def test_service_that_breaks_off_after_its_end_is_noticed_by_an_idle_program():
@@ -555,7 +625,8 @@ def test_program_that_waits_for_its_turn_sees_no_proper_end():
     reset_on_close = []  # also if this process ends
 
     def note(sock, on):
-        reset_on_close.append(sock.getpeername()[1])
+        with contextlib.suppress(OSError):  # not connected yet, to a service
+            reset_on_close.append(sock.getpeername()[1])
         real(sock, on)
     real = forward_module._reset_on_close
     with (mock.patch.object(forward_module, "MAX_STREAMS", 1),
@@ -579,7 +650,7 @@ def test_peer_cannot_make_us_open_too_many_connections():
             proceed.wait(10)
         raise ConnectionRefusedError(errno.ECONNREFUSED, "refused")
     with (mock.patch.object(forward_module, "MAX_STREAMS", 1),
-          mock.patch.object(socket, "create_connection", slow_connect)):
+          mock.patch.object(forward_module, "_connect", slow_connect)):
         start(forward, b, [], AllowList(everything=True))
         mux = Mux(a)
         first = mux.open(b"slow:1")
@@ -606,7 +677,7 @@ def test_lost_peer_is_noticed_while_all_connections_are_in_use():
             forward(b, [], AllowList(everything=True))
         ended.set()
     with (mock.patch.object(forward_module, "MAX_STREAMS", 1),
-          mock.patch.object(socket, "create_connection", slow_connect)):
+          mock.patch.object(forward_module, "_connect", slow_connect)):
         start(serve)
         mux = Mux(a)
         mux.open(b"slow:1"), mux.open(b"slow:2")
@@ -800,6 +871,56 @@ def test_socks():
             sock.sendall(b"question")
             sock.shutdown(socket.SHUT_WR)
             assert read_all(sock) == b"QUESTION"
+
+
+def test_socks_program_that_gives_up_while_we_connect_never_looks_complete():
+    for early in (b"", b"a part"):
+        seen, connecting, gone = [], threading.Event(), threading.Event()
+        s = Service(lambda sock, seen=seen: seen.append(is_reset(sock)))
+        door = Door(0)
+        Forwarding([door], [str(s.target)])
+
+        def connect_slowly(target, timeout, connecting=connecting, gone=gone,
+                           real=forward_module._connect):
+            connecting.set()
+            gone.wait(5)
+            return real(target, timeout)
+        with mock.patch.object(forward_module, "_connect", connect_slowly):
+            with socket.create_connection((LOCAL, door.port), 10) as sock:
+                sock.sendall(b"\5\1\0" + bytes([5, 1, 0]) + by_address(LOCAL, s.port) + early)
+                assert connecting.wait(5) and sock.recv(2) == b"\5\0"
+            time.sleep(0.1)  # until our side has heard of it
+            gone.set()
+            wait_for(lambda seen=seen: seen)
+        assert seen == [True], early
+
+
+def test_connection_of_a_socks_program_breaks_if_we_die_just_after_our_answer():
+    s = Service(echo)
+    door = Door(0)
+    Forwarding([door], [str(s.target)])
+    answered = threading.Event()
+
+    def die(*_):
+        answered.wait(5)  # until it has been read: on Windows, a reset drops it
+        raise OSError("as if we died")
+    with mock.patch.object(forward_module, "_relay", die):
+        sock, code = socks_connect(door.port, by_address(LOCAL, s.port))
+        answered.set()
+        with sock:
+            assert code == socks.SUCCEEDED and is_reset(sock)
+
+
+def test_socks_program_may_send_and_end_that_before_our_answer():
+    s = Service(upper)
+    door = Door(0)
+    Forwarding([door], [str(s.target)])
+    for question in (b"question", b""):
+        with socket.create_connection((LOCAL, door.port), 10) as sock:
+            sock.sendall(b"\5\1\0" + bytes([5, 1, 0]) + by_address(LOCAL, s.port) + question)
+            sock.shutdown(socket.SHUT_WR)
+            answer = read_all(sock)
+            assert answer[2:4] == b"\5\0" and answer[12:] == question.upper(), answer
 
 
 def test_socks_failures():

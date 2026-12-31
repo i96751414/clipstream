@@ -147,6 +147,8 @@ class Door:
 
     def open(self) -> None:
         try:
+            if self.target is not None:  # those that we accept then start like this, but on macOS
+                _reset_on_close(self.sock, True)
             self.sock.listen(MAX_STREAMS)
         except OSError as e:
             raise OSError(f"can't listen on port {self.port}: {_why(e)}") from None
@@ -240,7 +242,11 @@ def _serve_program(mux: Mux, door: Door, sock: socket.socket) -> None:
             _hang_up(sock)
             return
         try:
+            _reset_on_close(sock, True)
             socks.reply(sock, socks.SUCCEEDED)
+            # If it has given up before, that broke the connection. Else we would take its end
+            # for that of a request. It may end what it sends early, though.
+            sock.getpeername()
         except OSError as e:
             stream.reset(_why(e))
             return
@@ -288,7 +294,7 @@ def _serve_peer(mux: Mux, allowed: AllowList) -> None:
 
 def _serve_stream(stream: Stream, target: Target) -> None:
     try:
-        sock = socket.create_connection(target, CONNECT_TIMEOUT)
+        sock = _connect(target, CONNECT_TIMEOUT)
     except (OSError, ValueError) as e:  # ValueError: not a possible host name
         log.warning("failed to open %s: %s", target, _why(e))
         stream.reset(_why(e), _code(e))
@@ -296,11 +302,31 @@ def _serve_stream(stream: Stream, target: Target) -> None:
     log.info("opened %s", target)
     with sock:
         try:
-            stream.confirm()
+            stream.confirm()  # raises if the program has broken off meanwhile
             _relay(sock, stream)
         except (RuntimeError, OSError) as e:
             stream.reset(_why(e))
             log.debug("%s: %s", target, _why(e))
+
+
+def _connect(target: Target, timeout: float) -> socket.socket:
+    """Like `socket.create_connection`, but the connection is reset if it is closed too early,
+    from the very start: this process may be killed as soon as there is one."""
+    error = OSError("no address found")
+    for family, kind, proto, _, address in socket.getaddrinfo(*target, type=socket.SOCK_STREAM):
+        try:
+            sock = socket.socket(family, kind, proto)  # fails for IPv6 if we don't have it
+            try:
+                _reset_on_close(sock, True)  # not after connecting: see above
+                sock.settimeout(timeout)
+                sock.connect(address)
+                return sock
+            except OSError:
+                sock.close()
+                raise
+        except OSError as e:
+            error = e
+    raise error
 
 
 def _why(e: BaseException) -> str:
