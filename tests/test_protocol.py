@@ -790,6 +790,42 @@ def test_negative_size_is_not_the_end():
     a.abort(); b.abort()
 
 
+def test_no_more_than_asked_for():
+    """The rest is for the next call."""
+    a, b = pair()
+    a.send(b"abcdefgh")
+    wait_for(lambda: a.bytes_acked == 8)
+    assert [b.recv(1), b.recv_exact(1), b.recv(2), b.recv_exact(3)] == [b"a", b"b", b"cd", b"efg"]
+    assert b.recv() == b"h"
+    threading.Timer(0.2, a.send, (b"ijkl",)).start()
+    b._recv.put_back(b"h")              # it gets a part, and later more than the rest
+    assert b.recv_exact(3, timeout=5) == b"hij"
+    assert b.recv_exact(2, timeout=5) == b"kl"
+    wait_for(lambda: a.bytes_acked == 12)
+    a.abort(); b.abort()
+
+
+def test_peer_hears_of_a_shutdown_without_an_end():
+    """At once, and never as if the stream had ended."""
+    a, b = pair(idle_timeout=60)
+    a.send(b"part")
+    assert b.recv(timeout=5) == b"part"
+    a.shutdown()
+    assert "peer shut down" in str(raises(ConnectionError, b.recv, timeout=5))
+    b.abort()
+
+
+def test_shutdown_does_not_wait_for_ever_for_the_peers_end():
+    a, b = pair(idle_timeout=60)
+    a.send_eof()
+    assert b.recv(timeout=5) == b""
+    leaving = threading.Thread(target=a.shutdown, args=(0.2,), daemon=True)
+    leaving.start()
+    leaving.join(10)
+    assert not leaving.is_alive()
+    b.abort()
+
+
 def test_send_that_times_out_says_how_much_it_took():
     a, b = pair(mtu=1024, recv_buffer=1000)
     data = rand_bytes(500_000)
@@ -884,18 +920,21 @@ def test_segments_fill_but_never_exceed_mtu():
         packer = SegmentPacker(mtu)
         for name, src in dict(text=text, mixed=mixed, zeros=bytes(5 << 20),
                               rand=rand_bytes(600_000), tiny=b"hello").items():
-            raw = src[:packer.raw_max]
-            source = SendQueue(threading.RLock(), len(raw))
-            source.add(memoryview(raw))
+            source = SendQueue(threading.RLock(), len(src))
+            source.add(memoryview(src))
             used, payload, flags = packer.pack(source)
-            assert source.take(len(raw)) == raw[used:]  # the rest stays there
+            assert source.take(len(src)) == src[used:]  # the rest stays there
             assert 0 < len(payload) <= mtu, (name, mtu, len(payload))
             back = zlib.decompress(payload) if flags & F_ZLIB else payload
-            assert back == raw[:used], (name, mtu)
+            assert back == src[:used], (name, mtu)
+            most = min(packer.raw_max, len(src))        # or the peer wouldn't take it
+            assert used <= most, (name, mtu, used)
+            if name == "zeros" and mtu >= 4096:
+                assert used == most, (mtu, used)
             if name == "text" and mtu >= 4096:
-                assert len(payload) > 0.8 * mtu or used == len(raw), (mtu, len(payload))
+                assert len(payload) > 0.8 * mtu or used == most, (mtu, len(payload))
             if name == "rand":
-                assert used == min(mtu, len(raw)) and not flags & F_ZLIB
+                assert used == min(mtu, len(src)) and not flags & F_ZLIB
 
 
 def test_source_that_trickles_does_not_hold_up_a_frame():
