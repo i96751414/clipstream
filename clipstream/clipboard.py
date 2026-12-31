@@ -1,25 +1,31 @@
 """Cross-platform clipboard access: a `Transport` for each platform.
 
-On Windows and macOS ``token()`` is the system's change counter, which lets the
-engine skip the (potentially large) read when nothing changed — the main
-polling-latency win. Linux back ends return ``None``. They and the one for macOS
+On Windows, macOS and most Wayland compositors ``token()`` is a change counter, which lets
+the engine skip the (potentially large) read when nothing changed — the main
+polling-latency win. The other Linux back ends return ``None``. They and the one for macOS
 shell out to the usual helpers. See ``transport.py`` for the contract, including
 which errors to raise.
 """
 
 from __future__ import annotations
 
+import atexit
 import contextlib
+import functools
+import logging
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from typing import Optional
 
 from . import command
 from .transport import Holds, Transport, TransportBusy, TransportError
+
+log = logging.getLogger("clipstream")
 
 HELPER_TIMEOUT = 5.0  # seconds before a stuck clipboard helper is killed
 FAST_POLL = 0.005     # with a change counter: while nothing changes, looking is cheap
@@ -287,8 +293,76 @@ class MacBackend(_CommandBackend):
         return (count << 32) + int(time.monotonic() / self.RECHECK)
 
 
-class WaylandBackend(_CommandBackend):
-    name = "wayland"
+if sys.platform != "win32":
+    from . import wayland
+
+    class WaylandBackend(Backend):
+        """For compositors that let programs without a window use the clipboard."""
+        name = "wayland"
+        poll = FAST_POLL
+
+        def __init__(self, path: Optional[str] = None) -> None:
+            self._path = path or wayland.address()
+            self._session: Optional[wayland.Session] = wayland.Session(self._path)
+            self._lock = threading.Lock()  # several connections may share this
+            self._ending = False
+            atexit.register(self._exit)
+            os.register_at_fork(after_in_child=self._forked)
+
+        @classmethod
+        @functools.cache
+        def shared(cls, path: str) -> WaylandBackend:
+            """The same one each time, as each has a thread and lasts until the process ends."""
+            return cls(path)
+
+        def _live(self) -> wayland.Session:
+            with self._lock:
+                session = self._session
+                if session is None or session.broken:  # perhaps the compositor was restarted
+                    if self._ending:  # or what we have handed over would be lost again
+                        raise TransportBusy("the program is ending")
+                    if session is not None:
+                        session.close()  # first, or what it has copied would still be there
+                    try:
+                        self._session = session = wayland.Session(self._path, session)
+                    except TransportError as e:
+                        raise TransportBusy(str(e)) from None
+                return session
+
+        def read(self, n: Optional[int] = None) -> Optional[bytes]:
+            return self._live().read(n)
+
+        def write(self, data: bytes) -> None:
+            self._live().write(data)
+
+        def token(self) -> tuple[wayland.Session, int]:
+            session = self._live()  # only once, as another thread may replace it
+            return session, session.changes
+
+        def close(self) -> None:
+            with self._lock:
+                session, self._session = self._session, None
+            if session is not None:
+                session.hand_over()  # or the peer might miss the last frame
+
+        def _exit(self) -> None:
+            self._ending = True
+            try:
+                self.close()
+            except TransportError as e:
+                log.warning("warning: %s. Call close() before the program ends", e)
+
+        def _forked(self) -> None:
+            """In the new process: some other thread may have held the lock."""
+            self._lock = threading.Lock()
+            session, self._session = self._session, None
+            if session is not None:
+                session.abandon()
+
+
+class WlClipboardBackend(_CommandBackend):
+    """For other compositors, such as GNOME's. These helpers open a window there each time."""
+    name = "wl-clipboard"
     # An explicit type stops wl-copy running xdg-mime on every write (3x slower).
     copy_cmd = ["wl-copy", "--type", "text/plain"]
     paste_cmd = ["wl-paste", "--no-newline"]
@@ -314,14 +388,19 @@ def get_backend() -> Backend:
     if sys.platform == "darwin":
         return MacBackend()
     # Linux / BSD
-    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
-        return WaylandBackend()
+    if sys.platform != "win32" and os.environ.get("WAYLAND_DISPLAY"):  # the former for mypy
+        with contextlib.suppress(TransportError):
+            backend = WaylandBackend.shared(wayland.address())
+            backend.token()  # the compositor may have gone since the last time
+            return backend
+        if shutil.which("wl-copy"):
+            return WlClipboardBackend()
     if shutil.which("xclip"):
         return XclipBackend()
     if shutil.which("xsel"):
         return XselBackend()
     if shutil.which("wl-copy"):
-        return WaylandBackend()
+        return WlClipboardBackend()
     raise TransportError(
         "no clipboard helper found; install wl-clipboard, xclip or xsel"
     )

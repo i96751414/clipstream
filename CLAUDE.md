@@ -34,7 +34,7 @@ Dependencies point inwards, from the edges to the core:
 cli ──> transfer, pipe ──> stream ──> frame, secure, encoding, transport
  ├────> forward ──> mux ─────┘                                    │
  │         └──────> socks                                         │
- ├────> clipboard (platform adapters) ──> command ────────────────┤
+ ├────> clipboard (platform adapters) ──> command, wayland ───────┤
  ├────> via (files, commands) ──> command, encoding (its tag) ────┘
  └────> console, bootstrap, transport (its errors)
 ```
@@ -55,6 +55,7 @@ cli ──> transfer, pipe ──> stream ──> frame, secure, encoding, trans
 | `command` | running a command for `clipboard` and `via`: only for so long, and only so much of its output |
 | `util` | helpers too small for a module of their own, that any module may use. No I/O, no imports of ours |
 | `clipboard` | a `Backend` for each platform: the real `Transport` |
+| `wayland` | a client for the clipboard protocols of Wayland compositors, for `clipboard` |
 | `via` | a file or commands as the `Transport`, instead of a clipboard |
 | `transfer` | files and folders as a tar stream over a connection |
 | `pipe` | raw bytes between a connection and two files, such as stdin and stdout |

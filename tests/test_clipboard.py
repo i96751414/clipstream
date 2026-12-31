@@ -299,12 +299,35 @@ def test_half_a_character_on_windows():
 
 
 def test_what_a_back_end_is():
-    for b in (cb.WindowsBackend, cb.MacBackend, cb.WaylandBackend, cb.XclipBackend, cb.XselBackend):
+    for b in (cb.WindowsBackend, cb.MacBackend, cb.WlClipboardBackend, cb.XclipBackend,
+              cb.XselBackend, *([] if os.name == "nt" else [cb.WaylandBackend])):
         assert issubclass(b, Transport)
         assert (b.holds, b.same_slot) == (Holds.ASCII, True)
     anything = bytes(range(256))                # what someone has copied isn't always UTF-8
     b = _backend(paste="sys.stdout.buffer.write(bytes(range(256)))")
     assert b.read() == anything and b.read(200) == anything[:200]
+
+
+def test_which_back_end():
+    def chosen(*installed, **env):
+        with (mock.patch.object(sys, "platform", "linux"),
+              mock.patch.dict(os.environ, env, clear=True),
+              mock.patch.object(cb.shutil, "which", lambda name: name in installed)):
+            return type(cb.get_backend())
+    if os.name == "nt":
+        return
+    on = {"WAYLAND_DISPLAY": "/nonexistent"}    # so without the protocol we need
+    assert chosen("wl-copy", "xclip", "xsel", **on) is cb.WlClipboardBackend
+    assert chosen("wl-copy", "xclip", "xsel") is chosen("xclip", **on) is cb.XclipBackend
+    assert chosen("wl-copy", "xsel") is cb.XselBackend
+    assert chosen("wl-copy") is cb.WlClipboardBackend
+    assert "install wl-clipboard" in str(raises(cb.TransportError, chosen, **on))
+    with mock.patch.object(cb, "WaylandBackend", mock.Mock()) as native:
+        native.shared.return_value = ours = mock.Mock()
+        assert chosen("wl-copy", **on) is chosen(**on) is type(ours)
+        native.shared.return_value.token.side_effect = cb.TransportBusy  # it has gone since
+        assert chosen("wl-copy", **on) is cb.WlClipboardBackend
+        assert chosen("wl-copy") is cb.WlClipboardBackend
 
 
 def test_old_error_names():

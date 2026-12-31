@@ -10,6 +10,7 @@ from _util import main, raises
 
 from clipstream import cli
 from clipstream.clipboard import Backend
+from clipstream.transport import TransportError
 
 
 def parse(*args):
@@ -154,6 +155,16 @@ def test_debug_shows_more_and_when():
     assert messages(debug=False) == "[clipstream] hello\n"
     assert re.fullmatch(r"\[clipstream \d\d:\d\d:\d\d\.\d{3}\] hello\n"
                         r"\[clipstream \d\d:\d\d:\d\d\.\d{3}\] detail\n", messages(debug=True))
+
+
+def test_content_that_does_not_stay():
+    """The transfer is done, so that is only worth a warning."""
+    slot = mock.Mock()
+    slot.close.side_effect = TransportError("it is gone")
+    with mock.patch.object(cli.log, "warning") as warning:
+        cli._close(slot)
+        cli._close(None)
+    assert warning.call_args.args == ("warning: %s", slot.close.side_effect)
 
 
 if __name__ == "__main__":

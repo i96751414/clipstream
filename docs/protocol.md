@@ -161,7 +161,7 @@ something to send or a frame is back on the clipboard, the peer has the full `--
 - A lost peer goes unnoticed for that much longer, whatever the reason. The other commands would keep the user waiting
   for the rest of the data, so they don't yield.
 - Neither does a connection of which one side has ended its stream, as the other may be waited for.
-- Without a change counter, as on Linux, foreign content is read at every poll. While yielding, a side pauses five times
+- Without a change counter, as on X11 and GNOME, foreign content is read at every poll. While yielding, a side pauses five times
   as long as that takes, up to half a second, or a large image would keep both machines busy.
 
 ### Looking less often

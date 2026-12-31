@@ -203,7 +203,8 @@ def test_transient_clipboard_failures():
 
         def write(self, text):
             if self._busy():
-                raise TransportBusy("locked by another program")
+                # The second is what the system may say, as with too many open files.
+                raise (TransportBusy, OSError)[self.n % 2]("locked by another program")
             super().write(text)
 
     s = SharedSlot()
@@ -279,13 +280,14 @@ def test_failed_read_is_retried_at_once():
 
 
 def test_permanently_busy_clipboard_is_reported():
-    class Busy(Slot):
-        def write(self, text):
-            raise TransportBusy("locked by another program")
+    for error in (TransportBusy, OSError):
+        class Busy(Slot):
+            def write(self, text, error=error):
+                raise error("locked by another program")
 
-    a = Connection(Busy(SharedSlot()), active=True, io_timeout=0.2, **FAST)
-    e = raises(ConnectionError, a.connect, 5)
-    assert "locked by another program" in str(e)
+        a = Connection(Busy(SharedSlot()), active=True, io_timeout=0.2, **FAST)
+        e = raises(ConnectionError, a.connect, 5)
+        assert "locked by another program" in str(e)
 
 
 def test_hung_clipboard_does_not_block_api():

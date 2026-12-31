@@ -25,14 +25,18 @@ of what someone has copied has to be loaded, however much that is.
 
 A clipboard is shared with every other program, so "busy" is normal: transports
 raise :class:`TransportBusy` for failures worth retrying and a plain
-:class:`TransportError` for permanent ones.
+:class:`TransportError` for permanent ones. An ``OSError`` is retried, too.
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 from enum import Enum
-from typing import Optional
+from types import TracebackType
+from typing import Optional, Self
+
+log = logging.getLogger("clipstream")
 
 
 class TransportError(RuntimeError):
@@ -66,6 +70,23 @@ class Transport:
 
     def token(self) -> Optional[object]:
         return None
+
+    def close(self) -> None:
+        """Call this when done, or at the latest before the program ends. What was written last
+        then stays, for the other side. Raises `TransportError` if it doesn't. Leaving a
+        ``with`` block does the same."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Optional[type[BaseException]], exc: Optional[BaseException],
+                 tb: Optional[TracebackType]) -> None:
+        try:
+            self.close()
+        except TransportError as e:
+            if exc_type is None:
+                raise
+            log.warning("warning: %s", e)  # what went wrong first matters more
 
 
 # --------------------------------------------------------------------------

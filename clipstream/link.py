@@ -106,10 +106,11 @@ class FrameLink:
 
     def _io(self, name: str, *args: bytes | int) -> tuple[bool, Any]:
         """Run a transport operation -> (ok, value). A busy clipboard is
-        tolerated until it has been unusable for ``io_timeout``."""
+        tolerated until it has been unusable for ``io_timeout``, and so is an error of the
+        system, such as too many open files."""
         try:
             value = getattr(self.transport, name)(*args)
-        except TransportBusy as e:
+        except (TransportBusy, OSError) as e:
             now = time.monotonic()
             log.debug("%s BUSY  %s: %s", self._name, name, e)
             if now - self._failing.setdefault(name, now) > self._io_timeout:

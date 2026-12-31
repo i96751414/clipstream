@@ -6,11 +6,15 @@ import random
 import sys
 import threading
 import time
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from _util import raises
+
+from clipstream import transport
 from clipstream.stream import Connection
-from clipstream.transport import InMemoryTransport, SharedSlot
+from clipstream.transport import InMemoryTransport, SharedSlot, Transport, TransportError
 
 
 def _run_pair(password=None, noise=False, size_a=40_000, size_b=25_000,
@@ -101,6 +105,35 @@ def test_frames_are_logged_and_nothing_is_printed():
     assert {" ".join(s.split()[:2]) for s in seen} >= {
         "active READ", "active WROTE", "passive READ", "passive WROTE"}, seen
     assert out.getvalue() == ""
+
+
+def test_with_block():
+    class Closing(Transport):
+        def close(self):
+            closed.append(True)
+            if fails:
+                raise TransportError("it didn't stay")
+    for fails in (False, True):
+        closed = []
+        with contextlib.suppress(TransportError), Closing() as b:
+            assert isinstance(b, Closing) and not closed
+        assert closed == [True]
+
+        def program():
+            with Closing():
+                raise ValueError("what went wrong first")
+        with mock.patch.object(transport.log, "warning") as warning:
+            raises(ValueError, program)
+        assert len(closed) == 2
+        said = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+        assert said == (["warning: it didn't stay"] if fails else [])
+    with Transport():              # most have nothing to do for it
+        pass
+
+    def fine():
+        with Closing():
+            pass
+    assert "didn't stay" in str(raises(TransportError, fine))
 
 
 if __name__ == "__main__":

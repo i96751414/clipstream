@@ -261,7 +261,7 @@ class Command:
                 # still write an old frame.
                 code = command.run(self._command, talk, COMMAND_TIMEOUT, own_group=True,
                                    stdin=stdin, stdout=stdout, stderr=self._fresh_complaints())
-            except OSError as e:
+            except (FileNotFoundError, PermissionError) as e:  # others may pass
                 raise TransportError(f"can't run {self._name}: {e.strerror}") from None
             except subprocess.TimeoutExpired:
                 raise TransportBusy(f"{self._name} did not respond") from None
