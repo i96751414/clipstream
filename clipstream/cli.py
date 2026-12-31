@@ -7,11 +7,13 @@ import contextlib
 import getpass
 import logging
 import os
+import queue
 import signal
 import socket
 import stat
 import sys
 import tarfile
+import threading
 import time
 import warnings
 from collections.abc import Callable, Sequence
@@ -35,7 +37,11 @@ log = logging.getLogger("clipstream")
 T = TypeVar("T")
 
 CONNECT_TIMEOUT = 30.0
+SIGNAL_PAUSE = 0.25  # seconds; before Python 3.14, Windows may tell us of Ctrl+C only after it
 BUSY_TIMEOUT = 2.0  # for `bootstrap` to get hold of the clipboard
+EXPECTED = (RuntimeError, OSError, tarfile.TarError)  # errors: anything else is a bug
+CLEAN_UP_TIMEOUT = 5.0  # to remove what has been received in part
+CHUNK = 64 * 1024  # to write to stdout at once
 MAX_FILES = 4096
 # What the other side has to run
 COUNTERPARTS = {"send": "recv", "recv": "send", "pipe": "pipe", "forward": "forward"}
@@ -305,8 +311,9 @@ def main(argv: Sequence[str] | None = None, pasted: bool = False) -> int:
     skipped = SkipList()
     doors: list[Door] = []
     allowed = AllowList()
+    work = _Work()
     try:
-        _tell_the_peer_when_stopped()
+        _raise_when_stopped()
         # Fail on local problems before involving the peer.
         if sending:
             os.stat(args.path)
@@ -336,37 +343,19 @@ def main(argv: Sequence[str] | None = None, pasted: bool = False) -> int:
         conn = _make_conn(args, backend, active=active)
         log.info("backend=%s role=%s, waiting for peer...", backend.name,
                  "active" if active else "passive")
-        if piping or forwarding:
-            if args.listen:
-                _wait_for_peer(conn)
-            else:
-                conn.connect(CONNECT_TIMEOUT)
-            log.info("connected")
-            if piping:
-                _pipe_stdio(conn)
-            else:
-                forward(conn, doors, allowed, on_ready=lambda: _show_doors(doors))
-        else:
-            conn.connect(CONNECT_TIMEOUT)
-            log.info("connected; %s", "sending" if sending else "receiving")
-            meter = RateMeter("sent" if sending else "recv")
-            if sending:
-                n = send_path(conn, args.path, progress=meter, on_skip=skipped.add)
-            else:
-                n = recv_path(conn, args.dest, progress=meter, on_skip=skipped.add,
-                              limit_folders=not args.no_folder_limit)
-            meter.done(n)
-        conn.shutdown()
-        _ignore_signals()  # all is done, and what is on the clipboard has to stay there
+        work.run(lambda: _serve(args, conn, doors, allowed, skipped, work))
     except KeyboardInterrupt:
         _ignore_signals()
+        _abort(conn, "interrupted")  # first, as nobody may read our messages
         log.error("interrupted")
-        _abort(conn, "interrupted")
+        if args.cmd == "recv":  # nothing else leaves anything, and some of it may hang
+            work.wait(CLEAN_UP_TIMEOUT)
         return 130
-    except (RuntimeError, OSError, tarfile.TarError) as e:
+    except EXPECTED as e:
         _ignore_signals()
-        log.error("error: %s", e)
         _abort(conn, str(e))
+        log.error("error: %s", e)
+        work.wait(CLEAN_UP_TIMEOUT)
         return 1
     finally:
         _close(backend)
@@ -378,11 +367,43 @@ def main(argv: Sequence[str] | None = None, pasted: bool = False) -> int:
     return 0
 
 
+def _serve(args: argparse.Namespace, conn: Connection, doors: list[Door], allowed: AllowList,
+           skipped: SkipList, work: _Work) -> None:
+    """The commands that need a peer, from connecting to it until both are done."""
+    def progress(n: int) -> None:
+        work.check()
+        meter(n)
+
+    if args.cmd in ("pipe", "forward"):
+        if args.listen:
+            _wait_for_peer(conn)
+        else:
+            conn.connect(CONNECT_TIMEOUT)
+        log.info("connected")
+        if args.cmd == "pipe":
+            _pipe_stdio(conn, work)
+        else:
+            forward(conn, doors, allowed, on_ready=lambda: _show_doors(doors))
+    else:
+        sending = args.cmd == "send"
+        conn.connect(CONNECT_TIMEOUT)
+        log.info("connected; %s", "sending" if sending else "receiving")
+        meter = RateMeter("sent" if sending else "recv")
+        if sending:
+            n = send_path(conn, args.path, progress=progress, on_skip=skipped.add)
+        else:
+            n = recv_path(conn, args.dest, progress=progress, on_skip=skipped.add,
+                          limit_folders=not args.no_folder_limit)
+        work.check()
+        meter.done(n)
+    conn.shutdown()
+
+
 def _make_copy(args: argparse.Namespace) -> int:
     """The commands that need no peer."""
     try:
         if args.cmd == "install":
-            _tell_the_peer_when_stopped()  # here: clean up when stopped
+            _raise_when_stopped()
             bootstrap.install(args.folder)
             log.info("installed; to use it, run: python \"%s\" --help", args.folder)
         elif args.print:
@@ -440,9 +461,9 @@ def _wait_for_peer(conn: Connection) -> None:
                 log.warning("still waiting: %s", said)
 
 
-def _pipe_stdio(conn: Connection) -> None:
-    source = open(sys.stdin.fileno(), "rb", buffering=0, closefd=False)
-    pipe(conn, source, _Stdout(), until_peer_ends=source.isatty())
+def _pipe_stdio(conn: Connection, work: _Work) -> None:
+    source = _Stdin(work)
+    pipe(conn, source, _Stdout(work), until_peer_ends=source.isatty())
 
 
 def _allow_many_files() -> None:
@@ -463,17 +484,45 @@ def _show_doors(doors: list[Door]) -> None:
     log.info("ready; stop with Ctrl+C")
 
 
+class _Stdin:
+    """Standard input. Ctrl+C also ends the program that writes to it. The peer must not take that
+    for the end of the data, nor hear only of an error that it causes."""
+
+    def __init__(self, work: _Work) -> None:
+        self._work = work
+        self._file = open(sys.stdin.fileno(), "rb", buffering=0, closefd=False)
+        self.isatty = self._file.isatty
+
+    def read(self, size: int) -> bytes | None:
+        try:
+            data = self._file.read(size)
+        except OSError:
+            self._work.check_signals()
+            raise
+        if data == b"":
+            self._work.check_signals()
+        return data
+
+
 class _Stdout:
     """Standard output that can be ended while we go on running.
 
     Unbuffered: bytes are passed on as they come, and after an error there is
     nothing left to flush when we exit."""
 
-    def __init__(self) -> None:
+    def __init__(self, work: _Work) -> None:
+        self._work = work
         self._file = open(os.dup(sys.stdout.fileno()), "wb", buffering=0)
-        self.write = self._file.write
         with open(os.devnull, "wb") as null:  # leave no other copy open
             os.dup2(null.fileno(), sys.stdout.fileno())
+
+    def write(self, data: memoryview) -> int | None:
+        self._work.check()
+        try:
+            return self._file.write(data[:CHUNK])
+        except OSError:  # Ctrl+C may also have ended the program that reads this
+            self._work.check_signals()
+            raise
 
     def close(self) -> None:
         fd = self._file.fileno()
@@ -484,17 +533,91 @@ class _Stdout:
         self._file.close()
 
 
-def _tell_the_peer_when_stopped() -> None:
-    """Treat `STOP_SIGNALS` like Ctrl+C, so that the peer hears of it and no temporary
-    file stays behind: ssh hangs up on its ProxyCommand. Those set to be ignored, as by
-    nohup, still are."""
-    def stop(*_: object) -> Never:
+class _Work:
+    """What we do with a connection, in a thread of its own.
+
+    Python handles signals in the main thread, between any two of its steps. To raise an
+    exception there isn't safe once we share locks with other threads: just after one has been
+    taken, it would stay taken for good, and the peer never hear of us again. So here the main
+    thread only waits, and a signal only tells it to stop doing that."""
+
+    def __init__(self) -> None:
+        # Why the main thread is to go on: an error, or None. Or what it is to set, and wait on.
+        # Signal handlers may use this kind of queue.
+        self._news: queue.SimpleQueue[BaseException | threading.Event | None] = (
+            queue.SimpleQueue())
+        self._thread: threading.Thread | None = None
+        self._stopped = False
+
+    def run(self, fn: Callable[[], None]) -> None:
+        """Returns, or raises, as ``fn`` does. Raises `KeyboardInterrupt` if we are to stop: then
+        abort the connection, for ``fn`` to fail, and `wait`. ``fn`` also has to `check` now and
+        then."""
+        _when_stopped(self._stop)
+        thread = threading.Thread(target=self._run, args=(fn,), name="clipstream-work", daemon=True)
+        thread.start()
+        self._thread = thread
+        while True:
+            with contextlib.suppress(queue.Empty):
+                news = self._news.get(timeout=SIGNAL_PAUSE)
+                if not isinstance(news, threading.Event):
+                    break
+                news.set()
+        if news is not None:
+            raise news
+
+    def _stop(self) -> None:
+        self._news.put(KeyboardInterrupt())
+        self._stopped = True  # only now, or `run` could get what `check` raises
+
+    def check(self) -> None:
+        """Raises if we are to stop. Without this, much more could be done with what has
+        already arrived."""
+        if self._stopped:
+            raise RuntimeError("interrupted")
+
+    def check_signals(self) -> None:
+        """Like `check`, but also notices a signal that Python hasn't handled yet: it does so
+        before the main thread can answer us."""
+        if sys.platform == "win32":
+            time.sleep(0.05)  # Ctrl+C gets a thread of its own there, which may be late
+        answered = threading.Event()
+        self._news.put(answered)
+        while not answered.wait(SIGNAL_PAUSE):
+            self.check()  # it no longer answers then
+        self.check()
+
+    def _run(self, fn: Callable[[], None]) -> None:
+        error: Exception | None = RuntimeError("unexpected; see the details")
+        try:
+            fn()
+            error = None
+        except EXPECTED as e:
+            error = e
+        finally:  # Python shows any other exception, for which there must be time
+            self._news.put(error)
+
+    def wait(self, timeout: float) -> None:
+        """Let it clean up."""
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+
+def _raise_when_stopped() -> None:
+    """Treat `STOP_SIGNALS` like Ctrl+C, so that no temporary file stays behind."""
+    def stop() -> Never:
         _ignore_signals()
         raise KeyboardInterrupt
 
+    _when_stopped(stop)
+
+
+def _when_stopped(do: Callable[[], None]) -> None:
+    """Call ``do`` on Ctrl+C or one of `STOP_SIGNALS`, so that the peer hears of it: ssh hangs up
+    on its ProxyCommand. Those set to be ignored, as by nohup, still are."""
     for sig in (signal.SIGINT, *STOP_SIGNALS):
-        if signal.getsignal(sig) in (signal.SIG_DFL, signal.default_int_handler):
-            signal.signal(sig, stop)
+        if signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, lambda *_: do())
 
 
 def _ignore_signals() -> None:

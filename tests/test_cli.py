@@ -2,6 +2,7 @@
 import contextlib
 import os
 import random
+import re
 import select
 import signal
 import socket
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from unittest import mock
 
 from _util import copy, main, raises, rand_bytes, wait_for
 
@@ -21,6 +23,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WINDOWS = sys.platform == "win32"
 # Bytes that take about 2 s to send, to interrupt that
 LONG = 8_000_000
+# With `late_signals`, too. On Windows we can't do that, but before Python 3.14 they are late.
+LATE = (False,) if WINDOWS else (False, True)
 
 
 class Bench:
@@ -32,7 +36,8 @@ class Bench:
         return os.path.join(self.dir, name)
 
     def cli(self, *args, connect=None, old_tar=False, folder_limit=None, stalled=None,
-            **popen):
+            interrupt_lock=None, slow_files=None,
+            late_signals=False, **popen):
         env = dict(os.environ, CLIPSTREAM_TEST_CLIP=self.path("clip"))
         if connect:
             env["CLIPSTREAM_TEST_CONNECT"] = str(connect)
@@ -42,6 +47,12 @@ class Bench:
             env["CLIPSTREAM_TEST_FOLDER_LIMIT"] = str(folder_limit)
         if stalled:
             env["CLIPSTREAM_TEST_STALLED"] = stalled
+        if slow_files:
+            env["CLIPSTREAM_TEST_SLOW_FILES"] = str(slow_files)
+        if late_signals:
+            env["CLIPSTREAM_TEST_LATE_SIGNALS"] = "1"
+        if interrupt_lock:
+            env["CLIPSTREAM_TEST_INTERRUPT_LOCK"] = str(interrupt_lock)
         return subprocess.Popen(
             [sys.executable, os.path.join(HERE, "_file_clipboard_cli.py"), *args],
             env=env, **{
@@ -66,6 +77,11 @@ class Bench:
 
     def started(self):
         wait_for(lambda: os.path.isdir(self.dst) and os.listdir(self.dst), 10)
+
+
+def until_connected(p):
+    while b"connected" not in (line := p.stderr.readline()):
+        assert line, "it has ended"
 
 
 def interrupt(p):
@@ -231,6 +247,293 @@ def test_interrupt_while_the_peer_is_stalled():
     r.communicate()
 
 
+def test_interrupt_as_a_lock_is_taken():
+    """It must not stay taken: the peer would never hear of it."""
+    running = []
+    stdin, theirs = os.pipe()  # never ends
+    for args, other in (["send", "SRC"], ["recv", "--dest", "DST"]), \
+                       (["recv", "--dest", "DST"], ["send", "SRC"]), \
+                       (["pipe"], ["pipe", "--listen"]), \
+                       (["pipe", "--listen"], ["pipe"]), \
+                       (["forward", "--allow-all"], ["forward", "--listen", "--allow-all"]):
+        b = Bench()
+        b.make(LONG)
+        paths = {"SRC": b.src, "DST": b.dst}
+        q = b.cli(*[paths.get(arg, arg) for arg in other], stdin=stdin)
+        p = b.cli(*[paths.get(arg, arg) for arg in args], stdin=stdin,
+                  interrupt_lock=1)
+        running.append((b, p, q))
+    for b, p, q in running:
+        finish(p, 130, "interrupted")
+        finish(q, 1, "reset by peer: interrupted")
+        assert not os.path.exists(b.dst) or os.listdir(b.dst) == [], "left a partial file"
+    os.close(stdin); os.close(theirs)
+
+
+def test_interrupt_ends_what_we_do_with_data_that_has_arrived():
+    """It could overwrite thousands of files."""
+    b = Bench()
+    os.mkdir(b.src)
+    for i in range(3000):
+        with open(os.path.join(b.src, str(i)), "w"):
+            pass
+    r = b.cli("recv", "--dest", b.dst, slow_files=0.002)
+    s = b.cli("send", b.src)
+    into = os.path.join(b.dst, os.path.basename(b.src))
+    wait_for(lambda: os.path.isdir(into) and len(os.listdir(into)) > 100, 15)
+    interrupt(r)
+    said = time.monotonic()
+    before = len(os.listdir(into))
+    out, _ = r.communicate(timeout=15)
+    took = time.monotonic() - said
+    finish(s, 1, "reset by peer: interrupted")
+    after = os.listdir(into)
+    assert r.returncode == 130 and out.endswith("interrupted\n"), out
+    assert len(after) < before + 300, (before, len(after), took)
+    assert not [name for name in after if not name.isdigit()], "left a partial file"
+
+
+def test_interrupt_ends_our_output():
+    b = Bench()
+    q = b.pipe("--listen", source=subprocess.PIPE)
+    p = b.pipe(source=bytes(LONG))
+    until_connected(q)
+    time.sleep(1)  # until the pipe is full, and more has arrived
+    interrupt(q)
+    time.sleep(0.4)  # until it knows, but not until it ends
+    assert len(q.stdout.read()) < 500_000
+    assert q.wait(5) == 130
+    finish_pipe(p, 1, "reset by peer: interrupted", timeout=5)
+    q.communicate()
+
+
+def test_interrupt_while_nobody_reads_our_output():
+    b = Bench()
+    q = b.pipe("--listen", source=subprocess.PIPE)
+    p = b.pipe(source=bytes(LONG))
+    until_connected(q)
+    time.sleep(1)  # until the pipe is full
+    interrupt(q)
+    assert q.wait(5) == 130
+    finish_pipe(p, 1, "reset by peer: interrupted", timeout=5)
+    q.communicate()
+
+
+def test_unexpected_errors_are_shown():
+    shown = []
+    work = cli._Work()
+    with (mock.patch.object(cli, "_when_stopped"),
+          mock.patch.object(threading, "excepthook", lambda args: shown.append(args.exc_type))):
+        e = raises(RuntimeError, work.run, lambda: {}["nothing"])
+        work.wait(5)
+    assert shown == [KeyError] and "unexpected" in str(e)
+
+
+def test_there_is_time_to_show_unexpected_errors():
+    shown = []
+
+    def show_slowly(args):
+        time.sleep(0.3)
+        shown.append(args.exc_type)
+
+    with (tempfile.TemporaryDirectory() as folder,
+          mock.patch.multiple(cli, _when_stopped=mock.DEFAULT, _ignore_signals=mock.DEFAULT,
+                              _show_messages=mock.DEFAULT, _serve=mock.DEFAULT) as mocked,
+          mock.patch.object(threading, "excepthook", show_slowly)):
+        mocked["_serve"].side_effect = KeyError
+        assert cli.main(["recv", "--dest", folder, "--via", f"file:{folder}/slot"]) == 1
+        assert shown == [KeyError]
+
+
+def test_work_gets_some_time_to_clean_up():
+    work, cleaned, go_on = cli._Work(), [], threading.Event()
+
+    def clean_up_slowly():
+        work.check()
+        stop[0]()
+        try:
+            work.check()
+        except RuntimeError as e:
+            time.sleep(0.2)
+            cleaned.append(str(e))
+            go_on.wait()
+
+    stop = []
+    with mock.patch.object(cli, "_when_stopped", stop.append):
+        raises(KeyboardInterrupt, work.run, clean_up_slowly)
+    work.wait(0.5)
+    assert cleaned == ["interrupted"] and work._thread.is_alive()
+    go_on.set()
+    work.wait(5)
+    assert not work._thread.is_alive()
+
+
+def test_end_of_stdin_is_none_if_ctrl_c_caused_it():
+    """It also ends the program that writes to us. The peer must not take a part for everything."""
+    for late in LATE:
+        b = Bench()
+        q = b.pipe("--listen", source=b"")
+        p = b.pipe(source=subprocess.PIPE, late_signals=late)
+        until_connected(p)
+        p.stdin.write(b"a part")
+        p.stdin.flush()
+        assert q.stdout.read(6) == b"a part"
+        time.sleep(0.5)  # until our end has arrived too, so that all could end properly
+        interrupt(p)
+        time.sleep(0.1)
+        finish_pipe(p, 130, "interrupted", timeout=5)  # ends its stdin
+        finish_pipe(q, 1, "reset by peer: interrupted", timeout=5)
+
+
+def fill(pipe):
+    """From now on, writing to it blocks."""
+    os.set_blocking(pipe, False)
+    with contextlib.suppress(BlockingIOError):
+        while True:
+            os.write(pipe, b"x")
+    os.set_blocking(pipe, True)
+
+
+def test_peer_hears_of_ctrl_c_even_if_our_reader_ends_first():
+    for late in LATE:
+        b = Bench()
+        q = b.pipe("--listen", source=subprocess.PIPE, late_signals=late)
+        p = b.pipe(source=subprocess.PIPE)
+        until_connected(q)
+        q.stdout.close()
+        interrupt(q)
+        time.sleep(0.1)
+        with contextlib.suppress(OSError):  # it may know already
+            p.stdin.write(b"data")
+            p.stdin.flush()
+        assert q.wait(5) == 130
+        finish_pipe(p, 1, "reset by peer: interrupted", timeout=5)
+        q.stdout = None
+        q.communicate()
+
+
+def test_error_of_stdin_is_none_if_ctrl_c_caused_it():
+    work = mock.Mock()
+    with open(os.devnull) as fh, mock.patch.object(sys, "stdin", fh):
+        stdin = cli._Stdin(work)
+    with mock.patch.object(stdin, "_file") as file:
+        file.read.side_effect = OSError("terminal closed")
+        raises(OSError, stdin.read, 10)
+        work.check_signals.side_effect = RuntimeError("interrupted")
+        raises(RuntimeError, stdin.read, 10)
+
+
+def test_no_summary_if_we_are_to_stop():
+    args = cli._parser().parse_args(["recv"])
+    work = cli._Work()
+    with (mock.patch.object(cli, "recv_path", return_value=5),
+          mock.patch.object(cli.RateMeter, "done") as summary):
+        cli._serve(args, mock.Mock(), [], cli.AllowList(), cli.SkipList(), work)
+        assert summary.call_count == 1
+        work._stop()
+        raises(RuntimeError, cli._serve, args, mock.Mock(), [], cli.AllowList(), cli.SkipList(),
+               work)
+        assert summary.call_count == 1
+
+
+def test_no_connection_request_stays_if_our_messages_are_blocked():
+    if WINDOWS:
+        return  # as test_peer_is_told_if_our_messages_are_blocked
+    b = Bench()
+    b.make(1000)
+    ours, theirs = os.pipe()
+    p = b.cli("send", b.src, connect=1, stderr=theirs)
+    while b"waiting for peer" not in os.read(ours, 1000):
+        pass
+    fill(theirs)
+
+    def refused():
+        with contextlib.suppress(FileNotFoundError), open(b.path("clip"), "rb") as fh:
+            return Frame.unpack(fh.read()).flags & F_RST
+    wait_for(refused, 8)
+    p.kill()
+    p.communicate()
+    os.close(ours); os.close(theirs)
+
+
+def test_peer_is_told_if_our_messages_are_blocked():
+    if WINDOWS:
+        return  # needs a pipe that is full but doesn't block us
+    for cmd in ("pipe", "forward"):
+        b = Bench()
+        ours, theirs = os.pipe()
+        stdin, never = os.pipe()
+        options = ["--allow-all"] * (cmd == "forward")
+        q = b.cli(cmd, "--listen", *options, stdin=stdin)
+        p = b.cli(cmd, *options, stdin=stdin, stdout=subprocess.DEVNULL, stderr=theirs)
+        seen = b""
+        while (b"ready" if cmd == "forward" else b"connected") not in seen:
+            seen += os.read(ours, 1000)
+        fill(theirs)
+        interrupt(p)
+        finish(q, 1, "reset by peer: interrupted", timeout=8)
+        p.kill()
+        p.wait()
+        for fd in (ours, theirs, stdin, never):
+            os.close(fd)
+
+
+def test_partial_file_is_removed_even_if_that_takes_longer():
+    b = Bench()
+    b.make(1000)
+    r = b.cli("recv", "--dest", b.dst, slow_files=2.5)
+    s = b.cli("send", b.src)
+    b.started()
+    interrupt(r)
+    finish(r, 130, "interrupted")
+    finish(s, 1, "reset by peer: interrupted")
+    assert not [name for name in os.listdir(b.dst) if name.endswith(".part")]
+
+
+def test_no_thread_for_the_work_is_an_error_like_others():
+    work = cli._Work()
+    with (mock.patch.object(cli, "_when_stopped"),
+          mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("too many"))):
+        raises(RuntimeError, work.run, lambda: None)
+        work.wait(5)
+
+
+def test_progress_is_shown_on_a_terminal():
+    if WINDOWS:
+        return  # no pseudo-terminals in its standard library
+    b = Bench()
+    b.make(LONG)
+    ours, theirs = os.openpty()
+    shown = bytearray()
+
+    def read():  # all the time, as macOS only keeps about 1 KB for us
+        while b"END" not in shown:
+            shown.extend(os.read(ours, 1000))
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    r = b.cli("recv", "--dest", b.dst, stderr=theirs)
+    finish(b.cli("send", b.src, stderr=theirs), 0)
+    finish(r, 0)
+    os.write(theirs, b"END")
+    reader.join(5)
+    for label in (b"sent", b"recv"):  # each is drawn over by the next one
+        assert re.search(label + rb": [^\n]*\r(?!\n)", shown), shown
+    os.close(ours); os.close(theirs)
+
+
+def test_interrupt_while_the_clipboard_hangs_and_nobody_is_there():
+    b = Bench()
+    stalled = b.path("stalled")
+    p = b.cli("recv", "--dest", b.dst, stalled=stalled)
+    time.sleep(1)
+    with open(stalled, "w"):
+        pass
+    time.sleep(0.5)
+    interrupt(p)
+    finish(p, 130, "interrupted", timeout=5)
+
+
 def test_interrupt_while_waiting_for_peer():
     b = Bench()
     r = b.cli("recv", "--dest", b.dst)
@@ -333,6 +636,7 @@ def test_stopped_pipe_tells_the_peer():
             while b"connected" not in x.stderr.readline():
                 pass
         p.send_signal(sig)
+        p.wait(5)  # `finish_pipe` ends its stdin, which could be quicker
         finish_pipe(p, 130, "interrupted", timeout=5)
         finish_pipe(q, 1, "reset by peer: interrupted", timeout=5)
 

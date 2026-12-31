@@ -544,13 +544,14 @@ def test_adaptive_poll_leaves_time_to_show_that_we_are_there():
 def test_idle_connection_with_a_clipboard_each():
     """What was copied may reach only one of them, e.g. if the link doesn't pass on images."""
     ta, tb = synced_pair(0.01)
-    a, b = connect(ta, tb, idle_timeout=0.4, keep_copy=600)
+    # With 0.4 s, it failed if a slow machine stood still for 0.3 s.
+    a, b = connect(ta, tb, idle_timeout=1, keep_copy=600)
     ta.slot.write(b"")
-    time.sleep(1.2)
+    time.sleep(2.5)
     a.send(b"still here")
     assert b.recv(timeout=2) == b"still here"
     copy(b"copied", ta.slot, tb.slot)
-    time.sleep(1.0)
+    time.sleep(2)
     assert ta.slot.read() == tb.slot.read() == b"copied"
     a.abort(); b.abort()
 
@@ -562,6 +563,104 @@ def test_abort_reaches_peer_with_reason():
     threading.Timer(0.05, b.abort, ("disk\x1b full",)).start()
     e = raises(ConnectionError, lambda: [a.send(bytes(100_000)) for _ in range(10**6)])
     assert "disk? full" in str(e)
+
+
+def test_abort_ends_a_connect_in_another_thread_even_if_the_clipboard_hangs():
+    ended, go_on = threading.Event(), threading.Event()
+    t = Slot(SharedSlot())
+    a = Connection(t, active=True, **FAST)
+    a.start()
+    wait_for(lambda: t.writes)
+    hanging = threading.Event()
+
+    def hang(*_):
+        hanging.set()
+        go_on.wait(10)
+    t.token = t.read = t.write = hang
+    assert hanging.wait(5)
+
+    def connects():
+        raises(ConnectionError, a.connect)
+        ended.set()
+
+    threading.Thread(target=connects, daemon=True).start()
+    threading.Thread(target=a.abort, args=("interrupted",), daemon=True).start()
+    assert ended.wait(5)
+    go_on.set()
+
+
+def test_abort_or_shutdown_just_as_the_thread_starts():
+    """The peer must hear of it all the same, not wait for an answer to our SYN."""
+    real = threading.Thread.start
+    for active, end in ((True, Connection.abort), (False, Connection.shutdown)):
+        s, starting = SharedSlot(), threading.Event()
+        a = Connection(Slot(s), active=active, **FAST)
+
+        def start_slowly(thread, starting=starting):
+            real(thread)
+            if thread.name == "clipstream":
+                starting.set()
+                time.sleep(0.2)
+        with mock.patch.object(threading.Thread, "start", start_slowly):
+            t = threading.Thread(target=a.start)
+            t.start()
+            assert starting.wait(5)
+            end(a)
+            t.join()
+        assert not a._thread.is_alive()
+        if active:
+            assert Frame.unpack(s.read()).flags & F_RST
+
+
+def test_shutdown_ends_a_connect_in_another_thread():
+    a = Connection(Slot(SharedSlot()), active=False, **FAST)
+    a.shutdown()                # before it has started
+    for hangs in (False, True):
+        slot, go_on = Slot(SharedSlot()), threading.Event()
+        b = Connection(slot, active=False, **FAST)
+        b.start()
+        if hangs:
+            slot.token = lambda go_on=go_on: go_on.wait(20)
+        threading.Timer(0.1, b.shutdown).start()
+        assert "connection closed" in str(raises(ConnectionError, b.connect, 10))
+        go_on.set()
+
+
+def test_connect_in_two_threads_at_once():
+    """There must only be one engine, or both would work on the same data."""
+    s, real, started = SharedSlot(), threading.Thread.start, []
+
+    def start_slowly(thread):
+        real(thread)
+        if thread.name == "clipstream":
+            started.append(thread)
+            time.sleep(0.1)
+    a, b = (Connection(Slot(s), active=active, **FAST) for active in (True, False))
+    with mock.patch.object(threading.Thread, "start", start_slowly):
+        threads = [threading.Thread(target=c.connect, args=(10,)) for c in (a, a, b, b)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert len(started) == 2
+    a.abort(); b.abort()
+
+
+def test_connect_tells_the_peer_before_it_fails():
+    s = SharedSlot()
+    a = Connection(Slot(s), active=True, expects="this", **FAST)
+    b = Connection(Slot(s), active=False, service="that", **FAST)
+    b.start()
+    assert "that" in str(raises(ConnectionError, a.connect, 5))
+    assert not a._thread.is_alive()
+    assert "that" in str(raises(ConnectionError, b.recv, timeout=5))
+
+
+def test_abort_after_the_thread_could_not_be_started():
+    a = Connection(Slot(SharedSlot()), active=True, **FAST)
+    with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("too many")):
+        assert "too many" in str(raises(RuntimeError, a.connect))
+    a.abort()
 
 
 def test_abort_reason_that_utf8_cannot_express():
