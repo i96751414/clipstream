@@ -57,6 +57,14 @@ def test_password_is_used_wherever_it_comes_from():
         assert connection("recv")["password"] == b"env"
 
 
+def test_password_that_is_not_utf_8():
+    """What Python makes of one, as an argument or in the environment. Any bytes will do."""
+    raw = b"caf\xe9"
+    given = raw.decode("utf-8", "surrogateescape")
+    assert password("recv", "--password", given) == (raw, True)
+    assert password("recv", env=given) == (raw, True)
+
+
 def test_defaults_are_those_in_the_docs():
     made = connection("recv")
     assert (made["mtu"], made["idle_timeout"], made["rewrite_pause"], made["compress"]) == \
