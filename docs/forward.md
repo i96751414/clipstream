@@ -110,6 +110,10 @@ This is only about what is written to the clipboard. To also look at it less oft
   the other end sees its connection reset, not just ended. So it can't take a part for the whole. Before that,
   it still gets what `forward` has received for it, unless clipstream itself has ended, or nothing moves
   for 5 s: because the program doesn't read, or the clipboard is that slow.
+  There are two rare exceptions, in which it is as with a direct connection:
+  - On macOS, if clipstream is killed at the very moment it accepts a program, that can see an end without any data.
+  - If a program that uses `-D` gives up at the very moment it is connected, the service can see an end after
+    whatever the program had sent already.
 - **A service that closes early can lose its answer.** If it closes the connection while the program is
   still sending, its machine drops whatever part of the answer `forward` hasn't read yet. Answers of up to
   about 100 KB usually arrive whole. Of a larger one the program may only get the start, and then a reset. That can
