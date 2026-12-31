@@ -28,12 +28,11 @@ import collections
 import struct
 import threading
 import time
-from collections.abc import Callable
 from types import TracebackType
 from typing import Optional, Self
 
 from .stream import Connection, ConnectionError, ConnectionTimeout
-from .util import printable
+from .util import MAX_WAIT, printable, wait_until
 
 HELLO = b"CSMUX\x01"         # the last byte is the version
 HELLO_TIMEOUT = 30.0
@@ -56,7 +55,6 @@ MAX_URGENT = 16 * MAX_STREAMS  # chunks other than data. Only a peer that floods
 
 READ_SIZE = 256 * 1024
 MIN_PIECE = 256              # of a stream's data, though it may not all fit in a frame
-MAX_WAIT = 0.25              # Windows holds back Ctrl+C until a lock wait returns
 
 
 class StreamError(ConnectionError):
@@ -111,7 +109,7 @@ class Stream:
     def wait_opened(self, timeout: Optional[float] = None) -> None:
         """Wait until the peer has accepted the stream. Not needed for sending."""
         with self._cond:
-            if not _wait(self._cond, lambda: self._opened or self._error, timeout):
+            if not wait_until(self._cond, lambda: self._opened or self._error, timeout):
                 raise ConnectionTimeout("no answer to the request to open a stream")
             if not self._opened:  # else there may be data to read, even if it has failed since
                 self._check()
@@ -135,8 +133,9 @@ class Stream:
             off = 0
             while off < len(mv):
                 left = None if deadline is None else deadline - time.monotonic()
-                if not _wait(self._cond, lambda: self._error or self._closing or self._resetting
-                             or len(self._unsent) < self._capacity, left):
+                if not wait_until(
+                        self._cond, lambda: self._error or self._closing or self._resetting
+                        or len(self._unsent) < self._capacity, left):
                     timed_out = ConnectionTimeout("send timed out (backpressure)")
                     timed_out.sent = off
                     raise timed_out
@@ -168,8 +167,8 @@ class Stream:
         if n == 0:
             return b""
         with self._cond:
-            if not _wait(self._cond, lambda: self._unread or self._ended or self._error,
-                         timeout):
+            if not wait_until(self._cond, lambda: self._unread or self._ended or self._error,
+                              timeout):
                 raise ConnectionTimeout("recv timed out")
             if not self._unread:
                 if self._dropped or not self._ended:
@@ -193,7 +192,7 @@ class Stream:
         """Wait until both sides have ended the stream. That doesn't prove that the peer's
         app has read all of it; only an answer from it does."""
         with self._cond:
-            _wait(self._cond, lambda: self._finished or self._error, None)
+            wait_until(self._cond, lambda: self._finished or self._error, None)
             if not self._finished:
                 self._check()
 
@@ -222,7 +221,7 @@ class Stream:
         """Wait until what was sent, and the end if it was, is on its way, or the stream has
         failed, or the peer has made no room for more for ``patience`` seconds."""
         start = time.monotonic()
-        _wait(self._cond, lambda: self._error or not self._has_work and (
+        wait_until(self._cond, lambda: self._error or not self._has_work and (
             not self._unsent
             or time.monotonic() - max(start, self._moved) >= patience), None)
 
@@ -296,7 +295,7 @@ class Mux:
         """Wait until the peer has shown that it is a `Mux` too. Raises if it isn't. Not
         needed before opening streams."""
         with self._lock:
-            _wait(self._changed, lambda: self._ready or self._over, None)
+            wait_until(self._changed, lambda: self._ready or self._over, None)
             self._check()
 
     def open(self, target: bytes) -> Stream:
@@ -304,7 +303,7 @@ class Mux:
         if len(target) > MAX_TARGET:
             raise ValueError(f"target must not be longer than {MAX_TARGET} bytes")
         with self._lock:
-            _wait(self._taken, lambda: len(self._urgent) < MAX_URGENT or self._over, None)
+            wait_until(self._taken, lambda: len(self._urgent) < MAX_URGENT or self._over, None)
             self._check()
             if self._over or self._closing:
                 raise ConnectionError("connection closed")
@@ -320,7 +319,7 @@ class Mux:
         """The next stream the peer has opened, or None if there are no more, as the peer has
         closed its `Mux`, or we ours. Answer with `Stream.confirm` or `Stream.reset`."""
         with self._lock:
-            if not _wait(self._changed, lambda: self._incoming or self._over, timeout):
+            if not wait_until(self._changed, lambda: self._incoming or self._over, timeout):
                 raise ConnectionTimeout("no stream to accept")
             self._check()
             return self._incoming.popleft() if self._incoming else None
@@ -334,7 +333,7 @@ class Mux:
             for s in list(self._streams.values()):
                 if not s._closing:
                     self._reset(s, "closed", 0)
-            _wait(self._taken, lambda: self._over or not self._waiting and all(
+            wait_until(self._taken, lambda: self._over or not self._waiting and all(
                 s._end_sent for s in self._streams.values()), None)
             self._check()
             if self._cut_short:
@@ -595,8 +594,8 @@ class Mux:
     def _on_open(self, ours: bool, number: int, target: bytes) -> None:
         if ours or number != self._last[False] + 1 or len(target) > MAX_TARGET:
             raise ConnectionError("invalid data: bad request for a stream")
-        while not _wait(self._taken, lambda: len(self._urgent) < MAX_URGENT or self._over,
-                        MAX_WAIT):
+        while not wait_until(self._taken, lambda: len(self._urgent) < MAX_URGENT or self._over,
+                             MAX_WAIT):
             self._conn.wait_sent(0)  # raises if it is lost: we don't notice while we wait
         if self._over:
             return
@@ -613,13 +612,3 @@ class Mux:
 def _chunk(s: Stream, kind: int, payload: bytes = b"") -> bytes:
     ours, number = s._key
     return HEADER.pack(kind | (BY_SENDER if ours else 0), number, len(payload)) + payload
-
-
-def _wait(cond: threading.Condition, pred: Callable[[], object],
-          timeout: Optional[float]) -> bool:
-    end = None if timeout is None else time.monotonic() + timeout
-    while not cond.wait_for(pred, MAX_WAIT if end is None else
-                            max(0.0, min(end - time.monotonic(), MAX_WAIT))):
-        if end is not None and time.monotonic() >= end:
-            return False
-    return True

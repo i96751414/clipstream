@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
 from types import TracebackType
 from typing import Optional, Self
 
@@ -42,6 +41,7 @@ from .protocol import MAX_SERVICE, Due, Protocol, State
 from .segment import MAX_MTU, MIN_MTU, SegmentPacker, Source, unpack
 from .timer import RetransmitTimer
 from .transport import Transport
+from .util import wait_until
 
 YIELD_PAUSE = 5              # while yielding, pause this many times as long as a read takes
 MAX_YIELD_PAUSE = 0.5
@@ -50,7 +50,6 @@ MAX_MAX_POLL = 2.0           # beyond, the peer could take us for a clipboard th
 IDLE_POLLS = 8               # look at least this often within ``idle_timeout``
 RST_LINGER = 1.0             # keep defending our RST against overwrites
 REWRITE_PAUSE = 0.1          # default for ``rewrite_pause``
-MAX_WAIT = 0.25              # Windows holds back Ctrl+C until a lock wait returns
 
 
 class ConnectionError(RuntimeError):
@@ -165,6 +164,7 @@ class Connection:
         return self._send.bytes_acked
 
     def start(self) -> None:
+        """Start the engine, unless it has been. `connect()` does this too."""
         with self._lock:  # or `abort` could miss a thread that is just starting
             if self._thread is not None:
                 return
@@ -175,7 +175,8 @@ class Connection:
     def connect(self, timeout: float = 30.0) -> None:
         self.start()
         with self._cond:
-            if not self._wait(lambda: self._dead() or not self._protocol.connecting, timeout):
+            if not wait_until(self._cond, lambda: self._dead() or not self._protocol.connecting,
+                              timeout):
                 hint = f" ({self._protocol.refused})" if self._protocol.refused else ""
                 if self._link.undecodable:
                     hint = (" (a clipstream peer is there but its frames can't be"
@@ -197,7 +198,7 @@ class Connection:
         with memoryview(data).cast("B") as mv, self._cond:
             while off < len(mv):
                 left = None if deadline is None else deadline - time.monotonic()
-                if not self._wait(lambda: self._dead() or self._send.closing
+                if not wait_until(self._cond, lambda: self._dead() or self._send.closing
                                   or self._queue.has_room, left):
                     timed_out = ConnectionTimeout("send timed out (backpressure)")
                     timed_out.sent = off
@@ -243,7 +244,7 @@ class Connection:
             return b""
         with self._cond:
             buf = self._recv
-            if not self._wait(lambda: buf.unread or buf.eof or self._dead(), timeout):
+            if not wait_until(self._cond, lambda: buf.unread or buf.eof or self._dead(), timeout):
                 raise ConnectionTimeout("recv timed out")
             if buf.unread:
                 out = buf.take(n)
@@ -286,7 +287,7 @@ class Connection:
         acknowledged all of it. Returns False on timeout, raises if the
         connection failed first."""
         with self._cond:
-            if not self._wait(lambda: self._send.fin_acked or self._dead(), timeout):
+            if not wait_until(self._cond, lambda: self._send.fin_acked or self._dead(), timeout):
                 return False
             # A peer may close first if it has everything we sent so far. That is
             # only all of it if we had ended our stream.
@@ -315,7 +316,7 @@ class Connection:
                 self._stop.set()
                 return
             if self._send.closing:
-                self._wait(self._dead, timeout)
+                wait_until(self._cond, self._dead, timeout)
             p = self._protocol
             if p.state in (State.LISTEN, State.SYN_SENT):
                 self._stop.set()
@@ -352,15 +353,6 @@ class Connection:
             self.shutdown()
 
     # -- helpers (lock held) --------------------------------------------------
-    def _wait(self, pred: Callable[[], object], timeout: Optional[float]) -> bool:
-        end = None if timeout is None else time.monotonic() + timeout
-        while True:
-            left = MAX_WAIT if end is None else min(end - time.monotonic(), MAX_WAIT)
-            if self._cond.wait_for(pred, max(left, 0.0)):
-                return True
-            if end is not None and time.monotonic() >= end:
-                return False
-
     def _dead(self) -> bool:
         return (self._protocol.error is not None or self._protocol.state == State.CLOSED
                 or self._stop.is_set())
