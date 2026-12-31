@@ -41,7 +41,9 @@ the data or interfere. For a file, that is everyone who gets into the folder, un
 all its users. So use a password, above all for [`forward`](#forwarded-ports).
 
 - The last frame stays there. Synced folders and databases may keep older ones as well.
-- `--password` and what you put into a `cmd:` may show in the process list.
+- `--password` and what you put into a `cmd:` may show in the process list. On most Wayland desktops, that may last until
+  something else is copied, as [a process stays behind](troubleshooting.md#windows-flicker-or-lose-the-focus). It is a copy
+  of the program, so what that had in memory, such as the password, stays there too.
 - The commands are only those you give. Nothing that arrives gets into them.
 
 ## What arrives

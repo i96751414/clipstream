@@ -25,8 +25,8 @@ read or write. [See it frame by frame.](docs/protocol.md#one-transfer)</sub>
 ## Quick start
 
 You need Python 3.11.4 or newer on both machines, and copy and paste between them in both
-directions. Linux also needs `wl-clipboard`, `xclip` or `xsel`; macOS and Windows work out of the
-box.
+directions. Linux with X11 or GNOME also needs `wl-clipboard`, `xclip` or `xsel`; macOS, Windows, and
+KDE and most other Wayland desktops work out of the box.
 
 ```bash
 pip install https://github.com/i96751414/clipstream/archive/main.zip
@@ -87,7 +87,7 @@ clipstream forward -L 5432:localhost:5432 --via file:/shared/slot               
 ```python
 from clipstream import Connection, get_backend
 
-with Connection(get_backend(), active=True) as conn:
+with get_backend() as clipboard, Connection(clipboard, active=True) as conn:
     conn.connect()       # the other side uses active=False
     conn.send(b"hello")  # thread-safe, reliable, ordered
     data = conn.recv()   # b"" at the end of the stream
@@ -102,7 +102,7 @@ unaudited, so read [what it does and doesn't protect](docs/security.md) first.
 ## How fast is it?
 
 Fast enough for documents, logs and source trees; a last resort for a disk image. These figures
-are for Linux, from a model of a clipboard where every read or write takes 50 ms:
+are for X11, from a model of a clipboard where every read or write takes 50 ms:
 
 | data | default | `--mtu 1024` |
 |---|---:|---:|
@@ -117,7 +117,8 @@ A real clipboard takes longer for larger frames and may refuse them, so expect l
 | link | status |
 |---|---|
 | macOS and Windows clipboards, on one machine | tested in CI |
-| Wayland (`wl-clipboard`), on one machine | checked by hand |
+| Wayland on KDE Plasma 6.6, on one machine | checked by hand |
+| Wayland with `wl-clipboard`, on one machine | checked by hand |
 | RDP between `xrdp` (X11, `xclip`) and FreeRDP | checked by hand, with delay and packet loss |
 | a file on a container's volume, and Redis, with [`--via`](docs/via.md#where-it-has-been-tried) | checked by hand |
 | RDP clipboard of Windows and Microsoft's clients, VNC, Citrix, VMs, KVM switches | **untested**: try a small file first |

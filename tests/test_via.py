@@ -746,6 +746,9 @@ def test_commands_that_fail():
     for call in (missing.read, lambda: missing.write(FRAME)):
         e = raises(TransportError, call)
         assert not isinstance(e, TransportBusy) and str(e).startswith("can't run tool: ")
+    # But not one that may work later. `FrameLink` tries again after this.
+    with mock.patch.object(command, "run", side_effect=OSError(errno.EMFILE, "too many")):
+        raises(OSError, failing.read)
 
 
 def test_long_or_garbled_complaints():
@@ -837,6 +840,9 @@ def test_no_command_is_left_after_close():
         assert not isinstance(raises(TransportError, call), TransportBusy)
     t.close()
     ViaTransport("file:" + slot()).close()      # has nothing to do
+    with ViaTransport(cmd("get"), cmd("put")) as t:
+        assert not t._in._closed and not t._out._closed
+    assert t._in._closed and t._out._closed
 
 
 def test_command_line_tool_leaves_no_command():

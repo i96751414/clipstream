@@ -103,6 +103,7 @@ flowchart LR
     stream --> frame & secure & transport & encoding
     frame --> encoding --> transport
     clipboard & via --> command & transport
+    clipboard --> wayland --> transport
     via --> encoding
 ```
 

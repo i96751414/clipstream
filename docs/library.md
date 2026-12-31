@@ -3,7 +3,7 @@
 ```python
 from clipstream import Connection, get_backend
 
-with Connection(get_backend(), active=True) as conn:
+with get_backend() as clipboard, Connection(clipboard, active=True) as conn:
     conn.connect()       # the other side uses active=False
     conn.send(b"hello")  # socket-like, thread-safe, reliable, ordered
     data = conn.recv()   # b"" at the end of the stream
@@ -11,6 +11,16 @@ with Connection(get_backend(), active=True) as conn:
 
 Leaving the block closes the connection, and raises if delivery isn't confirmed. An exception inside
 it aborts the connection instead, so the peer can't take a partial stream for a complete one.
+
+That also closes the clipboard. Without `with`, call its `close()` when you are done, or at the latest before your
+program ends. On most [Wayland](usage.md#installing) desktops, what was written last is gone otherwise, and the other
+side may miss the end of the connection. If it is still on the clipboard, a process [stays
+behind](troubleshooting.md#windows-flicker-or-lose-the-focus) to serve it. Elsewhere, `close()` does nothing. If you
+forget it, clipstream tries it as your program ends, but not every version of Python allows that then, nor does it
+happen in each process of `multiprocessing`.
+
+On those Wayland desktops, `get_backend()` returns the same object each time, as it has a thread. Several connections
+may use it, and it can be used again after `close()`.
 
 ## `Connection`
 
@@ -79,7 +89,8 @@ has read it. While a connection has a `Mux`, its own `send` fails. Closing it is
 - `ConnectionError`: the connection was lost or aborted. You never get a fake end of the stream
   instead.
 - `StreamError`: a stream of a `Mux` was refused, reset or lost, a `ConnectionError` too.
-- `TransportError`: there is no usable clipboard, from `get_backend()`.
+- `TransportError`: there is no usable clipboard, from `get_backend()`. Or what was written last can't stay on it,
+  from its `close()` or the end of its `with` block. The connection inside may still have ended well.
 
 `ConnectionTimeout` is a `ConnectionError`. Mind that the latter is clipstream's own, not Python's
 built-in exception of that name: import it from `clipstream`.
@@ -119,11 +130,12 @@ server.join()
 ```python
 from clipstream import Connection, ViaTransport
 
-slot = ViaTransport("file:/shared/slot")   # or two addresses, to read from and to write to
-with Connection(slot, active=True, poll=slot.poll) as conn:
+# Or give it two addresses, to read from and to write to.
+with ViaTransport("file:/shared/slot") as slot, Connection(slot, active=True, poll=slot.poll) as conn:
     ...
-slot.close()                               # with commands: if one hangs, don't leave it behind
 ```
+
+Without `with`, call its `close()` when you are done: with commands, one that hangs would be left behind.
 
 For your own, subclass `Transport` and implement `read(n)`, `write(data)` and, if there is a cheap way
 to tell that the content has changed, `token()`. If it reads one place and writes another, set `same_slot = False`.

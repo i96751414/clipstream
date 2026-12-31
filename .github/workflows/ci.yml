@@ -72,6 +72,8 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, python: "3.11" }
+          # It can't fork in an atexit callback. Newer images don't have it.
+          - { os: ubuntu-24.04, python: "3.12.2" }
           - { os: ubuntu-latest, python: "3.14" }
           - { os: windows-latest, python: "3.14" }
           # Passes, but often waits in vain for a machine, which counts as a failure.

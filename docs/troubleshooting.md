@@ -18,7 +18,7 @@ another password, or a version of clipstream with another protocol. With [`--via
 side writes to a file, and the command that the other reads it with doesn't print all bytes unchanged. Let the first
 write with a command too, then the file only holds text.
 
-**`no clipboard helper found`**: on Linux, install `wl-clipboard`, `xclip` or `xsel`. Or do [without
+**`no clipboard helper found`**: on Linux with X11 or GNOME, install `wl-clipboard`, `xclip` or `xsel`. Or do [without
 a clipboard](via.md).
 
 **With [`--via`](via.md)**: both sides must use the same file or key. With one for each direction, what is `--via-in` on
@@ -54,6 +54,24 @@ Over RDP, reading the clipboard can hang for seconds if the text changes again b
 arrived. clipstream notices that and leaves more time between its frames from then on. A connection
 over which requests are answered usually stalls only once or twice; with both sides sending at will,
 it can still happen now and then.
+
+## Windows flicker, or lose the focus
+
+That happens on Wayland, if the first message shows `backend=wl-clipboard`. Only the window with the
+focus may use the clipboard there, so `wl-copy` and `wl-paste` open a tiny one each time. What you type
+meanwhile may get lost.
+
+clipstream doesn't need them, nor any window, if the compositor has a protocol for clipboard managers:
+`ext-data-control-v1` or `wlr-data-control-unstable-v1`. KDE Plasma has one, and so do Sway and others based on
+wlroots. GNOME doesn't. There, `--poll 0.3` or [`--max-poll 1`](performance.md#adaptive-polling) make it rarer,
+but the first also makes transfers slower.
+
+X11 programs may not get what clipstream has copied until one of their windows has the focus: KDE Plasma only passes
+it on then. If clipstream shares the clipboard with such a program, install `xclip` and start clipstream without the
+environment variable `WAYLAND_DISPLAY`.
+
+Without `wl-copy`, what was copied last must still come from somewhere when clipstream has ended. So on Wayland a
+process stays behind until something else is copied.
 
 ## `no response from peer`
 

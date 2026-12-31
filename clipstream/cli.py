@@ -27,7 +27,7 @@ from .transfer import (
     RateMeter, SkipList, check_destination, check_extraction_support,
     extraction_has_known_holes, recv_path, send_path,
 )
-from .transport import TransportBusy
+from .transport import TransportBusy, TransportError
 from .via import ViaTransport, parse as parse_address
 
 log = logging.getLogger("clipstream")
@@ -171,7 +171,7 @@ def _add_common(p: argparse.ArgumentParser) -> None:
                         "the clipboard text is a third larger (default 256)")
     p.add_argument("--poll", type=_positive, metavar="S",
                    help="clipboard poll interval in seconds (default "
-                        f"{FAST_POLL:g} on Windows, macOS and for files, else "
+                        f"{FAST_POLL:g} on Windows, macOS, most of Wayland and for files, else "
                         f"{Backend.poll:g})")
     p.add_argument("--max-poll", type=_max_poll, metavar="S",
                    help="while nothing is sent or received, look less and less often, up to "
@@ -357,6 +357,7 @@ def main(argv: Sequence[str] | None = None, pasted: bool = False) -> int:
                               limit_folders=not args.no_folder_limit)
             meter.done(n)
         conn.shutdown()
+        _ignore_signals()  # all is done, and what is on the clipboard has to stay there
     except KeyboardInterrupt:
         _ignore_signals()
         log.error("interrupted")
@@ -395,7 +396,8 @@ def _make_copy(args: argparse.Namespace) -> int:
                 raise
         else:
             text = bootstrap.script().encode("utf-8")
-            _to_clipboard(get_backend(), text)
+            with get_backend() as backend:
+                _to_clipboard(backend, text)
             log.info("copied %d KB of text; on the other machine, paste it into a new file, "
                      "such as clip.py, and run: python clip.py --help", len(text) // 1000)
     except KeyboardInterrupt:
@@ -510,8 +512,12 @@ def _abort(conn: Connection | None, reason: str) -> None:
 
 
 def _close(backend: Backend | ViaTransport | None) -> None:
-    if isinstance(backend, ViaTransport):
-        backend.close()  # or a command that hangs could go on without us
+    """Or a command that hangs could go on without us, and what we wrote last be gone."""
+    if backend is not None:
+        try:
+            backend.close()
+        except TransportError as e:
+            log.warning("warning: %s", e)
 
 
 if __name__ == "__main__":

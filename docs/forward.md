@@ -95,8 +95,9 @@ What you copy can still be lost early:
 A program that keeps changing or clearing the clipboard counts as you copying, again and again. While it does, a lost
 connection may go unnoticed until a program sends something; use `--keep-copy 0` then.
 
-Copying the same thing again doesn't start the time again. On Windows and macOS, an empty clipboard counts as something
-copied. On Linux, the first request after you have copied something large can take about half a second longer.
+Copying the same thing again doesn't start the time again. On Windows, macOS and [most of
+Wayland](usage.md#installing), an empty clipboard counts as something copied. On X11 and GNOME, the first request
+after you have copied something large can take about half a second longer.
 
 This is only about what is written to the clipboard. To also look at it less often while nothing happens, use
 [`--max-poll`](performance.md#adaptive-polling).

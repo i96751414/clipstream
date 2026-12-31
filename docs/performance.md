@@ -12,13 +12,14 @@ clipstream can't shorten the round trip of your clipboard, so it does the rest:
    The MTU limits the *compressed* size: a segment takes in data until its frame is full (at most
    4 MiB of input), and is prepared while the previous one awaits its acknowledgement.
 3. **Cheap polling.** Windows and macOS have a change counter (`GetClipboardSequenceNumber()`,
-   `NSPasteboard.changeCount`). It lets a peer notice that nothing has changed without reading the
-   clipboard, so it can look every 5 ms, or as often as Windows' timers allow, which may be every
-   15 ms. On Linux it has to read the content, and does so every 30 ms.
+   `NSPasteboard.changeCount`), and most Wayland compositors tell us of each change. That lets a
+   peer notice that nothing has changed without reading the clipboard, so it can look every 5 ms, or
+   as often as Windows' timers allow, which may be every 15 ms. On X11 and GNOME it has to read the
+   content, and does so every 30 ms.
 
 ## Measurements
 
-These are for Linux and **modelled**: one shared slot where every clipboard read or write takes a
+These are for X11 and GNOME, and **modelled**: one shared slot where every clipboard read or write takes a
 fixed time.
 
 | data | frame size | 50 ms per op | 100 ms per op |
@@ -28,7 +29,7 @@ fixed time.
 | source code | 256 KiB (default) | ~3.8 MiB/s | ~2.1 MiB/s |
 | | 1024 KiB (`--mtu 1024`) | ~12 MiB/s | ~6.2 MiB/s |
 
-With polling every 5 ms, as on Windows and macOS, it is about 10% more on average. How the polling of
+With polling every 5 ms, as on Windows, macOS and most of Wayland, it is about 10% more on average. How the polling of
 both ends falls into step makes single figures up to 20% higher or lower.
 
 They were measured by `python benchmarks/run.py --scale 4`, with `--mtu 1024` and `--op 100` for the
@@ -39,7 +40,7 @@ For files and commands instead of a clipboard, see [there](via.md#speed).
 
 ## Adaptive polling
 
-Without a change counter, as on Linux and with [commands](via.md#commands), each look at the clipboard starts a process,
+Without a change counter, as on X11, GNOME and with [commands](via.md#commands), each look at the clipboard starts a process,
 about 30 times a second, also if nothing happens for hours. With `--max-poll 1`, clipstream does that less and less often
 while nothing is sent or received: after 2 s it starts to wait longer, and after 20 s it looks once a second.
 
@@ -57,8 +58,8 @@ while nothing is sent or received: after 2 s it starts to wait longer, and after
   by up to a few seconds, until some answers have come at the usual speed.
 - It isn't the same as [`--keep-copy`](forward.md#copying-and-pasting-meanwhile), which leaves alone what you copy.
 
-It helps most for a `forward` that is idle for long. For a transfer it makes no difference. On Windows and macOS, and for
-files, a look costs almost nothing, so there is little to gain.
+It helps most for a `forward` that is idle for long. For a transfer it makes no difference. On Windows, macOS and most of Wayland, and
+for files, a look costs almost nothing, so there is little to gain.
 
 ## Several connections
 
