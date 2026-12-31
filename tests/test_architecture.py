@@ -23,7 +23,7 @@ ALLOWED = {
     "protocol": {"buffers", "frame", "pacing", "timer", "util"},
     "link": {"encoding", "frame", "transport"},
     "stream": {"buffers", "frame", "link", "pacing", "protocol", "secure", "segment",
-               "timer", "transport"},
+               "timer", "transport", "util"},
     "command": set(),
     "clipboard": {"command", "transport", "wayland"},
     "wayland": {"transport"},
