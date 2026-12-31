@@ -267,6 +267,18 @@ def test_waiting_for_room_but_not_for_ever():
     assert not s._unsent and since_progress() < 0.4
 
 
+def test_end_while_another_thread_waits_to_send():
+    """It must not wait for room that no longer matters, and hear that not all was sent."""
+    a, b = muxes()
+    s, t = opened(a, b)
+    seen = []
+    sender = start(lambda: seen.append(raises(ConnectionError, s.send, bytes(2_000_000))))
+    wait_for(lambda: not s._credit and len(s._unsent) == s._capacity)
+    s.send_eof()
+    sender.join(5)
+    assert not sender.is_alive() and "already closed" in str(seen)
+
+
 def test_send_that_times_out_says_how_much_it_took():
     a, b = muxes()
     s, t = opened(a, b)
@@ -275,6 +287,16 @@ def test_send_that_times_out_says_how_much_it_took():
     assert 0 < sent < len(data)
     start(lambda: (s.send(data[sent:]), s.send_eof()))
     assert read_all(t) == data
+
+
+def test_nothing_is_waited_for_longer_than_asked():
+    a, b = muxes()
+    raises(ConnectionTimeout, b.accept, timeout=0.1)
+    s = a.open(b"x")
+    raises(ConnectionTimeout, s.wait_opened, timeout=0.1)
+    raises(ConnectionTimeout, s.recv, timeout=0.1)
+    b.accept(timeout=5).confirm()       # and nothing is broken
+    s.wait_opened(timeout=5)
 
 
 def test_negative_size_is_not_the_end():

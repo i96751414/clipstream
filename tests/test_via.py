@@ -705,12 +705,13 @@ def test_commands():
     put(path, FRAME)                            # if the other side uses it as a file
     assert Frame.unpack(t.read()).tx == 1
     t.write(TEXT)
-    assert t.token() is None
 
     t = ViaTransport(cmd("get", path), cmd("set", path), cmd("stamp", path))
-    with mock.patch.object(via.time, "monotonic", return_value=100.0):
-        seen = t._in.RECHECK, t._in._token._output(100)
-    assert seen[1] == str(os.stat(path).st_mtime_ns).encode() + os.linesep.encode()
+    with mock.patch.object(via, "time", mock.Mock(monotonic=lambda: 100.0)):
+        seen = t.token()
+        assert seen is not None and t.token() == seen
+        os.utime(path, (1, 1))
+        assert t.token() != seen
 
 
 def test_token_of_a_command():

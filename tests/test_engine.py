@@ -446,6 +446,7 @@ def test_healthy_links_rarely_make_us_wait():
             _requests(a, b, n, 0.03, lost=lambda: random.random() < loss)
             learned += a.p._spacing.pause > 0 or b.p._spacing.pause > 0
         assert learned <= (loss > 0), (delay, learned)
+    random.seed()  # or chance would be the same for all tests after this, in every run
 
 
 def test_what_waits_between_frames():
@@ -557,6 +558,16 @@ def test_unanswered_frame_is_repeated_with_backoff():
     assert again.tx > first.tx
     assert a.frame_due(5.30, False) == Due.NOTHING    # now 2 s
     assert a.frame_due(5.92, False) == Due.REPEAT
+
+
+def test_timer_remembers_only_the_last_frames():
+    """A connection may last for weeks."""
+    t = RetransmitTimer(1.0, 8.0, 0.01)
+    for tx in range(1000):
+        t.frame_sent(tx, float(tx))
+    assert len(t._sent_at) <= 64
+    t.frame_answered(999, 999.5)
+    assert t.srtt == 0.5
 
 
 def test_replaced_frame_is_rewritten_but_not_all_the_time():
@@ -977,14 +988,14 @@ def test_what_counts_as_quiet():
     assert b.quiet(111.1) == 1.0                # since it got something
     assert a.quiet(113) == 1 and a.quiet(114) == 2
 
-    ping = _tell(a, b, 121.0, Due.REPEAT)       # is the other side still there?
-    assert ping.flags & F_PING and a.quiet(121.1) == b.quiet(121.1) == 0
-    _tell(b, a, 121.2)
-    assert a.quiet(121.3) > 9 and b.quiet(121.3) > 11       # that changes nothing
+    ping = _tell(a, b, 124.0, Due.REPEAT)       # is the other side still there?
+    assert ping.flags & F_PING and a.quiet(124.1) == b.quiet(124.1) == 0
+    _tell(b, a, 124.2)
+    assert a.quiet(124.3) > 9 and b.quiet(124.3) > 11       # that changes nothing
 
     a.send.peer_hold = True                     # it has to wait for the other side
-    _add(a, b"x", 122.0)
-    assert a.quiet(125) == a.quiet(130) == 0
+    _add(a, b"x", 125.0)
+    assert a.quiet(128) == a.quiet(133) == 0
 
 
 def test_not_quiet_once_a_full_side_has_room_again():

@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import tracemalloc
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -774,6 +775,36 @@ def test_no_unsafe_fallback_on_old_python():
         a.abort()
     finally:
         tarfile.data_filter = real
+
+
+def test_progress():
+    for size, shown in ((0, "0 B"), (1023, "1023 B"), (1536, "1.5 KiB"), (5 << 20, "5.0 MiB"),
+                        (3 << 30, "3.0 GiB"), (1 << 41, "2.0 TiB")):
+        assert transfer.human(size) == shown
+
+    now, said = 100.0, []
+
+    def info(text, *args, extra=None):
+        said.append((text % args, bool(extra and extra["progress"])))
+    with (mock.patch.object(transfer, "time", mock.Mock(monotonic=lambda: now)),
+          mock.patch.object(transfer.log, "info", info)):
+        meter = transfer.RateMeter("sent")
+        for at, size in ((102.0, 4096), (102.1, 5000), (104.0, 1 << 20)):
+            now = at
+            meter(size)
+        now = 110.0
+        meter.done(5 << 20)
+    assert said == [("sent: 4.0 KiB  (2.0 KiB/s)", True),     # the second came too soon
+                    ("sent: 1.0 MiB  (256.0 KiB/s)", True),
+                    ("sent: 5.0 MiB in 10.0s (512.0 KiB/s)", False)]
+
+
+def test_progress_counts_what_has_arrived():
+    src, dst = _tree(a=os.urandom(1_000_000)), tempfile.mkdtemp(prefix="cs_dst_")
+    seen = []
+    res, _ = _transfer(os.path.join(src, "a"), dst, progress=seen.append)
+    assert res["send"] == res["recv"] >= 1_000_000, res
+    assert seen == sorted(seen) and seen[0] < 1_000_000 <= seen[-1] <= res["recv"], seen
 
 
 if __name__ == "__main__":
