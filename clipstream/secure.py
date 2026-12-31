@@ -21,7 +21,7 @@ import hmac
 import os
 from typing import Optional
 
-_SALT = b"clipstream-v3-pbkdf2-salt"
+_SALT = b"clipstream-pbkdf2-salt"
 _ITERS = 200_000
 _NONCE = 16
 _TAG = 16
