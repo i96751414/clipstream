@@ -17,6 +17,7 @@ clipstream = "clipstream.cli:main"
 
 [tool.setuptools]
 packages = ["clipstream"]
+package-data = { clipstream = ["py.typed"] }
 
 [tool.setuptools.dynamic]
 version = { attr = "clipstream.__version__" }
