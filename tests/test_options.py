@@ -8,7 +8,7 @@ from unittest import mock
 
 from _util import main, raises
 
-from clipstream import cli
+from clipstream import __version__, cli
 from clipstream.clipboard import Backend
 from clipstream.transport import TransportError
 
@@ -63,6 +63,13 @@ def test_password_that_is_not_utf_8():
     given = raw.decode("utf-8", "surrogateescape")
     assert password("recv", "--password", given) == (raw, True)
     assert password("recv", env=given) == (raw, True)
+
+
+def test_version():
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert raises(SystemExit, parse, "--version").code == 0
+    assert out.getvalue() == f"clipstream {__version__}\n"
 
 
 def test_defaults_are_those_in_the_docs():

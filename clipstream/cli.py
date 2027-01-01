@@ -19,7 +19,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from typing import Never, TypeVar
 
-from . import bootstrap
+from . import __version__, bootstrap
 from .clipboard import Backend, FAST_POLL, get_backend
 from .console import ConsoleHandler
 from .forward import AllowList, Door, Target, forward
@@ -208,6 +208,7 @@ def _parser(pasted: bool = False) -> argparse.ArgumentParser:
         prog="clipstream",
         description="Transfer files/folders, or connect programs, over a shared clipboard "
                     "(RDP, VNC, VM, KVM switch).")
+    ap.add_argument("--version", action="version", version=f"clipstream {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     ps = sub.add_parser("send", help="send a file or folder")
