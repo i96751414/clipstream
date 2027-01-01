@@ -9,7 +9,7 @@ from clipstream.buffers import SendQueue
 from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, Frame)
 from clipstream.protocol import State
 from clipstream.segment import MAX_MTU, MIN_MTU, SegmentPacker
-from clipstream.stream import Connection, ConnectionError, ConnectionTimeout
+from clipstream.stream import HOLD_BACK, Connection, ConnectionError, ConnectionTimeout
 from clipstream.transport import SharedSlot, TransportBusy
 
 
@@ -456,10 +456,25 @@ def test_adaptive_poll_is_not_the_default():
     a._protocol._busy_at = a._pause() - 1e6     # the last time was long ago
     a._protocol.state, a._protocol._owe_now = State.ESTABLISHED, False
     assert a._pause() == 0.02
-    a.send(b"x")
-    assert not a._wake.is_set()                 # more may follow, to go in the same frame
     for wrong in (0, -1, 2.1, float("nan")):
         raises(ValueError, Connection, slot, active=True, max_poll=wrong)
+
+
+def test_a_few_bytes_are_only_held_back_for_a_moment():
+    a = Connection(Slot(SharedSlot()), active=True, poll=0.02)
+    a._protocol.state, a._protocol._owe_now = State.ESTABLISHED, False
+    a.send(b"x")
+    assert a._wake.is_set()                     # it doesn't wait for the next look,
+    since, held_back = a._send._waiting_since, a._send.held_back
+    assert abs(held_back(since) - HOLD_BACK) < 1e-6  # but more may follow, for the same frame
+    assert held_back(since + HOLD_BACK) == 0
+    a._wake.clear()
+    a.send(b"y")
+    assert not a._wake.is_set()                 # no need to look again for each
+    assert a._send._waiting_since == since
+    for held, pause in ((0.004, 0.004), (0.0, 0.02), (1.0, 0.02)):
+        a._send.held_back = lambda now, held=held: held
+        assert a._pause() == pause
 
 
 def test_adaptive_poll_leaves_time_to_show_that_we_are_there():

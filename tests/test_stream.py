@@ -10,10 +10,11 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from _util import FAST, Slot, connect, raises, rand_bytes, wait_for
+from _util import FAST, Slot, connect, pair, raises, rand_bytes, wait_for
 
 from clipstream import pacing, protocol, sizing, transport
 from clipstream.frame import F_RST, Frame
+from clipstream.protocol import State
 from clipstream.stream import Connection, ConnectionError
 from clipstream.transport import InMemoryTransport, SharedSlot, Transport, TransportError
 
@@ -232,6 +233,72 @@ def test_ack_goes_soon_after_the_answer():
             a.data_waiting()
             engine.join(5)
             assert not engine.is_alive() and not a._answering and not a._wake.is_set()
+
+
+def test_no_need_to_look_again_just_before_sending():
+    """Without a change counter, each look reads all there is."""
+    class Counting(Slot):
+        reads = 0
+
+        def read(self, n=None):
+            self.reads += 1
+            return super().read(n)
+
+    for tokens, before, reads in ((False, 0, 0), (True, 0, 1), (False, 100, 1)):
+        slot = Counting(SharedSlot(), tokens=tokens)
+        slot.write(b"copied by someone")
+        a = Connection(slot, active=True, poll=50, idle_timeout=None)
+        a._protocol.state = State.ESTABLISHED
+        a._step()
+        slot.write(b"and something else")
+        a._link.took = 50                            # seconds, that a look takes
+        a._link._used_at -= before
+        looked = slot.reads
+        a.send(b"x")
+        a._send._waiting_since -= 1                  # long enough for more to follow
+        a._step()
+        assert slot.reads - looked == reads and a._send.flight, (tokens, before)
+        a._link._used_at = time.monotonic()
+        a.send(b"y")                                 # can't go yet, so look for the answer
+        a._step()
+        assert slot.reads - looked > reads or tokens
+
+
+def test_answer_goes_without_another_look_if_that_takes_longer_than_the_pause():
+    """With the time between two frames over, the last look is older than ``poll``."""
+    for took, looks in ((50, False), (0.01, True)):  # a short one may be of use
+        slot = Slot(SharedSlot(), tokens=False)
+        slot.write(b"copied by someone")
+        a = Connection(slot, active=True, poll=0.02, idle_timeout=None)
+        a._protocol.state = State.ESTABLISHED
+        a._step()
+        a.send(b"x")
+        a._send._waiting_since -= 1
+        a._protocol.timer.wrote_at -= 1              # so the pause after the last frame is over
+        a._link.took, a._link._used_at = took, time.monotonic() - 0.03
+        seen = []
+        receive = a._receive
+        a._receive = lambda force=False: (seen.append(force), receive(force))
+        a._step()
+        assert a._send.flight and bool(seen) == looks, took
+
+
+def test_a_few_bytes_do_not_wait_for_the_next_look():
+    # Repeated sooner than they look, their frames would replace each other unseen.
+    a, b = pair(poll=0.5, rtx_base=2.0, rtx_cap=8.0)
+    time.sleep(0.1)                                  # until it has looked
+    start = time.monotonic()
+    a.send(b"x")
+    wait_for(lambda: a._send.flight)
+    assert time.monotonic() - start < 0.3
+    a.abort(); b.abort()
+
+
+def test_answer_that_goes_with_the_ack_needs_no_other_look():
+    a = Connection(Slot(SharedSlot()), active=True)
+    a._await_reply = a._wake.set                     # as if the app had answered meanwhile
+    a._step()
+    assert not a._wake.is_set()
 
 
 def test_frames_are_small_again_if_a_late_source_is_in_a_hurry():

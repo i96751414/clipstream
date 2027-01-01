@@ -112,10 +112,23 @@ class SendBuffer:
     def fin_acked(self) -> bool:
         return self._fin_seq is not None and self._unacked > self._fin_seq
 
-    def data_added(self, now: float) -> None:
-        """There is something, or more, in the source."""
-        if self._waiting_since is None:
-            self._waiting_since = now
+    def data_added(self, now: float) -> bool:
+        """There is something, or more, in the source -> whether it was empty before."""
+        if self._waiting_since is not None:
+            return False
+        self._waiting_since = now
+        return True
+
+    @property
+    def can_go(self) -> bool:
+        """There is something to send, and nothing in flight that it would have to wait for."""
+        return self.flight is None and not self.peer_hold and self.has_unsent
+
+    def held_back(self, now: float) -> float:
+        """For how many seconds more a few bytes are held back; 0 if there are none."""
+        if self._waiting_since is None or self.flight is not None:
+            return 0.0
+        return max(0.0, self._waiting_since + self._max_delay - now)
 
     def segment_due(self, ahead: bool, now: float, hurry: bool = False) -> bool:
         """Should another segment be built now? Then answer with `add_segment`, without
@@ -147,8 +160,8 @@ class SendBuffer:
         if (self.late or count) and self.peer_hold:
             return False
         # Building early freezes the segment's size, so only do it once
-        # it can't grow any more. Otherwise give a trickling writer one
-        # poll interval to fill up more than a tiny frame.
+        # it can't grow any more. Otherwise give a trickling writer a
+        # moment to fill up more than a tiny frame.
         # A late source with this much gets more while it is taken, so that fills one too.
         full = (n >= self._raw_max or self.closing
                 or self.late and ahead and n >= PER_FRAME * self._mtu)

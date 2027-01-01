@@ -57,6 +57,7 @@ MAX_YIELD_PAUSE = 0.5
 IDLE_POLLS = 8               # look at least this often within ``idle_timeout``
 RST_LINGER = 1.0             # keep defending our RST against overwrites
 REWRITE_PAUSE = 0.1          # default for ``rewrite_pause``
+HOLD_BACK = 0.005            # seconds, of a few bytes to send, for more that may follow
 
 
 class ConnectionError(RuntimeError):
@@ -165,7 +166,7 @@ class Connection:
         self._cond = threading.Condition(self._lock)
         self._queue = SendQueue(self._lock, max(max_outstanding * start, 2 * largest,
                                                 2 * PER_FRAME * raw_max))
-        self._send = SendBuffer(segment, raw_max, self._queue, max_delay=poll,
+        self._send = SendBuffer(segment, raw_max, self._queue, max_delay=min(poll, HOLD_BACK),
                                 size=FrameSize(start, largest, segment))
         self._late: Optional[LateSource] = None  # see `send_from`
         self._frame_size = start     # in the log
@@ -253,10 +254,10 @@ class Connection:
             self._data_queued()
 
     def _data_queued(self) -> None:
-        self._protocol.data_queued(time.monotonic())
+        first = self._protocol.data_queued(time.monotonic())
         if self._answering:
             self._cond.notify_all()
-        elif self._pausing:
+        elif first or self._pausing:
             self._wake.set()
 
     def recv(self, n: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
@@ -421,11 +422,15 @@ class Connection:
         if self._protocol.yielding(now):
             pause = max(pause, min(YIELD_PAUSE * self._link.took, MAX_YIELD_PAUSE))
         self._pausing = pause > self.poll
+        if held := self._send.held_back(now):
+            pause = min(pause, held)
         return pause
 
     def _step(self) -> None:
-        self._receive()
+        if not (self._send.can_go and self._link.looked(self._link.took)):
+            self._receive()
         self._await_reply()
+        self._wake.clear()  # what has come until now goes along, without another look
         self._fill_window(ahead=False)
         self._transmit()
         # While the peer is busy with this segment, get the next one ready.
