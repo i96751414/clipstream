@@ -143,11 +143,12 @@ class Protocol:
             if tell_peer:
                 self.rst_reason = msg
 
-    def data_queued(self, now: float) -> None:
-        """The app has something, or more, to send."""
-        self.send.data_added(now)
+    def data_queued(self, now: float) -> bool:
+        """The app has something, or more, to send -> True if that should be noticed at once."""
+        first = self.send.data_added(now)
         if not self.send.filling:  # else the app only makes up for what is being taken
             self._ack_delay.data_queued(now)
+        return first and self.state == State.ESTABLISHED and self.send.flight is None
 
     def data_read(self) -> bool:
         """The app has read from the receive buffer -> True if the peer should

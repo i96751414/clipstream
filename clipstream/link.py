@@ -36,6 +36,7 @@ class FrameLink:
         self._clobbered = False
         self._copied_at: Optional[float] = None
         self.took = 0.0       # seconds that the last `read` needed
+        self._used_at = 0.0   # when something was last read or written
         self.undecodable = ""  # why we couldn't read a frame that we have seen
 
     @property
@@ -50,6 +51,11 @@ class FrameLink:
         """True if the last `read` took long and failed. What is on the clipboard now can't be
         read: over RDP, a text that is too large for the link."""
         return "read" in self._failing and self.took > HUNG
+
+    def looked(self, within: float) -> bool:
+        """True if we have read or written something less than ``within`` seconds ago, and to
+        find out if there is something new we would have to read it all again."""
+        return self._seen_token is None and time.monotonic() - self._used_at < within
 
     def read(self, force: bool = False) -> Optional[Frame]:
         """The peer's frame if the clipboard holds one we haven't seen.
@@ -68,6 +74,7 @@ class FrameLink:
         if not ok or held is None:
             return None  # token not recorded: we'll look again next time
         self._seen_token = tok
+        self._used_at = time.monotonic()
         if len(held) > MAX_FRAME:
             held = b""  # it can't be a frame, however it starts
         if held == self._held:
@@ -104,6 +111,7 @@ class FrameLink:
         if not ok:
             return False
         log.debug("%s WROTE %s", self.name, f)
+        self._used_at = time.monotonic()
         if not self._same_slot:
             return True  # what we read next may still be the same, or a new frame
         self._held = data

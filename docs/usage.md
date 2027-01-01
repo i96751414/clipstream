@@ -91,7 +91,7 @@ These work with `send`, `recv`, [`pipe`](pipe.md) and [`forward`](forward.md), u
 | `--mtu KIB` | 256 | max data per clipboard write, after compression. The clipboard text is a third larger. Less is used if the link doesn't take that. See [choosing it](performance.md#choosing---mtu) |
 | `--max-mtu KIB` | 4096, or `--mtu` if given | a long transfer also tries more per write, up to this, and keeps to it if it is faster. `--max-mtu 256` turns that off |
 | `--via`, `--via-in`, `--via-out`, `--via-token` | the clipboard | use [a file or commands](via.md) instead, also on the other side |
-| `--poll S` | 0.005 on Windows, macOS, [most of Wayland](#installing) and for files, else 0.03 | clipboard poll interval; small writes are also held back this long, to go in one frame |
+| `--poll S` | 0.005 on Windows, macOS, [most of Wayland](#installing) and for files, else 0.03 | clipboard poll interval; small writes are also held back this long, but no more than 5 ms, to go in one frame |
 | `--max-poll S` | off | while nothing happens, look less and less often, up to this many seconds apart, 2 at most, and at most an eighth of `--idle-timeout`. See [adaptive polling](performance.md#adaptive-polling) |
 | `--idle-timeout S` | 60 | give up when the peer is silent this long. With `forward`, that can take [longer after you copy something](forward.md#copying-and-pasting-meanwhile) |
 | `--rewrite-pause S` | 0.1 | if another program keeps replacing our frames and the peer is silent, wait up to this long before writing them again; 0 = never wait |
