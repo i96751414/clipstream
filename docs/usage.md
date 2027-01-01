@@ -25,7 +25,7 @@ Both ends must run the same protocol version, so use the same version of clipstr
 
 clipstream is small enough to go through the clipboard by hand:
 
-1. Run `clipstream bootstrap`. It copies a Python script, about 83 KB of text.
+1. Run `clipstream bootstrap`. It copies a Python script, about 88 KB of text.
 2. On the other machine, paste that into a new file in a text editor. Any name will do, for example
    `clip.py`.
 3. Run it with Python. It takes the same arguments as `clipstream`:

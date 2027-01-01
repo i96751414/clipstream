@@ -119,6 +119,7 @@ unknown is ignored, so more can be added without a new protocol version.
 | `DATA` | carries segments |
 | `FIN` | the last of these segments is the last of the stream |
 | `RST` | abort; the payload may hold the reason |
+| `HUNG` | reading one of your frames hung: leave [more time](#quick-successions) between them. Sent until a frame with it was received |
 | `PING` | please answer with any frame |
 | `HOLD` | the receive buffer is full: send no new data. It wouldn't be accepted |
 
@@ -210,18 +211,26 @@ With `--max-poll`, a side that has nothing to do pauses for a 20th of the time t
 There is something to do if data was queued or received, if a full side has room again, or if an answer is due. A SYN
 that was answered but led to nothing for 30 s doesn't count: it was probably left by an earlier run. Checking whether
 the peer is still there doesn't count, or the pause would never get long. Neither side has to know what the other
-does: a frame that is noticed late looks like one that was lost, and is repeated. The pause is at most 2 s, as the
-peer takes a frame that needs over 3 s for [one that got stuck](#quick-successions), and at most an eighth of the
-side's idle timeout.
+does: a frame that is noticed late looks like one that was lost, and is repeated. The pause is at most 2 s, and at most
+an eighth of the side's idle timeout.
 
 ### Quick successions
 
-Over RDP, reading the clipboard can hang for seconds if the text changes again before it has arrived. If
-data written within a round trip of another frame takes far longer than usual to be read (over 3 s and
-four round trips), that has probably happened, unless the last three such frames arrived in time. From
-then on, they are kept half a round trip apart, and more if that wasn't enough. So a connection over which
-requests are answered usually stalls only once or twice; with both sides sending at will, it can still
-happen now and then.
+Over RDP, a text is only fetched when a program asks for it. If it is replaced meanwhile, the read can hang until it is
+given up after 5 s. So a frame that the peer hasn't read yet is left alone for as long as we wait between two looks
+at the clipboard, 30 ms at most, unless it has to be repeated. That is enough between `xrdp` and FreeRDP on the same
+machine.
+
+Over a network it isn't: with 5 ms in each direction, some 40% of the requests hung. Only the side that reads can
+tell that a read hung. It says so in its frames, and from then on both leave half a round trip more, and again if that
+wasn't enough, up to a whole one. As long as only the handshake was measured, they double the time instead, as that
+takes as long as the peer needs to start. An answer that came late because of a hung read isn't measured at all: neither
+for the round trip nor for the size of the frames.
+
+Both can also write at the same moment. Then each has announced a text and waits for that of the other, so both hang,
+and give up at the same moment too. So that it doesn't happen again and again, the active side then writes its frame
+again at once. The passive side leaves the clipboard alone for a round trip, 0.3 s at least: it would only find the text
+that has just hung. Such a hang still costs 5 s now and then if both sides send at will.
 
 ## In the code
 

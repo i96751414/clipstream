@@ -53,9 +53,12 @@ If you know the limit, `--mtu` saves the time to find it: see [choosing it](perf
 ## It stalls for a few seconds
 
 Over RDP, reading the clipboard can hang for seconds if the text changes again before it has
-arrived. clipstream notices that and leaves more time between its frames from then on. A connection
-over which requests are answered usually stalls only once or twice; with both sides sending at will,
-it can still happen now and then.
+arrived. clipstream leaves some time between its frames, and more once that has happened. With both sides sending at
+will, it can still happen now and then, as they may write at the same moment.
+
+If nothing arrives any more in either direction, try to copy something by hand. If that doesn't arrive either, the
+clipboard of the RDP session itself has stopped: connect to it again. Between `xrdp` and FreeRDP, that seems to happen
+in about one of 100 sessions of a minute with many small requests, whatever clipstream does.
 
 In a long transfer, it may also be an attempt to send more at a time, which fails if the link has a limit. That costs
 about 5 s, once. `--debug` says so: `frame size is now ...`. With `--max-mtu 256`, there are no such attempts. If you

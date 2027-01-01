@@ -45,6 +45,7 @@ F_ACK = 0x02   # the `ack` field is meaningful (set on all but the first SYN)
 F_FIN = 0x04   # the last segment here is the final one in the sender's stream
 F_RST = 0x08   # abort the connection (payload: optional UTF-8 reason)
 F_DATA = 0x10  # the frame carries segments (payload + seq)
+F_HUNG = 0x20  # reading one of your frames hung: see `FrameSpacing`
 F_PING = 0x40  # please answer with any frame (keepalive / window probe)
 F_HOLD = 0x80  # sender's receive buffer is full: don't send it new data
 
@@ -166,7 +167,7 @@ class Frame:
         bits = [n for n, b in (
             ("SYN", F_SYN), ("ACK", F_ACK), ("FIN", F_FIN), ("RST", F_RST),
             ("DATA", F_DATA), ("PING", F_PING),
-            ("HOLD", F_HOLD)) if self.flags & b]
+            ("HOLD", F_HOLD), ("HUNG", F_HUNG)) if self.flags & b]
         return (f"Frame(src={self.src} sess={self.session:x} seq={self.seq} "
                 f"ack={self.ack} tx={self.tx} echo={self.echo} "
                 f"len={len(self.payload)} [{'|'.join(bits)}])")

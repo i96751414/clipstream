@@ -48,14 +48,14 @@ class SendQueue:
 
 class Flight:
     """The segments in our newest frame: the first ``count`` of those that aren't acknowledged."""
-    __slots__ = ("count", "payload", "first_tx", "first_at", "written", "unanswered", "since")
+    __slots__ = ("count", "payload", "first_tx", "first_at", "timed", "unanswered", "since")
 
     def __init__(self, count: int, payload: int) -> None:
         self.count = count
         self.payload = payload       # bytes of them
         self.first_tx = 0            # tx of the first frame that carried them; 0 = unsent
         self.first_at = 0.0          # when that was built
-        self.written = 0             # how many frames have carried them
+        self.timed = False           # the answer tells how long a frame of this size takes
         self.unanswered = 0          # how often there was no answer in time, in a row
         self.since = 0.0             # when the wait for the next one began; 0 = it hasn't yet
 
@@ -225,6 +225,11 @@ class SendBuffer:
     def _payload(self, count: int) -> int:
         return sum(len(s.payload) for s in islice(self._segments, count))
 
+    def read_hung(self) -> None:
+        """See `RetransmitTimer.read_hung`."""
+        if self.flight is not None:
+            self.flight.timed = False
+
     def unanswered(self) -> None:
         """The frame in flight hasn't been answered in time. If it may be too large, leave some
         of its segments for later."""
@@ -252,8 +257,7 @@ class SendBuffer:
             payload += len(s.payload)
             self._unacked += 1
         flight, self.flight = self.flight, None
-        once = flight is not None and flight.written == 1
-        self.size.arrived(payload, now - flight.first_at if flight and once else None)
+        self.size.arrived(payload, now - flight.first_at if flight and flight.timed else None)
         return True
 
 

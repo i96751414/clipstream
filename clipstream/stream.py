@@ -424,10 +424,12 @@ class Connection:
         self._pausing = pause > self.poll
         if held := self._send.held_back(now):
             pause = min(pause, held)
+        if self._send.can_go and (spaced := self._protocol.spaced(now)):
+            pause = min(pause, spaced)
         return pause
 
     def _step(self) -> None:
-        if not (self._send.can_go and self._link.looked(self._link.took)):
+        if not self._needless_look():
             self._receive()
         self._await_reply()
         self._wake.clear()  # what has come until now goes along, without another look
@@ -436,8 +438,17 @@ class Connection:
         # While the peer is busy with this segment, get the next one ready.
         self._fill_window(ahead=True)
 
+    def _needless_look(self) -> bool:
+        """True if something can go, and the last look is more recent than another would take, or
+        if the last one hung and the peer needs time to write something else."""
+        return (self._send.can_go and self._link.looked(self._link.took)
+                or self._protocol.gives_way(time.monotonic()))
+
     def _receive(self, force: bool = False) -> None:
         f = self._link.read(force)
+        if self._link.hangs:
+            with self._lock:
+                self._protocol.read_hung(time.monotonic())
         if f is None:
             return
         # Only this thread changes what wants_data() looks at.

@@ -15,7 +15,7 @@ from typing import Optional
 
 from .buffers import ReceiveBuffer, SendBuffer
 from .frame import (
-    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN,
+    F_ACK, F_DATA, F_FIN, F_HOLD, F_HUNG, F_PING, F_RST, F_SYN,
     Frame, OPT_SERVICE, OPT_YIELD, ROLE_ACTIVE, ROLE_PASSIVE, pack_options, pack_segments,
     unpack_options,
 )
@@ -28,6 +28,7 @@ from .util import printable
 
 ANSWER_TIMEOUT = 30.0        # stop repeating a SYN-ACK nobody answers after this
 TOO_LARGE = 10.0             # a frame that takes longer than this to arrive may never do
+GIVE_WAY = 0.3               # or a round trip: enough for a frame of the other side to come
 HOLD_PROBE = 2.0             # probe a full peer after this long without news
 MAX_SERVICE = 64             # bytes of the name of a service
 REPLACED = 16                # timeouts, after ``io_timeout``, that a peer which may have
@@ -86,7 +87,9 @@ class Protocol:
         self._io_timeout = io_timeout    # how long the peer's clipboard may be busy
         self._ack_delay = AckDelay()
         self._rewrites = RewriteLimit(rewrite_pause)
-        self._spacing = FrameSpacing()
+        self._spacing = FrameSpacing(timer.poll)
+        self._gave_way = False       # we wait, or have waited, as a read hung,
+        self._quiet_until = 0.0      # until then
 
         # what we owe the peer
         self._owe_now = active           # write a frame at once (SYN, ACK, ...)
@@ -232,7 +235,6 @@ class Protocol:
                 self._probed_at = now
         else:
             self._owe_now = True  # clipboard busy: try again next poll
-            self._spacing.not_written(f.tx)
 
     # -- inbound --------------------------------------------------------------
     def wants_data(self, f: Frame) -> bool:
@@ -397,8 +399,12 @@ class Protocol:
         self._last_heard = now
         self._rival, self._probed_at = False, None
         self._echo = f.echo
-        self._spacing.peer_heard(f.echo, self.timer.srtt or 0.0, now)
+        hung = bool(f.flags & F_HUNG)
+        self._spacing.peer_heard(f.echo, hung, self.timer.trip, self.timer.srtt or 0.0)
+        if hung:
+            self._answers_were_late()
         self._rewrites.peer_heard()
+        self._gave_way, self._quiet_until = False, 0.0
         self.timer.reset_backoff()
 
     def _set_closed(self, now: float) -> None:
@@ -430,16 +436,39 @@ class Protocol:
         """The same once we wait, and the app may have sent some of its answer."""
         return 0.0 if self.send.closing else self._ack_delay.left(now)
 
-    def _too_soon(self, now: float, pause: float) -> bool:
-        """True if a frame written now replaces one we wrote less than ``pause`` ago, which
-        the peer may be reading. It loses nothing, but see `FrameSpacing`."""
-        return self._echo < self._tx and 0 <= now - self.timer.wrote_at < pause
+    def read_hung(self, now: float) -> None:
+        """Reading what may be a frame took seconds, and failed. Perhaps both sides have
+        written at the same time, and each now waits for the other's text. Both give up at the
+        same time too, so don't write again at the same time: the active side goes first. It
+        has to do so at once, or both would only read, and hang, again."""
+        self._spacing.read_hung(self.timer.trip, self.timer.srtt or 0.0)
+        self._answers_were_late()
+        if self.role == ROLE_ACTIVE:
+            self._owe_now = self._owe_now or self.send.flight is not None
+            return
+        self._gave_way = not self._gave_way
+        if self._gave_way:
+            self._quiet_until = now + max(GIVE_WAY, self.timer.trip or 0.0)
+
+    def gives_way(self, now: float) -> bool:
+        """Leave the clipboard alone for now: see `read_hung`."""
+        return now < self._quiet_until
+
+    def _answers_were_late(self) -> None:
+        self.timer.read_hung()
+        self.send.read_hung()
+
+    def spaced(self, now: float) -> float:
+        """For how many seconds more to leave the last frame alone, as the peer may be reading
+        it. Replacing it loses nothing, but see `FrameSpacing`."""
+        since, pause = now - self.timer.wrote_at, self._spacing.pause
+        return pause - since if self._echo < self._tx and 0 <= since < pause else 0.0
 
     def segment_due(self, ahead: bool, now: float) -> bool:
         """See `SendBuffer.segment_due`."""
         if self.state != State.ESTABLISHED or self.error is not None:
             return False
-        if not ahead and self._too_soon(now, self._spacing.pause):
+        if not ahead and self.spaced(now):
             return False  # it can still grow
         return self.send.segment_due(ahead, now, hurry=self._owe_now)
 
@@ -453,7 +482,7 @@ class Protocol:
     def launch(self, now: float) -> bool:
         """Put the segments that have been added into the next frame, if it is time for one ->
         whether it was."""
-        return (not self._too_soon(now, self._spacing.pause)
+        return (not self.spaced(now)
                 and self.send.launch(fin_apart=self.recv.eof))
 
     def frame_due(self, now: float, clobbered: bool) -> Due:
@@ -473,8 +502,10 @@ class Protocol:
         waiting = (flight is not None or self._owe_later or self._ping_due(now)
                    or self.state in (State.SYN_SENT, State.SYN_RCVD))
         self._rewrites.replaced = waiting and (self._rewrites.replaced or clobbered)
+        if self.gives_way(now):
+            return Due.NOTHING
         news = self._owe_now or (flight is not None and not flight.first_tx)
-        if news and not self._too_soon(now, self._spacing.pause) or self._rewrites.due(now):
+        if news and not self.spaced(now) or self._rewrites.due(now):
             return Due.NOW
         return Due.REPEAT if waiting and self.timer.expired(now) else Due.NOTHING
 
@@ -484,9 +515,6 @@ class Protocol:
             return self._build_refusal(self._refusal)
         if due == Due.REPEAT:
             self.timer.back_off()
-        elif (self.send.flight is not None and not self._rewrites.replaced
-                and self._too_soon(now, self.timer.srtt or 0.0)):
-            self._spacing.hasty_frame(self._tx + 1, now)
         if self._overdue(now):
             self.send.unanswered()
         self._rewrites.frame_built(now)
@@ -500,9 +528,9 @@ class Protocol:
         else:
             flight = self.send.flight
             if flight is not None:
-                if not flight.first_tx:
+                flight.timed = not flight.first_tx  # or it may answer either of them
+                if flight.timed:
                     flight.first_tx, flight.first_at = self._tx, now
-                flight.written += 1
                 segments = self.send.in_flight()
                 seq = segments[0].seq
                 payload = pack_segments((s.packed, s.payload) for s in segments)
@@ -512,6 +540,9 @@ class Protocol:
             if self.recv.is_full:
                 flags |= F_HOLD
                 self.recv.told_hold = True
+            if self._spacing.telling:
+                flags |= F_HUNG
+                self._spacing.told(self._tx)
         return self._frame(flags, seq, payload)
 
     def _overdue(self, now: float) -> bool:

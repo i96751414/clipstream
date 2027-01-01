@@ -878,8 +878,38 @@ def test_text_that_hangs_all_who_read_it():
     s = SharedSlot()
     ta = Hangs(s, tokens=False)
     _, _, took = one_way(ta, Hangs(s, tokens=False), rand_bytes(300_000))
-    # Two sizes, twice each. Now and then it also reads what it has just written itself
-    assert 4 <= ta.hung <= 5 and took < 12, (ta.hung, took)
+    assert ta.hung == 4 and took < 7, (ta.hung, took)     # two sizes, twice each
+
+
+def test_both_leave_more_time_after_a_hung_read():
+    class Hangs(Slot):
+        now = False
+
+        def read(self, n=None):
+            if self.now:
+                self.now = False
+                time.sleep(1.1)
+                raise TransportBusy("did not respond")
+            return super().read(n)
+
+    s = SharedSlot()
+    tb = Hangs(s, 0.01, tokens=False)
+    a, b = connect(Slot(s, 0.01, tokens=False), tb)
+    pauses = [lambda c=c: c._protocol._spacing.pause for c in (a, b)]
+    assert [p() for p in pauses] == [a.poll, b.poll]
+    a.send(b"x")                                     # so that both know the round trip
+    assert b.recv(timeout=5) == b"x"
+    b.send(b"y")
+    assert a.recv(timeout=5) == b"y"
+    wait_for(lambda: a._protocol.timer.trip and b._protocol.timer.trip)
+    tb.now = True
+    wait_for(lambda: not tb.now)                     # until it hangs
+    a.send(b"x")
+    assert b.recv(timeout=5) == b"x"
+    b.send(b"y")
+    assert a.recv(timeout=5) == b"y"
+    assert all(p() > 5 * a.poll for p in pauses), [p() for p in pauses]
+    a.abort(); b.abort()
 
 
 def test_size_that_was_given():

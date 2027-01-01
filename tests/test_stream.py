@@ -235,6 +235,22 @@ def test_ack_goes_soon_after_the_answer():
             assert not engine.is_alive() and not a._answering and not a._wake.is_set()
 
 
+def test_data_goes_as_soon_as_the_last_frame_has_had_its_time():
+    a = Connection(Slot(SharedSlot(), tokens=False), active=True, poll=0.5, idle_timeout=None)
+    a._protocol.state = State.ESTABLISHED
+    a._step()                                        # writes the ACK of the handshake
+    a._protocol._tx, a._protocol.timer.wrote_at = 1, time.monotonic()
+    a._protocol._spacing.pause = 0.2
+    a._send._max_delay = 0.0
+    assert a._pause() == 0.5
+    a.send(b"x")
+    a._step()
+    assert not a._send.flight and 0 < a._pause() <= 0.2
+    a._protocol._echo = 1                            # read
+    a._step()
+    assert a._send.flight and a._pause() == 0.5
+
+
 def test_no_need_to_look_again_just_before_sending():
     """Without a change counter, each look reads all there is."""
     class Counting(Slot):
@@ -249,6 +265,7 @@ def test_no_need_to_look_again_just_before_sending():
         slot.write(b"copied by someone")
         a = Connection(slot, active=True, poll=50, idle_timeout=None)
         a._protocol.state = State.ESTABLISHED
+        a._protocol._spacing.pause = 0.0             # the peer has read what we wrote
         a._step()
         slot.write(b"and something else")
         a._link.took = 50                            # seconds, that a look takes
@@ -281,6 +298,21 @@ def test_answer_goes_without_another_look_if_that_takes_longer_than_the_pause():
         a._receive = lambda force=False: (seen.append(force), receive(force))
         a._step()
         assert a._send.flight and bool(seen) == looks, took
+
+
+def test_passive_side_does_not_look_again_at_once_after_a_hung_read():
+    """Only the same text can be there, and reading it would hang again."""
+    b = Connection(Slot(SharedSlot()), active=False)
+    b._protocol.state = State.ESTABLISHED
+    looks = []
+    b._receive = lambda force=False: looks.append(force)
+    b._protocol.read_hung(time.monotonic() + 60)
+    b._step()
+    assert not looks
+    b._protocol.read_hung(time.monotonic() - 1)
+    b._protocol.read_hung(time.monotonic() - 1)
+    b._step()
+    assert looks
 
 
 def test_a_few_bytes_do_not_wait_for_the_next_look():

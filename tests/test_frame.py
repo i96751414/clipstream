@@ -3,7 +3,7 @@ from unittest import mock
 
 from _util import main, raises
 
-from clipstream import secure
+from clipstream import frame, secure
 from clipstream.encoding import RAW, VERSION, version_of, wrap
 from clipstream.frame import (
     F_ACK, F_DATA, Frame, MAX_SEGMENTS, OPT_SERVICE, pack_options, pack_segments, unpack_options,
@@ -22,6 +22,12 @@ def test_roundtrip_plain():
     assert (g.flags, g.src, g.session, g.seq, g.ack, g.tx, g.echo, g.payload) == \
            (f.flags, f.src, f.session, f.seq, f.ack, f.tx, f.echo, f.payload)
     assert Frame.unpack(raw + b"\r\n") is not None  # appended by some tools
+
+
+def test_log_shows_all_flags():
+    flags = [getattr(frame, name) for name in dir(frame) if name.startswith("F_")]
+    assert str(Frame(flags=sum(flags))).count("|") == len(flags) - 1
+    assert str(Frame(flags=F_ACK)).endswith("[ACK])")
 
 
 def test_options():
