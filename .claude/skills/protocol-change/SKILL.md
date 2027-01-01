@@ -1,6 +1,6 @@
 ---
 name: protocol-change
-description: Checklist for changing clipstream's wire format or protocol engine safely. Use for any change to frame.py, secure.py, or the handshake, ACK, retransmission, flow control, close or reset logic (protocol.py, buffers.py, timer.py, link.py, segment.py, stream.py).
+description: Checklist for changing clipstream's wire format or protocol engine safely. Use for any change to frame.py, secure.py, or the handshake, ACK, retransmission, flow control, close or reset logic (protocol.py, buffers.py, timer.py, link.py, segment.py, sizing.py, stream.py).
 ---
 
 # Protocol change

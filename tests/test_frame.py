@@ -6,7 +6,8 @@ from _util import main, raises
 from clipstream import secure
 from clipstream.encoding import RAW, VERSION, version_of, wrap
 from clipstream.frame import (
-    F_ACK, F_DATA, Frame, OPT_SERVICE, pack_options, unpack_options,
+    F_ACK, F_DATA, Frame, MAX_SEGMENTS, OPT_SERVICE, pack_options, pack_segments, unpack_options,
+    unpack_segments,
 )
 from clipstream.secure import Cipher
 
@@ -40,6 +41,17 @@ def test_foreign_and_undecodable_told_apart():
     assert version_of(b"just some clipboard text") is None and version_of(b"") is None
     assert version_of(b"CS2:from-another-version") == 2
     assert version_of(Frame().pack(Cipher(b"other password"))) == VERSION
+
+
+def test_segments_that_are_not_valid():
+    good = pack_segments([(True, b"ab"), (False, b"")])
+    assert unpack_segments(good) == [(True, b"ab"), (False, b"")]
+    for n in range(1, len(good)):                     # cut off, but between two segments
+        assert (unpack_segments(good[:n]) is None) == (n != len(good) // 2 + 1), n
+    assert unpack_segments(b"\x02" + good[1:]) is None
+    full = pack_segments([(False, b"")] * MAX_SEGMENTS)
+    assert len(unpack_segments(full)) == MAX_SEGMENTS
+    assert unpack_segments(full + pack_segments([(False, b"")])) is None
 
 
 def test_corruption_detected():

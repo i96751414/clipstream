@@ -110,7 +110,7 @@ flowchart LR
 ```
 
 `stream` stands for the whole engine here: `Connection`, and the modules only it uses (`protocol`,
-`buffers`, `segment`, `timer`, `pacing`, `link`). Any module may use `util`, which depends on none.
+`buffers`, `segment`, `sizing`, `timer`, `pacing`, `link`). Any module may use `util`, which depends on none.
 `CLAUDE.md` lists what each module is for.
 
 The core knows the clipboard only as a `Transport`. To support another platform, add a `Backend` in

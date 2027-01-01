@@ -16,7 +16,9 @@ STUCK = 3.0                  # losses alone rarely delay a frame this long, if a
 PROMPT = 3                   # so many such frames in a row that arrived in time mean that
                              # the next one that doesn't was just lost
 CALM = 2.0                   # look as often as ever until it has been quiet this long
-CALM_SHARE = 20              # then pause for this part of the time it has been quiet
+CALM_SHARE = 20              # then pause for this part of the time it has been quiet,
+MAX_MAX_POLL = 2.0           # and no longer than this. Beyond, the peer could take us for a
+                             # clipboard that hangs, see `STUCK`
 
 
 class AckDelay:

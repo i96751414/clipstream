@@ -7,10 +7,11 @@ frame on its way, and a sliding window is impossible:
 
 clipstream can't shorten the round trip of your clipboard, so it does the rest:
 
-1. **Big frames.** Fewer round trips. `--mtu` defaults to 256 KiB.
+1. **Big frames.** Fewer round trips. They start with 256 KiB, and a long transfer tries
+   [larger ones](#choosing---mtu).
 2. **Compression.** More useful bytes per frame, with zlib, and only kept where it shrinks the data.
-   The MTU limits the *compressed* size: a segment takes in data until its frame is full (at most
-   4 MiB of input), and is prepared while the previous one awaits its acknowledgement.
+   The frame size is that of the *compressed* data. A frame takes in data until it is full, or has
+   about 4 MiB of input, and is prepared while the previous one awaits its acknowledgement.
 3. **Cheap polling.** Windows and macOS have a change counter (`GetClipboardSequenceNumber()`,
    `NSPasteboard.changeCount`), and most Wayland compositors tell us of each change. That lets a
    peer notice that nothing has changed without reading the clipboard, so it can look every 5 ms, or
@@ -19,22 +20,25 @@ clipstream can't shorten the round trip of your clipboard, so it does the rest:
 
 ## Measurements
 
-These are for X11 and GNOME, and **modelled**: one shared slot where every clipboard read or write takes a
-fixed time.
+These are for X11 and GNOME, and **modelled**: one shared slot where every clipboard read or write takes 50 or
+100 ms, and 30 ms more for each MiB of text.
 
 | data | frame size | 50 ms per op | 100 ms per op |
 |---|---|---:|---:|
-| incompressible | 256 KiB (default) | ~1.1 MiB/s | ~0.6 MiB/s |
-| | 1024 KiB (`--mtu 1024`) | ~4.0 MiB/s | ~2.2 MiB/s |
-| source code | 256 KiB (default) | ~3.8 MiB/s | ~2.1 MiB/s |
-| | 1024 KiB (`--mtu 1024`) | ~12 MiB/s | ~6.2 MiB/s |
+| incompressible | 256 KiB (default) | ~1.0 MiB/s | ~0.6 MiB/s |
+| | it grows (default, 24 MiB of data) | ~1.3 MiB/s | ~0.9 MiB/s |
+| | 1024 KiB (`--mtu 1024`) | ~2.9 MiB/s | ~1.7 MiB/s |
+| source code | 256 KiB (default) | ~3.4 MiB/s | ~2.0 MiB/s |
+| | it grows (default, 96 MiB of data) | ~5.0 MiB/s | ~3.8 MiB/s |
+| | 1024 KiB (`--mtu 1024`) | ~9 MiB/s | ~5.5 MiB/s |
 
 With polling every 5 ms, as on Windows, macOS and most of Wayland, it is about 10% more on average. How the polling of
 both ends falls into step makes single figures up to 20% higher or lower.
 
 They were measured by `python benchmarks/run.py --scale 4`, with `--mtu 1024` and `--op 100` for the
-other rows and columns, on 8 MiB of random data and 16 MiB of source code. Smaller transfers are
-somewhat slower. Connecting and closing are not included; they add about 2 s to each transfer.
+other rows and columns, on 8 MiB of random data and 16 MiB of source code, which is too little for the frames to
+grow; the longer transfers by `--long`, with polling every 30 ms. Smaller transfers are somewhat slower. Connecting and
+closing are not included; they add about 2 s to each transfer, and a password some 0.3 s more.
 
 For files and commands instead of a clipboard, see [there](via.md#speed).
 
@@ -71,19 +75,29 @@ model, at 50 ms per operation:
 | next to a stream that sends all it can | small request, there and back | speed of that stream |
 |---|---:|---:|
 | incompressible | ~0.5 s | ~0.9 MiB/s |
-| source code | ~0.4 s | ~3.6 MiB/s |
+| source code | ~0.5 s | ~3.3 MiB/s |
 
 On its own, such a request takes about 0.2 s. With the connection's buffer of 8 MiB full, it would be about 9 s
 for incompressible data. The benchmark calls these `mux-random` and `mux-source`.
 
 ## Choosing `--mtu`
 
-The model charges the same time for any frame size. A real clipboard takes longer for a larger one,
-and may refuse it, so expect less than this from a large `--mtu` and try it on your link first.
+By default, clipstream finds a size [on its own](protocol.md#the-size-of-a-frame). That takes time: it only tries a
+larger one after 10 s of full frames, and if the link refuses that, it stalls for about 5 s, once. To choose yourself:
 
-The text on the clipboard is a third larger than the MTU. If your link has a limit:
+| | starts with | grows up to |
+|---|---:|---:|
+| by default | 256 KiB | 4096 KiB |
+| `--mtu N` | N | N: it never grows |
 
-| the link takes | use at most |
+- So `--mtu 1024` is faster from the start, if the link takes it, and `--mtu 256` keeps to the default without trying
+  more.
+- It always sends less if frames don't arrive, down to 64 KiB, or to N if that is less.
+- Each side only chooses for what it sends.
+
+The text on the clipboard is a third larger than that. If your link has a limit:
+
+| the link takes | use |
 |---|---|
 | 1 MiB of text, as RDP between `xrdp` and FreeRDP | `--mtu 700` |
 | about 100 KB, as Windows Cloud Clipboard | `--mtu 70` |

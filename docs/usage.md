@@ -25,7 +25,7 @@ Both ends must run the same protocol version, so use the same version of clipstr
 
 clipstream is small enough to go through the clipboard by hand:
 
-1. Run `clipstream bootstrap`. It copies a Python script, about 78 KB of text.
+1. Run `clipstream bootstrap`. It copies a Python script, about 83 KB of text.
 2. On the other machine, paste that into a new file in a text editor. Any name will do, for example
    `clip.py`.
 3. Run it with Python. It takes the same arguments as `clipstream`:
@@ -88,7 +88,7 @@ These work with `send`, `recv`, [`pipe`](pipe.md) and [`forward`](forward.md), u
 
 | option | default | meaning |
 |---|---|---|
-| `--mtu KIB` | 256 | max data per clipboard write, after compression. The clipboard text is a third larger. See [choosing it](performance.md#choosing---mtu) |
+| `--mtu KIB` | adapts | max data per clipboard write, after compression. The clipboard text is a third larger. By default, it starts with 256, and tries up to 4096 in a long transfer. Less is used if the link doesn't take that. See [choosing it](performance.md#choosing---mtu) |
 | `--via`, `--via-in`, `--via-out`, `--via-token` | the clipboard | use [a file or commands](via.md) instead, also on the other side |
 | `--poll S` | 0.005 on Windows, macOS, [most of Wayland](#installing) and for files, else 0.03 | clipboard poll interval; small writes are also held back this long, to go in one frame |
 | `--max-poll S` | off | while nothing happens, look less and less often, up to this many seconds apart, 2 at most, and at most an eighth of `--idle-timeout`. See [adaptive polling](performance.md#adaptive-polling) |

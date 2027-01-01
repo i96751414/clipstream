@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from _util import FAST, Slot, connect, raises, rand_bytes, wait_for
 
-from clipstream import pacing, protocol, transport
+from clipstream import pacing, protocol, sizing, transport
 from clipstream.frame import F_RST, Frame
 from clipstream.stream import Connection, ConnectionError
 from clipstream.transport import InMemoryTransport, SharedSlot, Transport, TransportError
@@ -90,22 +90,43 @@ def test_encrypted():
               mtu=700, seed=3)
 
 
-def test_frames_are_logged_and_nothing_is_printed():
-    log, seen, out = logging.getLogger("clipstream"), [], io.StringIO()
+@contextlib.contextmanager
+def _logged():
+    """-> a list of what gets logged meanwhile"""
+    log, seen = logging.getLogger("clipstream"), []
     handler = logging.Handler(logging.DEBUG)
     handler.emit = lambda record: seen.append(record.getMessage())
     log.addHandler(handler)
     before = log.level
     log.setLevel(logging.DEBUG)
     try:
-        with contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
-            _run_pair(size_a=1000, size_b=1000)
+        yield seen
     finally:
         log.removeHandler(handler)
         log.setLevel(before)
+
+
+def test_frames_are_logged_and_nothing_is_printed():
+    out = io.StringIO()
+    with _logged() as seen, contextlib.redirect_stderr(out), contextlib.redirect_stdout(out):
+        _run_pair(size_a=1000, size_b=1000)
     assert {" ".join(s.split()[:2]) for s in seen} >= {
         "active READ", "active WROTE", "passive READ", "passive WROTE"}, seen
     assert out.getvalue() == ""
+
+
+def test_new_size_of_the_frames_is_logged():
+    s = SharedSlot()
+    # Nothing gets lost. So no frame may be repeated, or its time doesn't count.
+    a, b = connect(Slot(s), Slot(s), compress=False, rtx_base=2.0, rtx_cap=8.0)
+    a._send.size.try_after = 0
+    # Whether it is faster is up to chance, as all of them take next to no time
+    with _logged() as seen, mock.patch.object(sizing, "GAIN", 0):
+        a.send(data := rand_bytes(2_000_000))
+        assert b.recv_exact(len(data), timeout=10) == data
+    a.abort(); b.abort()
+    assert [s for s in seen if "size" in s][0] == \
+        "active frame size is now 512 KiB: trying a larger size"
 
 
 def test_with_block():

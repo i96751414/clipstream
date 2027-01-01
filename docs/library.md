@@ -45,8 +45,8 @@ thread at any point. If that is just as the connection takes a lock, the lock st
 once its `idle_timeout` is over, if it has one. The command line does this too: see `_Work` in
 [`cli.py`](../clipstream/cli.py).
 
-`Connection(..., password=b"...")` encrypts. The other arguments, such as `mtu` (here in bytes),
-`poll`, `max_poll` and `idle_timeout`, are described in the docstring in [`stream.py`](../clipstream/stream.py).
+`Connection(..., password=b"...")` encrypts. The other arguments, such as `mtu` (here in bytes), `poll`,
+`max_poll` and `idle_timeout`, are described in the docstring in [`stream.py`](../clipstream/stream.py).
 
 So that nobody connects two programs that don't fit, give each a name: with `service="backup"` and
 `expects="restore"` on one side, and the reverse on the other. A peer with another name is refused and told why.

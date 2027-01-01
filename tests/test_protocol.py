@@ -6,9 +6,9 @@ from _util import (FAST, LOSSY, Slot, connect, copy, main, one_way, pair, raises
                    synced_pair, wait_for)
 
 from clipstream.buffers import SendQueue
-from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, F_ZLIB, Frame)
+from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, Frame)
 from clipstream.protocol import State
-from clipstream.segment import SegmentPacker
+from clipstream.segment import MAX_MTU, MIN_MTU, SegmentPacker
 from clipstream.stream import Connection, ConnectionError, ConnectionTimeout
 from clipstream.transport import SharedSlot, TransportBusy
 
@@ -755,6 +755,16 @@ def test_close_before_connect():
 def test_parameter_validation():
     for bad in (dict(mtu=0), dict(mtu=-5), dict(mtu=1 << 40), dict(poll=0)):
         raises(ValueError, Connection, Slot(SharedSlot()), True, **bad)
+    for fine in (dict(mtu=MIN_MTU), dict(mtu=MAX_MTU)):
+        Connection(Slot(SharedSlot()), True, **fine)
+
+
+def test_compression_is_an_option():
+    for compress in (True, False):
+        s = SharedSlot()
+        ta = Limited(s, 1 << 30)
+        one_way(ta, Slot(s), bytes(50_000), compress=compress)
+        assert (max(ta.sizes) < 5000) == compress
 
 
 def test_receive_buffer_is_bounded():
@@ -785,7 +795,131 @@ def test_receive_buffer_is_bounded():
     a.abort(); b.abort()
 
 
+# -- size of the frames --------------------------------------------------------------------
+class Limited(Slot):
+    """A link that drops what is longer than ``limit``, and says nothing."""
+
+    def __init__(self, slot, limit, **kw):
+        super().__init__(slot, **kw)
+        self.limit, self.sizes = limit, []
+
+    def write(self, text):
+        self.sizes.append(len(text))
+        if len(text) <= self.limit:
+            super().write(text)
+
+
+def test_link_with_a_limit():
+    """Nobody has to know it. Much smaller ones than that of Windows' Cloud Clipboard, which
+    takes some 100 KB, aren't worth it."""
+    for tokens in (True, False):
+        s = SharedSlot()
+        ta = Limited(s, 75_000, tokens=tokens)
+        _, _, took = one_way(ta, Limited(s, 75_000, tokens=tokens), rand_bytes(1_000_000))
+        assert max(ta.sizes) > 256 * 1024 and took < 5, took
+        # The first size, and the next one that fails. Each once more, to be sure
+        assert len([n for n in ta.sizes if n > 75_000]) == 4, ta.sizes
+
+
+def test_long_transfer_finds_the_largest_frame():
+    """... that the link takes and that is faster than smaller ones."""
+    s, data = SharedSlot(), rand_bytes(8 << 20)
+    ta = Limited(s, 1 << 20, op=0.02)
+    a, b = connect(ta, Limited(s, 1 << 20, op=0.02), compress=False)
+    a._send.size.try_after = 0.1
+    threading.Thread(target=lambda: (a.send(data), a.send_eof()), daemon=True).start()
+    assert b.recv_exact(len(data) + 1, timeout=20) == data
+    a.abort(); b.abort()
+    at_most = [n for n in ta.sizes if n <= 1 << 20]
+    assert len(ta.sizes) - len(at_most) == 1          # one attempt that failed
+    assert sorted(at_most)[-4] > 500 * 1024, ta.sizes
+
+
+def test_text_that_hangs_all_who_read_it():
+    """As over RDP, if it is too large for the link. Each time it is written costs one such read,
+    not two."""
+    class Hangs(Slot):
+        hung = 0
+
+        def read(self, n=None):
+            held = super().read(n)
+            if held and len(held) > 75_000:
+                self.hung += 1
+                time.sleep(1.1)
+                raise TransportBusy("did not respond")
+            return held
+
+    s = SharedSlot()
+    ta = Hangs(s, tokens=False)
+    _, _, took = one_way(ta, Hangs(s, tokens=False), rand_bytes(300_000))
+    # Two sizes, twice each. Now and then it also reads what it has just written itself
+    assert 4 <= ta.hung <= 5 and took < 12, (ta.hung, took)
+
+
+def test_size_that_was_given():
+    for mtu in (70, 200, 700):
+        s = SharedSlot()
+        ta = Limited(s, 1 << 30)
+        one_way(ta, Slot(s), rand_bytes(2_000_000), mtu=mtu * 1024)
+        assert 0.99 * mtu * 1024 < max(ta.sizes) < mtu * 1024 + 200, mtu
+
+
+def test_sizes_to_start_with_and_to_grow_to():
+    def sizes(**given):
+        """-> those of (the first frame, the largest), in KiB"""
+        conn = Connection(Slot(SharedSlot()), True, **given)
+        size = conn._send.size
+        first = size.now
+        for _ in range(60):
+            size.try_after = 0
+            size.arrived(size.now, 1e-3)
+        return first / KIB, size.now / KIB
+
+    KIB = 1024
+    assert sizes() == (256, 4096)
+    assert sizes(mtu=512 * KIB) == (512, 512)
+    assert sizes(mtu=256 * KIB) == (256, 256)
+
+
 # -- segment packing -----------------------------------------------------------------------
+def test_compression_is_not_tried_for_each_segment():
+    """That would be slow for data that can't be compressed. But it must not miss what can."""
+    def packed(*parts):
+        """-> for each segment, whether it was compressed"""
+        packer, source, found = SegmentPacker(1000), SendQueue(threading.RLock(), 1 << 20), []
+        for part in parts:
+            source.add(memoryview(part))
+            while source.waiting:
+                found.append(packer.pack(source, 4000)[2])
+        return found
+
+    def missed(n):
+        """-> how many segments weren't compressed, after ``n`` that couldn't be"""
+        return packed(rand_bytes(n * 1000), bytes(40_000)).index(True) - n
+
+    assert missed(1) == 0 and all(missed(n) < n for n in range(1, 30))
+    assert max(missed(n) for n in range(4, 9)) == 3   # less and less often, but once per frame
+    assert max(missed(n) for n in range(10, 30)) == 3
+    assert packed(rand_bytes(100), bytes(20_000)) == [False, True]    # a short one says little
+    found = packed(rand_bytes(20_000), bytes(80_000), rand_bytes(1000), bytes(40_000))
+    assert found[-4:].count(False) == 1               # it has started over
+
+
+def test_small_request_does_not_stop_compression():
+    """It goes first, and what is behind it may only come while we try to compress it."""
+    class Late:
+        waiting = 10
+
+        def __init__(self):
+            self.pieces = [b"0123456789"]
+
+        def take(self, n):
+            return self.pieces.pop() if self.pieces else bytes(n)
+
+    packer, source = SegmentPacker(1000), Late()
+    assert [packer.pack(source, 4000)[2] for _ in range(3)] == [False, True, True]
+
+
 def test_segments_fill_but_never_exceed_mtu():
     import zlib
     text = b"".join(b"line %d of some fairly repetitive log\n" % i
@@ -797,10 +931,10 @@ def test_segments_fill_but_never_exceed_mtu():
                               rand=rand_bytes(600_000), tiny=b"hello").items():
             source = SendQueue(threading.RLock(), len(src))
             source.add(memoryview(src))
-            used, payload, flags = packer.pack(source)
+            used, payload, packed = packer.pack(source)
             assert source.take(len(src)) == src[used:]  # the rest stays there
             assert 0 < len(payload) <= mtu, (name, mtu, len(payload))
-            back = zlib.decompress(payload) if flags & F_ZLIB else payload
+            back = zlib.decompress(payload) if packed else payload
             assert back == src[:used], (name, mtu)
             most = min(packer.raw_max, len(src))        # or the peer wouldn't take it
             assert used <= most, (name, mtu, used)
@@ -809,7 +943,7 @@ def test_segments_fill_but_never_exceed_mtu():
             if name == "text" and mtu >= 4096:
                 assert len(payload) > 0.8 * mtu or used == most, (mtu, len(payload))
             if name == "rand":
-                assert used == min(mtu, len(src)) and not flags & F_ZLIB
+                assert used == min(mtu, len(src)) and not packed
 
 
 def test_source_that_trickles_does_not_hold_up_a_frame():
@@ -832,8 +966,8 @@ def test_large_frames_are_compressed_too():
     data = b"some text that repeats itself\n" * 100_000
     source = SendQueue(threading.RLock(), len(data))
     source.add(memoryview(data))
-    used, payload, flags = SegmentPacker(4 << 20).pack(source)
-    assert used == len(data) and flags & F_ZLIB and len(payload) < len(data) // 10
+    used, payload, packed = SegmentPacker(4 << 20).pack(source)
+    assert used == len(data) and packed and len(payload) < len(data) // 10
 
 
 def test_small_writes_are_coalesced():
@@ -891,9 +1025,9 @@ def test_first_data_shares_a_frame_with_the_handshake():
 
 def test_corrupt_segment_fails_both_sides():
     a, b = pair()
-    a._packer.pack = lambda raw: (len(raw), b"not zlib", F_DATA | F_ZLIB)
+    a._packer.pack = lambda source, frame: (len(source.take(9)), b"not zlib", True)
     a.send(b"x")
-    raises(ConnectionError, b.recv, timeout=2)
+    assert "invalid segment" in str(raises(ConnectionError, b.recv, timeout=2))
     raises(ConnectionError, a.close)
 
 

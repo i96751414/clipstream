@@ -7,7 +7,7 @@ from _util import Slot, connect, main, pair, raises, rand_bytes, synced_pair, wa
 
 from clipstream import mux
 from clipstream.mux import BY_SENDER, DATA, END, HEADER, HELLO, OPEN, WINDOW_UPDATE, Mux
-from clipstream.segment import SegmentPacker
+from clipstream.segment import PER_FRAME, SEGMENT, SegmentPacker
 from clipstream.stream import ConnectionError, ConnectionTimeout
 from clipstream.transport import SharedSlot
 
@@ -453,16 +453,17 @@ def test_buffer_grows_for_a_stream_that_fills_frames_within_a_total():
     assert s._capacity == mux.MIN_BUFFER
 
 
-def test_whole_window_fits_in_a_segment():
+def test_whole_window_fits_in_a_frame():
     """Else what is left of it gets a frame for itself, before the peer can allow more."""
     m = Mux(Held())
     s = m.open(b"x")
     s._credit = mux.MAX_WINDOW
     s._unsent += bytes(2 * mux.MAX_WINDOW)
     m._schedule(s)
-    for mtu in (256 * 1024, 1024 * 1024):
+    for mtu in (SEGMENT, 1024 * 1024):
         packer = SegmentPacker(mtu)
-        assert packer.pack(m)[0] > mux.MAX_WINDOW and not m.waiting
+        used = sum(packer.pack(m)[0] for _ in range(PER_FRAME))
+        assert used > mux.MAX_WINDOW and not m.waiting
         s._credit = mux.MAX_WINDOW
         s._unsent += bytes(mux.MAX_WINDOW)
         m._schedule(s)
