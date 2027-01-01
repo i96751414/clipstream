@@ -172,6 +172,8 @@ def main(namespace, workers=1):
             print(f"FAIL  {name}\n{traceback.format_exc()}", flush=True)
             return False
 
+    assert workers == 1 or "mock" not in namespace, \
+        "what one test patches would reach those that run at the same time"
     faulthandler.dump_traceback_later(TOO_LONG, exit=True)  # a test hangs: show where
     tests = [(n, f) for n, f in namespace.items()
              if n.startswith("test_") and callable(f)]
