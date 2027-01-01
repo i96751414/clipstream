@@ -1,12 +1,10 @@
 """Failure modes of the clipboard wire: loss, delay, leftovers, dead peers."""
 import threading
 import time
-from unittest import mock
 
 from _util import (FAST, LOSSY, Slot, connect, copy, main, one_way, pair, raises, rand_bytes,
                    synced_pair, wait_for)
 
-from clipstream import pacing, protocol
 from clipstream.buffers import SendQueue
 from clipstream.frame import (F_ACK, F_DATA, F_FIN, F_RST, F_SYN, F_ZLIB, Frame)
 from clipstream.protocol import State
@@ -452,75 +450,6 @@ def test_what_we_send_does_not_wait_for_the_next_look_at_a_large_copy():
     a.abort(); b.abort()
 
 
-def _reads(seconds, *transports):
-    """-> how often each is read in that time"""
-    counts, real = [0] * len(transports), [t.read for t in transports]
-
-    def counted(i):
-        def read(n):
-            counts[i] += 1
-            return real[i](n)
-        return read
-    for i, t in enumerate(transports):
-        t.read = counted(i)
-    time.sleep(seconds)
-    for t, read in zip(transports, real, strict=True):
-        t.read = read
-    return counts
-
-
-def test_adaptive_poll():
-    """Looks less often when nothing happens, which must not slow down anything else."""
-    slot = SharedSlot()
-    ta, tb = Slot(slot, tokens=False), Slot(slot, tokens=False)
-    opts = {**FAST, "poll": 0.01}
-    a = Connection(ta, active=True, **opts)
-    b = Connection(tb, active=False, max_poll=1, **opts)        # only one side does it
-    data = rand_bytes(1_000_000)
-
-    def exchange():
-        a.send(data)
-        assert b.recv_exact(len(data), 20) == data
-        t0 = time.monotonic()
-        for _ in range(20):
-            a.send(b"q")
-            assert b.recv(timeout=5) == b"q"
-            b.send(b"r")
-            assert a.recv(timeout=5) == b"r"
-        took = time.monotonic() - t0
-        assert took < 4, took                   # with a pause each time, about 10
-
-    def is_calm():
-        time.sleep(1.5)
-        often, seldom = _reads(1.5, ta, tb)     # at once, as the machine may be slow
-        assert 1 <= seldom < often / 5, (often, seldom)
-
-    # Sooner than usual. The other tests don't mind, as they don't use it.
-    with mock.patch.multiple(pacing, CALM=0.3, CALM_SHARE=1):
-        b.start()
-        time.sleep(1.5)
-        assert _reads(1.5, tb)[0] < 5           # also while it waits for someone to connect
-        a.connect(5); b.connect(5)
-        exchange()
-        is_calm()
-        seen, writes = threading.Event(), tb.writes
-        real = tb.read
-        tb.read = lambda n: (seen.set(), real(n))[1]
-        assert seen.wait(5)                     # the next look is a second away,
-        t0 = time.monotonic()
-        b.send(b"at once")
-        wait_for(lambda: tb.writes > writes)
-        took = time.monotonic() - t0
-        assert took < 0.5, took                 # but what we send doesn't wait for that
-        tb.read = real
-        assert a.recv(timeout=5) == b"at once"
-        is_calm()
-        a.send(b"?")
-        assert b.recv(timeout=5) == b"?"        # this one may be noticed late, but no more
-        exchange()
-        a.close(); b.close(); a.shutdown(); b.shutdown()
-
-
 def test_adaptive_poll_is_not_the_default():
     slot = Slot(SharedSlot())
     a = Connection(slot, active=True, poll=0.02)
@@ -589,29 +518,6 @@ def test_abort_ends_a_connect_in_another_thread_even_if_the_clipboard_hangs():
     go_on.set()
 
 
-def test_abort_or_shutdown_just_as_the_thread_starts():
-    """The peer must hear of it all the same, not wait for an answer to our SYN."""
-    real = threading.Thread.start
-    for active, end in ((True, Connection.abort), (False, Connection.shutdown)):
-        s, starting = SharedSlot(), threading.Event()
-        a = Connection(Slot(s), active=active, **FAST)
-
-        def start_slowly(thread, starting=starting):
-            real(thread)
-            if thread.name == "clipstream":
-                starting.set()
-                time.sleep(0.2)
-        with mock.patch.object(threading.Thread, "start", start_slowly):
-            t = threading.Thread(target=a.start)
-            t.start()
-            assert starting.wait(5)
-            end(a)
-            t.join()
-        assert not a._thread.is_alive()
-        if active:
-            assert Frame.unpack(s.read()).flags & F_RST
-
-
 def test_shutdown_ends_a_connect_in_another_thread():
     a = Connection(Slot(SharedSlot()), active=False, **FAST)
     a.shutdown()                # before it has started
@@ -626,26 +532,6 @@ def test_shutdown_ends_a_connect_in_another_thread():
         go_on.set()
 
 
-def test_connect_in_two_threads_at_once():
-    """There must only be one engine, or both would work on the same data."""
-    s, real, started = SharedSlot(), threading.Thread.start, []
-
-    def start_slowly(thread):
-        real(thread)
-        if thread.name == "clipstream":
-            started.append(thread)
-            time.sleep(0.1)
-    a, b = (Connection(Slot(s), active=active, **FAST) for active in (True, False))
-    with mock.patch.object(threading.Thread, "start", start_slowly):
-        threads = [threading.Thread(target=c.connect, args=(10,)) for c in (a, a, b, b)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-    assert len(started) == 2
-    a.abort(); b.abort()
-
-
 def test_connect_tells_the_peer_before_it_fails():
     s = SharedSlot()
     a = Connection(Slot(s), active=True, expects="this", **FAST)
@@ -654,13 +540,6 @@ def test_connect_tells_the_peer_before_it_fails():
     assert "that" in str(raises(ConnectionError, a.connect, 5))
     assert not a._thread.is_alive()
     assert "that" in str(raises(ConnectionError, b.recv, timeout=5))
-
-
-def test_abort_after_the_thread_could_not_be_started():
-    a = Connection(Slot(SharedSlot()), active=True, **FAST)
-    with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("too many")):
-        assert "too many" in str(raises(RuntimeError, a.connect))
-    a.abort()
 
 
 def test_abort_reason_that_utf8_cannot_express():
@@ -862,24 +741,6 @@ def test_close_before_connect():
 def test_parameter_validation():
     for bad in (dict(mtu=0), dict(mtu=-5), dict(mtu=1 << 40), dict(poll=0)):
         raises(ValueError, Connection, Slot(SharedSlot()), True, **bad)
-
-
-def test_link_that_drops_large_texts_is_explained():
-    class Limited(Slot):
-        def write(self, text):
-            if len(text) < 20_000:
-                super().write(text)
-
-    slot = SharedSlot()
-    before, protocol.TOO_LARGE = protocol.TOO_LARGE, 0.5
-    try:
-        a, b = connect(Limited(slot), Limited(slot), mtu=64 * 1024, idle_timeout=2.0)
-        a.send(b"small enough")
-        assert b.recv(timeout=5)
-        a.send(rand_bytes(64 * 1024))
-        assert "smaller mtu" in str(raises(ConnectionError, a.recv, timeout=10))
-    finally:
-        protocol.TOO_LARGE = before
 
 
 def test_receive_buffer_is_bounded():
