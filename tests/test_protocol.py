@@ -633,14 +633,28 @@ def test_last_ack_lost_still_closes():
     assert not t.is_alive()
 
 
-def test_wrong_password_is_explained():
-    s = SharedSlot()
-    a = Connection(Slot(s), active=True, password=b"one", **FAST)
-    b = Connection(Slot(s), active=False, password=b"two", **FAST)
-    a.start()
-    e = raises(ConnectionTimeout, b.connect, 0.5)
-    assert "password" in str(e)
-    a.abort(); b.abort()
+def test_peer_that_cannot_be_understood_is_explained():
+    for theirs, ours, why in ((b"one", b"two", "decoded: different password?)"),
+                              (b"one", None, "decoded: does it use a password?)"),
+                              (None, b"two", "decoded: it uses no password)")):
+        s = SharedSlot()
+        a = Connection(Slot(s), active=True, password=theirs, **FAST)
+        b = Connection(Slot(s), active=False, password=ours, **FAST)
+        a.start(); b.start()
+        wait_for(lambda b=b: b._link.undecodable)     # making a key can take long
+        assert why in str(raises(ConnectionTimeout, b.connect, 0.01))
+        a.abort(); b.abort()
+
+
+def test_peer_with_another_version_is_explained():
+    """With a password too, as the tag isn't encrypted."""
+    for password in (None, b"one"):
+        s = SharedSlot()
+        s.write(b"CS2:B:AAAA")
+        b = Connection(Slot(s), active=False, password=password, **FAST)
+        why = str(raises(ConnectionTimeout, b.connect, 0.3))
+        assert "version 2 of the protocol, and this side 1: use the same version" in why, why
+        b.abort()
 
 
 # -- API contract ----------------------------------------------------------------------

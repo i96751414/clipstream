@@ -124,7 +124,7 @@ def test_anything_may_be_in_the_slot(junk, cipher):
     for tag in (b"", encoding.TAG, *(e.tag for e in encoding.KNOWN), encoding.wrap(junk)[:10]):
         held = tag + junk
         assert Frame.unpack(held, cipher) is None
-        assert encoding.looks_like_frame(held) or not tag
+        assert encoding.version_of(held) is not None or not tag
 
 
 @given(st.dictionaries(BYTE, st.binary(max_size=50)), PLACE, st.binary(max_size=50))

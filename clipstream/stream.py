@@ -180,7 +180,7 @@ class Connection:
                 hint = f" ({self._protocol.refused})" if self._protocol.refused else ""
                 if self._link.undecodable:
                     hint = (" (a clipstream peer is there but its frames can't be"
-                            " decoded: different password or version?)")
+                            f" decoded: {self._link.undecodable})")
                 raise ConnectionTimeout("handshake timed out" + hint)
             if not self._protocol.error and (self._protocol.state == State.ESTABLISHED
                                              or self._protocol.closed_cleanly):

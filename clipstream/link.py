@@ -8,7 +8,7 @@ import logging
 import time
 from typing import Any, Optional
 
-from .encoding import FOR, looks_like_frame
+from .encoding import FOR, VERSION, version_of
 from .frame import Frame, FrameCipher, ROLE_ACTIVE
 from .transport import Holds, Transport, TransportBusy
 
@@ -35,7 +35,7 @@ class FrameLink:
         self._clobbered = False
         self._copied_at: Optional[float] = None
         self.took = 0.0       # seconds that the last `read` needed
-        self.undecodable = 0  # frames seen that we can't read: other password?
+        self.undecodable = ""  # why we couldn't read a frame that we have seen
 
     @property
     def copied_at(self) -> Optional[float]:
@@ -68,8 +68,9 @@ class FrameLink:
         self._held = held
         f = Frame.unpack(held, self._cipher)
         if f is None:
-            if looks_like_frame(held):
-                self.undecodable += 1
+            version = version_of(held)
+            if version is not None:
+                self.undecodable = self._why_undecodable(held, version)
                 self._copied_at = None
             else:
                 self._clobbered = True
@@ -80,6 +81,14 @@ class FrameLink:
             return None
         log.debug("%s READ  %s", self._name, f)
         return f
+
+    def _why_undecodable(self, held: bytes, version: int) -> str:
+        if version != VERSION:
+            return (f"it has version {version} of the protocol, and this side {VERSION}: "
+                    "use the same version of clipstream on both")
+        if self._cipher is None:
+            return "does it use a password?"
+        return "different password?" if Frame.unpack(held) is None else "it uses no password"
 
     def write(self, f: Frame) -> bool:
         """Put ``f`` on the clipboard -> False if that is busy."""

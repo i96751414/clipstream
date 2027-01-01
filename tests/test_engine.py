@@ -1114,7 +1114,7 @@ def test_link_reads_no_more_than_the_longest_frame():
                 assert link.read().tx == 1 and not link.take_clobbered()
                 slot.write(foreign)
                 assert link.read() is None and link.take_clobbered()
-                assert link.copied_at is not None and link.undecodable == 0
+                assert link.copied_at is not None and not link.undecodable
             assert asked == [len(longest) + 1] * 4
 
 

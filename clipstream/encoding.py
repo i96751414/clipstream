@@ -27,8 +27,9 @@ from typing import Optional
 
 from .transport import Holds
 
-TAG = b"CS1:"
-_ANY_TAG = re.compile(rb"CS\d+:")
+VERSION = 1  # of the protocol, and so of all that comes after the tag
+TAG = b"CS%d:" % VERSION
+_ANY_TAG = re.compile(rb"CS(\d{1,9}):")
 _LENGTH = struct.Struct(">I")
 
 
@@ -74,7 +75,8 @@ def unwrap(held: bytes) -> Optional[bytes]:
     return data[_LENGTH.size:end] if end <= len(data) else None
 
 
-def looks_like_frame(held: bytes) -> bool:
-    """True if ``held`` was written by some clipstream peer, even one we can't
-    decode (different password or protocol version)."""
-    return _ANY_TAG.match(held) is not None
+def version_of(held: bytes) -> Optional[int]:
+    """The protocol version of the clipstream peer that wrote ``held``, even if we can't
+    decode it, or None if it is no frame."""
+    tag = _ANY_TAG.match(held)
+    return int(tag[1]) if tag else None

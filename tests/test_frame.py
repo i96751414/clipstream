@@ -3,7 +3,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from clipstream.encoding import RAW, looks_like_frame, wrap
+from clipstream.encoding import RAW, VERSION, version_of, wrap
 from clipstream.frame import (
     F_ACK, F_DATA, Frame, OPT_SERVICE, pack_options, unpack_options,
 )
@@ -36,9 +36,9 @@ def test_foreign_content_rejected():
 
 
 def test_foreign_and_undecodable_told_apart():
-    assert not looks_like_frame(b"just some clipboard text") and not looks_like_frame(b"")
-    assert looks_like_frame(b"CS2:from-another-version")
-    assert looks_like_frame(Frame().pack(Cipher(b"other password")))
+    assert version_of(b"just some clipboard text") is None and version_of(b"") is None
+    assert version_of(b"CS2:from-another-version") == 2
+    assert version_of(Frame().pack(Cipher(b"other password"))) == VERSION
 
 
 def test_corruption_detected():

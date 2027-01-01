@@ -109,7 +109,8 @@ unknown is ignored, so more can be added without a new protocol version.
 | `PING` | please answer with any frame |
 | `HOLD` | the receive buffer is full: send no new data. It wouldn't be accepted |
 
-Both ends must run the same protocol version.
+Both ends must run the same protocol version. The tag says which, so that a peer with another one can be told so, even
+if it uses a password.
 
 ## Connecting
 

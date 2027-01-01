@@ -33,10 +33,9 @@ import struct
 import zlib
 from typing import Optional, Protocol
 
-from .encoding import Encoding, RAW, unwrap, wrap
+from .encoding import Encoding, RAW, VERSION, unwrap, wrap
 
 MAGIC = b"CST1"
-VERSION = 1  # and `encoding.TAG`
 
 # Flag bits.
 F_SYN = 0x01   # handshake (payload: options)
