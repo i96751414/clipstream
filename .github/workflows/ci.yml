@@ -45,9 +45,19 @@ jobs:
       - run: coverage combine --quiet && coverage report
       - run: python tests/generated.py
 
-  mutation:
+  # A large change has too many mutants for one machine.
+  mutants:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      caught-1: ${{ steps.test.outputs.caught-1 }}
+      caught-2: ${{ steps.test.outputs.caught-2 }}
+      caught-3: ${{ steps.test.outputs.caught-3 }}
+      caught-4: ${{ steps.test.outputs.caught-4 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -60,11 +70,36 @@ jobs:
       - run: python -m pip install --group mutation
       # What the pull request or the push changes. A new or rewritten branch has no
       # commit before it that we know: then its last commit.
-      - env:
+      - id: test
+        shell: bash  # then it also fails if only the first command of a pipe does
+        env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PART: ${{ matrix.part }}
         run: |
           git cat-file -e "$BASE^{commit}" || BASE=HEAD^
-          python tools/mutate.py --against "$(git merge-base "$BASE" HEAD)"
+          python tools/mutate.py --against "$(git merge-base "$BASE" HEAD)" --part "$PART/4" | tee result
+          echo "caught-$PART=$(tail -n 1 result)" >> "$GITHUB_OUTPUT"
+
+  # Decides on all parts together. It has to run if one of them fails: a job that is skipped
+  # counts as passed.
+  mutation:
+    needs: mutants
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - env:
+          RESULT: ${{ needs.mutants.result }}
+        run: test "$RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          PART_1: ${{ needs.mutants.outputs.caught-1 }}
+          PART_2: ${{ needs.mutants.outputs.caught-2 }}
+          PART_3: ${{ needs.mutants.outputs.caught-3 }}
+          PART_4: ${{ needs.mutants.outputs.caught-4 }}
+        run: python3 tools/mutate.py --total "$PART_1" "$PART_2" "$PART_3" "$PART_4"
 
   test:
     strategy:

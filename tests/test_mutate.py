@@ -1,11 +1,13 @@
 """What tools/mutate.py takes for changed code: all that it leaves out goes unchecked."""
 import os
+import subprocess
 import sys
 
 from _util import main
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 "tools"))
+import mutate
 from mutate import changed_statements, functions
 
 OLD = """\
@@ -67,6 +69,20 @@ def test_a_function_is_found_with_its_decorators():
         "    @cache\n"
         "    def f(self):\n"
         "        return 1\n") == {"x_f": (2, 4), "x\u01c1A\u01c1f": (7, 10)}
+
+
+def test_parts_are_judged_together():
+    """A small one may have a single mutant, which makes no difference."""
+    def total(*parts):
+        p = subprocess.run([sys.executable, mutate.__file__, "--total", *parts],
+                           capture_output=True, text=True)
+        return p.returncode, p.stdout.split(" mutants")[0]
+
+    assert total("0/1", "4/4", "0/0", "4/5") == (0, "8 of 10")
+    assert total("0/1", "4/4", "0/0", "3/5") == (1, "7 of 10")
+    assert total("0/0", "0/0") == (0, "0 of 0")           # nothing has changed
+    for wrong in ("", "5/4", "Traceback"):                # a part that came to no result
+        assert total("4/4", wrong)[0] == 2
 
 
 if __name__ == "__main__":
