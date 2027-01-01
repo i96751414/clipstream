@@ -7,14 +7,16 @@ With --against, both versions run in turns and the exit status is 1 if the
 working tree is slower than the thresholds below allow.
 
 The clipboard model is one shared slot where each read or write takes a fixed
-time, as on the platforms we care about. Only the public API is used, so the
+time, and some more for each byte. Only the public API is used, so the
 script can also measure older or refactored versions.
 """
 import argparse
+import contextlib
 import glob
 import json
 import os
 import random
+import re
 import statistics
 import subprocess
 import sys
@@ -34,6 +36,14 @@ TRANSFERS = {
     "source/token": ("source", True),
     "source/poll": ("source", False),
     "small-files/poll": ("files", False),
+    "mixed/token": ("mixed", True),      # source code and random data in turns
+    "limited/token": ("random", True),   # texts of over 100,000 characters get lost
+}
+LIMIT = 100_000                          # as with Windows Cloud Clipboard
+# With --long: enough to try larger frames, which takes some 25 s each time
+LONG = {
+    "long-random/token": ("random", True),
+    "long-source/token": ("source", True),
 }
 
 # Small requests, as with an interactive program over `pipe`.
@@ -52,17 +62,21 @@ MUX_REQUESTS = {
 
 # Small requests on one stream of a `Mux`, while another sends in bulk: the time each request
 # takes, and the speed of the other. Left out for versions that have no `Mux`.
-# name -> (payload, change counter?, frame size in KiB instead of --mtu)
+# name -> (payload, change counter?, frame size in KiB instead of --mtu, how many send in bulk)
 STREAMS = {
-    "mux-random/poll": ("random", False, None),
-    "mux-source/poll": ("source", False, None),
-    "mux-random-1M/poll": ("random", False, 1024),
-    "mux-source-1M/poll": ("source", False, 1024),
+    "mux-random/poll": ("random", False, None, 1),
+    "mux-source/poll": ("source", False, None, 1),
+    "mux-random-1M/poll": ("random", False, 1024, 1),
+    "mux-source-1M/poll": ("source", False, 1024, 1),
+    "mux-many/token": ("random", True, None, 30),
 }
+# The same, but through a file, and for a request in the other direction than the bulk.
+FILE_STREAMS = {"mux-file": ("random", False, None, 1)}
 
 # Without a clipboard: a real file, and real commands that each take --op ms longer than the
 # processes they need. Left out for versions that have no `via`.
-VIA = ["via-file", "via-commands"]
+VIA = ["via-file", "via-file-4M", "via-commands"]  # -4M: 128 MiB in frames of 4 MiB. There, the
+                                                   # time that the processor needs counts most
 
 # metric -> (unit, is higher better?, tolerated relative change)
 METRICS = {
@@ -77,6 +91,8 @@ METRICS = {
 class SlowSlot:
     """One peer's view of the shared clipboard."""
     jitter = 0.0  # see --jitter
+    per_byte = 0.0  # seconds, see --per-mib
+    limit = None
 
     def __init__(self, shared, tokens, op):
         self.shared, self.tokens, self.op = shared, tokens, op
@@ -87,7 +103,7 @@ class SlowSlot:
         # peer that is always reading see each frame early, faster than is possible.
         self.spend(self.op / 2)
         text = self.shared["text"]
-        self.spend(self.op / 2)
+        self.spend(self.op / 2 + self.per_byte * len(text or b""))
         self.reads += 1
         return text and text[:n]
 
@@ -95,8 +111,10 @@ class SlowSlot:
         time.sleep(seconds * random.uniform(1 - self.jitter, 1 + self.jitter))
 
     def write(self, text):
-        self.spend(self.op)
+        self.spend(self.op + self.per_byte * len(text))
         self.writes += 1
+        if self.limit and len(text) > self.limit:
+            return
         with self.shared["lock"]:
             self.shared["text"] = text
             self.shared["n"] += 1
@@ -126,6 +144,10 @@ def make_payload(kind, where, scale):
         return path
     if kind == "random":
         data = random.Random(1).randbytes(2 * MIB * scale)
+    elif kind == "mixed":
+        with open(make_payload("source", where, scale), "rb") as fh:
+            source, rng, n = fh.read(), random.Random(1), 200 * 1024
+        data = b"".join(source[i:i + n] + rng.randbytes(n) for i in range(0, len(source), n))
     else:
         parts = []
         for name in sorted(glob.glob(os.path.join(os.path.dirname(os.__file__), "*.py"))):
@@ -138,7 +160,12 @@ def make_payload(kind, where, scale):
     return path
 
 
-def make_pair(tokens, op, mtu):
+def frame_size(mtu):
+    """The option for the size of a frame, if it isn't to be the default"""
+    return {"mtu": mtu * 1024} if mtu else {}
+
+
+def make_pair(tokens, op, mtu, **options):
     """-> their views of the clipboard, and two ends yet to be connected"""
     from clipstream import Connection, clipboard
 
@@ -147,8 +174,18 @@ def make_pair(tokens, op, mtu):
     # Same settings as the command line tool. (Older versions always polled every 30 ms.)
     platform = clipboard.WindowsBackend if tokens else clipboard.Backend
     a, b = (Connection(on_clipboard(t), active=t is ends[0],
-                       poll=getattr(platform, "poll", 0.03), mtu=mtu * 1024) for t in ends)
+                       poll=getattr(platform, "poll", 0.03), **frame_size(mtu), **options)
+            for t in ends)
     return ends, a, b
+
+
+def make_via_pair(where, mtu):
+    """-> two ends yet to be connected, through what `ViaTransport` is given"""
+    from clipstream import Connection
+    from clipstream.via import ViaTransport
+
+    ends = [ViaTransport(*where) for _ in range(2)]
+    return [Connection(t, active=t is ends[0], poll=t.poll, **frame_size(mtu)) for t in ends]
 
 
 def measure_requests(name, op, mtu, count=10):
@@ -212,36 +249,56 @@ def measure_mux_requests(name, op, mtu, count=20):
 def measure_streams(name, op, mtu, seconds=8):
     try:
         from clipstream.mux import Mux
+        from clipstream.stream import ConnectionError
+        if name in FILE_STREAMS:
+            import clipstream.via  # noqa: F401
     except ImportError:
         return {}
-    kind, tokens, own_mtu = STREAMS[name]
-    _, a, b = make_pair(tokens, op, own_mtu or mtu)
-    with tempfile.TemporaryDirectory(prefix="clipstream_bench_") as tmp:
-        with open(make_payload(kind, tmp, 2), "rb") as fh:
-            data = fh.read()
+    kind, tokens, own_mtu, count = (STREAMS | FILE_STREAMS)[name]
+    tmp = tempfile.TemporaryDirectory(prefix="clipstream_bench_")
+    with open(make_payload(kind, tmp.name, 2), "rb") as fh:
+        data = fh.read()
+    if name in FILE_STREAMS:
+        slot = os.path.join(tmp.name, "slot")
+        with open(slot, "w"):
+            pass
+        op, (a, b) = 0.01, make_via_pair([f"file:{slot}"], own_mtu or mtu)
+    else:
+        _, a, b = make_pair(tokens, op, own_mtu or mtu)
     b.start()
     a.connect()
     b.connect()
     near, far = Mux(a), Mux(b)
-    bulk, small = near.open(b"bulk"), near.open(b"small")
+    src, dst = (far, near) if name in FILE_STREAMS else (near, far)
+    sources = [src.open(b"bulk") for _ in range(count)]
+    sinks = [dst.accept() for _ in range(count)]
+    small, other = near.open(b"small"), far.accept()
     received = 0
 
-    def send():  # in pieces, like `forward`
+    def send(stream):  # in pieces, like `forward`, and each something else
+        off = sources.index(stream) * len(data) // count
         while True:
-            for off in range(0, len(data), 64 * 1024):
-                bulk.send(data[off:off + 64 * 1024])
+            stream.send(data[off:off + 64 * 1024])
+            off = (off + 64 * 1024) % len(data)
 
     def receive(stream):
         nonlocal received
         while True:
-            received += len(stream.recv())
+            n = len(stream.recv())
+            with lock:
+                received += n
 
     def answer(stream):
         while True:
             stream.send(stream.recv())
 
-    for fn, *args in ((send,), (receive, far.accept()), (answer, far.accept())):
-        threading.Thread(target=fn, args=args, daemon=True).start()
+    def run(fn, stream):
+        with contextlib.suppress(ConnectionError):  # once it is over
+            fn(stream)
+
+    lock = threading.Lock()
+    for what in ((answer, other), *((send, s) for s in sources), *((receive, s) for s in sinks)):
+        threading.Thread(target=run, args=what, daemon=True).start()
     time.sleep(2)  # until it is up to speed
     before, t0, took = received, time.perf_counter(), []
     while time.perf_counter() - t0 < seconds:
@@ -251,26 +308,43 @@ def measure_streams(name, op, mtu, seconds=8):
         small.send(b"0123456789")
         small.recv()
         took.append(time.perf_counter() - t)
-    return {"speed": (received - before) / MIB / (time.perf_counter() - t0),
-            "time": statistics.median(took) * 1000}
+    result = {"speed": (received - before) / MIB / (time.perf_counter() - t0),
+              "time": statistics.median(took) * 1000}
+    a.abort()
+    b.abort()
+    tmp.cleanup()
+    return result
 
 
 def measure_transfer(name, op, mtu, scale):
+    from clipstream.stream import ConnectionError
     from clipstream.transfer import recv_path, send_path
 
-    kind, tokens = TRANSFERS[name]
-    ends, a, b = make_pair(tokens, op, mtu)
+    kind, tokens = (TRANSFERS | LONG)[name]
+    options = {}
+    if name in LONG:
+        scale = {"random": 12, "source": 24}[kind]
+    if name == "limited/token":
+        SlowSlot.limit, options = LIMIT, {"idle_timeout": 12}
+    ends, a, b = make_pair(tokens, op, mtu, **options)
+
+    def receive(*args):
+        with contextlib.suppress(ConnectionError):  # the sender reports it
+            recv_path(*args)
+
     with tempfile.TemporaryDirectory(prefix="clipstream_bench_") as tmp:
         path = make_payload(kind, tmp, scale)
         b.start()
         a.connect()
         b.connect()
         before = [(t.reads, t.writes) for t in ends]
-        receiver = threading.Thread(
-            target=recv_path, args=(b, os.path.join(tmp, "out")), daemon=True)
+        receiver = threading.Thread(target=receive, args=(b, os.path.join(tmp, "out")), daemon=True)
         t0 = time.perf_counter()
         receiver.start()
-        size = send_path(a, path)
+        try:
+            size = send_path(a, path)
+        except ConnectionError:  # versions that don't find out what the link takes
+            return {"speed": 0.0}
         took = time.perf_counter() - t0
         reads = sum(t.reads - r for t, (r, _) in zip(ends, before, strict=True))
         writes = sum(t.writes - w for t, (_, w) in zip(ends, before, strict=True))
@@ -282,21 +356,21 @@ def measure_transfer(name, op, mtu, scale):
 
 def measure_via(name, op, mtu, scale):
     try:
-        from clipstream.via import ViaTransport
+        import clipstream.via  # noqa: F401
     except ImportError:
         return {}
-    from clipstream import Connection
     from clipstream.transfer import recv_path, send_path
 
+    if name == "via-file-4M":
+        mtu, scale = 4096, 64 * scale
     with tempfile.TemporaryDirectory(prefix="clipstream_bench_") as tmp:
         slot = os.path.join(tmp, "slot")
         with open(slot, "w"):
             pass
-        where = [f"file:{slot}"] if name == "via-file" else [
+        where = [f"file:{slot}"] if name.startswith("via-file") else [
             f"cmd:sh -c 'sleep {op}; cat {slot}'",
             f"cmd:sh -c 'sleep {op}; cat > {slot}.$$ && mv {slot}.$$ {slot}'"]
-        ends = [ViaTransport(*where) for _ in range(2)]
-        a, b = (Connection(t, active=t is ends[0], poll=t.poll, mtu=mtu * 1024) for t in ends)
+        a, b = make_via_pair(where, mtu)
         path = make_payload("random", tmp, scale)
         b.start()
         a.connect()
@@ -328,7 +402,8 @@ def measure_frames(mtu):
         return {"time": min(times) * 1000}
 
     out = {}
-    frame = Frame(flags=F_DATA, payload=random.Random(1).randbytes(mtu * 1024))
+    frame = Frame(flags=F_DATA, payload=random.Random(1).randbytes((mtu or 256) * 1024))
+    SlowSlot.per_byte = 0
     for name, cipher in (("plain", None), ("encrypted", Cipher(b"benchmark"))):
         slot = on_clipboard(SlowSlot({"text": None, "n": 0, "lock": threading.Lock()}, False, 0))
         out[f"pack/{name}"] = best(
@@ -344,18 +419,22 @@ def child(source, what, args):
     out = subprocess.run([sys.executable, os.path.abspath(__file__),
                           "--child", what, "--op", str(args.op),
                           "--mtu", str(args.mtu), "--scale", str(args.scale),
-                          "--jitter", str(args.jitter)],
+                          "--jitter", str(args.jitter), "--per-mib", str(args.per_mib)],
                          env=env, stdout=subprocess.PIPE, text=True, timeout=120, check=True)
     return json.loads(out.stdout)
 
 
 def one_round(source, jobs, args):
     """Measure everything once -> {name: {metric: value}}"""
-    results = child(source, "frames", args)  # CPU bound: runs alone
-    for name in VIA:  # these too need the processor
+    def wanted(names):
+        return [name for name in names if re.search(args.only, name)]
+
+    results = child(source, "frames", args) if wanted(["frames"]) else {}  # CPU bound: runs alone
+    for name in wanted([*VIA, *FILE_STREAMS]):  # these too need the processor
         results[name] = child(source, name, args)
     # Transfers mostly sleep, so a few can share the machine.
-    names = [*TRANSFERS, *REQUESTS, *MUX_REQUESTS, *STREAMS]
+    names = wanted([*(LONG if args.long else ()), *TRANSFERS, *REQUESTS, *MUX_REQUESTS,
+                    *STREAMS])
     with ThreadPoolExecutor(jobs) as pool:
         results.update(zip(names, pool.map(lambda n: child(source, n, args), names),
                            strict=True))
@@ -365,7 +444,8 @@ def one_round(source, jobs, args):
 def summarise(rounds):
     # Interference only ever makes CPU work slower, hence the minimum there.
     def typical(name):
-        cpu_bound = name not in {*TRANSFERS, *REQUESTS, *MUX_REQUESTS, *STREAMS, *VIA}
+        cpu_bound = name not in {*LONG, *TRANSFERS, *REQUESTS, *MUX_REQUESTS, *STREAMS,
+                                 *FILE_STREAMS, *VIA}
         return min if cpu_bound else statistics.median
     return {name: {m: typical(name)(r[name][m] for r in rounds) for m in metrics}
             for name, metrics in rounds[0].items()}
@@ -388,7 +468,7 @@ def report(new, base):
             line = f"{name:18} {value:8.2f} {unit:7}"
             if base and m in base[name]:
                 old = base[name][m]
-                change = value / old - 1
+                change = value / old - 1 if old else float("inf")
                 line += f" base {old:8.2f}  {change:+7.1%}"
                 if (-change if higher_better else change) > limit:
                     worse.append(f"{name} {unit}")
@@ -400,11 +480,18 @@ def report(new, base):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--against", metavar="REF", help="git commit to compare with")
+    ap.add_argument("--only", default="", metavar="REGEX",
+                    help="measure only what has such a name, or 'frames'")
     ap.add_argument("--rounds", type=int, default=3, help="repetitions (default 3)")
     ap.add_argument("--op", type=float, default=50, metavar="MS",
                     help="time per clipboard read or write (default 50)")
-    ap.add_argument("--mtu", type=int, default=256, metavar="KIB",
-                    help="frame size (default 256)")
+    ap.add_argument("--per-mib", type=float, default=30, metavar="MS",
+                    help="... and this much longer for each MiB of text. Windows and macOS need "
+                         "some 30 ms, within one machine (default 30)")
+    ap.add_argument("--mtu", type=int, default=0, metavar="KIB",
+                    help="frame size (default: that of each version)")
+    ap.add_argument("--long", action="store_true",
+                    help="also measure transfers that are long enough to try larger frames")
     ap.add_argument("--scale", type=int, default=1, metavar="N",
                     help="send N times as much random and source data; needed to "
                          "fill enough large frames (default 1)")
@@ -418,7 +505,7 @@ def main():
     if not 0 <= args.jitter <= 100:
         ap.error("--jitter must be from 0 to 100")
     if args.child:
-        SlowSlot.jitter = args.jitter / 100
+        SlowSlot.jitter, SlowSlot.per_byte = args.jitter / 100, args.per_mib / 1000 / MIB
         op = args.op / 1000
         print(json.dumps(measure_frames(args.mtu) if args.child == "frames"
                          else measure_requests(args.child, op, args.mtu)
@@ -426,7 +513,7 @@ def main():
                          else measure_mux_requests(args.child, op, args.mtu)
                          if args.child in MUX_REQUESTS
                          else measure_streams(args.child, op, args.mtu)
-                         if args.child in STREAMS
+                         if args.child in STREAMS | FILE_STREAMS
                          else measure_via(args.child, op, args.mtu, args.scale)
                          if args.child in VIA
                          else measure_transfer(args.child, op, args.mtu, args.scale)))

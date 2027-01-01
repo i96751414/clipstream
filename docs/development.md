@@ -87,6 +87,8 @@ Dependabot proposes newer ones monthly.
 ```bash
 python benchmarks/run.py                        # measure the working tree
 python benchmarks/run.py --against origin/main  # is my change slower?
+python benchmarks/run.py --only mux --rounds 7  # only some of it, but more often
+python benchmarks/run.py --long                 # also long transfers, which try larger frames
 ```
 
 They run on a modelled clipboard too, apart from two rows for [a real file and real commands](via.md#speed). [Performance](performance.md) quotes the results.
