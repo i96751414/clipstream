@@ -52,7 +52,7 @@ TESTS = {
     "console": ["console"],
     "transfer": ["transfer"],
     "pipe": ["pipe"],
-    "mux": ["mux"],
+    "mux": ["mux", "mux_acks"],
     "socks": ["forward"],
     "forward": ["forward"],
     "bootstrap": ["bootstrap"],

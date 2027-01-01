@@ -43,7 +43,7 @@ from .link import FrameLink
 from .pacing import MAX_MAX_POLL, adaptive_poll
 from .protocol import MAX_SERVICE, Due, Protocol, State
 from .segment import (
-    MAX_FULL, MAX_MTU, MIN_MTU, PER_FRAME, SEGMENT, SegmentPacker, Source, unpack,
+    MAX_FULL, MAX_MTU, MIN_MTU, PER_FRAME, SEGMENT, LateSource, SegmentPacker, unpack,
 )
 from .sizing import LARGEST, START, FrameSize
 from .timer import RetransmitTimer
@@ -156,6 +156,7 @@ class Connection:
         if idle_timeout:             # or the peer's question whether we are there, and our
             self._max_poll = min(self._max_poll, idle_timeout / IDLE_POLLS)  # answer, may be late
         self._pausing = False        # for longer than ``poll``
+        self._answering = False      # we wait for the app to answer
         segment = start // math.ceil(start / SEGMENT)  # so that they fill a frame
         largest = min(largest, MAX_FULL * segment)
         self._packer = SegmentPacker(segment, compress)
@@ -166,6 +167,7 @@ class Connection:
                                                 2 * PER_FRAME * raw_max))
         self._send = SendBuffer(segment, raw_max, self._queue, max_delay=poll,
                                 size=FrameSize(start, largest, segment))
+        self._late: Optional[LateSource] = None  # see `send_from`
         self._frame_size = start     # in the log
         self._recv = ReceiveBuffer(recv_buffer)
         self._protocol = Protocol(active, self._send, self._recv,
@@ -233,7 +235,7 @@ class Connection:
                 off += self._queue.add(mv[off:])
                 self._data_queued()
 
-    def send_from(self, source: Source) -> None:
+    def send_from(self, source: LateSource) -> None:
         """From now on, take what to send from ``source`` instead of `send`, as late as
         possible: each time a frame is made. It has to call `data_waiting` whenever it gets
         something."""
@@ -241,7 +243,7 @@ class Connection:
             if (self._queue.waiting or self._send.closing
                     or self._send.source is not self._queue):
                 raise ConnectionError("the connection is in use")
-            self._send.source, self._send.late = source, True
+            self._send.source, self._send.late, self._late = source, True, source
             if source.waiting:
                 self._data_queued()
 
@@ -252,7 +254,9 @@ class Connection:
 
     def _data_queued(self) -> None:
         self._protocol.data_queued(time.monotonic())
-        if self._pausing:
+        if self._answering:
+            self._cond.notify_all()
+        elif self._pausing:
             self._wake.set()
 
     def recv(self, n: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
@@ -265,6 +269,9 @@ class Connection:
             return b""
         with self._cond:
             buf = self._recv
+            if self._late is not None and not buf.unread:
+                buf.awaited = True
+                self._cond.notify_all()
             if not wait_until(self._cond, lambda: buf.unread or buf.eof or self._dead(), timeout):
                 raise ConnectionTimeout("recv timed out")
             if buf.unread:
@@ -440,11 +447,25 @@ class Connection:
 
     def _await_reply(self) -> None:
         """Give the app a moment to answer what it got, or to start or close the stream,
-        to save a frame for the ACK. All of that moment, as it may write several pieces."""
-        with self._lock:
-            wait = self._protocol.reply_wait(time.monotonic())
-        if wait:
-            self._stop.wait(wait)
+        to save a frame for the ACK."""
+        with self._cond:
+            now = time.monotonic()
+            wait = self._protocol.reply_wait(now)
+            if not wait:
+                return
+            end = now + wait
+            left = self._protocol.answer_wait
+            if self._late is not None:
+                # It can tell once it has seen everything, which doesn't take long.
+                wait_until(self._cond, lambda: self._recv.awaited or self._dead(), wait)
+                left = self._late.reply_wait
+            self._answering = True
+            added = True
+            while added and not self._dead():
+                now = time.monotonic()
+                wait = min(end - now, left(now))
+                added = wait > 0 and self._cond.wait(wait)  # then it may soon have all of it
+            self._answering = False
 
     def _fill_window(self, ahead: bool) -> None:
         """Put the next segments in flight if nothing is; with ``ahead``, build those
@@ -459,7 +480,12 @@ class Connection:
                 due = segment[0] > 0 and self._protocol.segment_due(ahead, time.monotonic())
                 self._cond.notify_all()
         with self._cond:
-            self._protocol.launch(time.monotonic())
+            launched = self._protocol.launch(time.monotonic())
+        # Not before, or what had to wait would be left out of this frame.
+        if launched and self._late is not None:
+            self._send.hurried = self._late.hurried(time.monotonic())
+            if self._send.hurried:
+                self._send.size.hurry()
 
     def _transmit(self) -> None:
         rechecked = False

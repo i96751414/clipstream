@@ -39,6 +39,19 @@ class Source(Protocol):
         engine's thread, without the connection's lock."""
 
 
+class LateSource(Source, Protocol):
+    """One that chooses the bytes only when a frame is made, and knows better than the
+    connection what is urgent."""
+
+    def reply_wait(self, now: float) -> float:
+        """How many seconds to hold back the ACK of what has just been read, as there may be
+        more of an answer to it. See `AckDelay`. Asked like `waiting`."""
+
+    def hurried(self, now: float) -> bool:
+        """Whether something small was taken lately that had to wait for our frames, as there was
+        also a lot of other data. Then these had better not be large. Called like `take`."""
+
+
 class Segment:
     __slots__ = ("seq", "payload", "packed", "raw_len", "fin")
 

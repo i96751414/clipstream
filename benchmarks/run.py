@@ -59,6 +59,11 @@ MUX_REQUESTS = {
     "mux-requests/token": True,
     "mux-requests/poll": False,
 }
+# ... each on a new stream, as for a web page over `forward`, to a server that needs 20 ms.
+NEW_STREAMS = {
+    "mux-new/token": True,
+    "mux-new/poll": False,
+}
 
 # Small requests on one stream of a `Mux`, while another sends in bulk: the time each request
 # takes, and the speed of the other. Left out for versions that have no `Mux`.
@@ -69,6 +74,7 @@ STREAMS = {
     "mux-random-1M/poll": ("random", False, 1024, 1),
     "mux-source-1M/poll": ("source", False, 1024, 1),
     "mux-many/token": ("random", True, None, 30),
+    "mux-both/token": ("random", True, None, 1),  # as much in the other direction, too
 }
 # The same, but through a file, and for a request in the other direction than the bulk.
 FILE_STREAMS = {"mux-file": ("random", False, None, 1)}
@@ -246,6 +252,40 @@ def measure_mux_requests(name, op, mtu, count=20):
     return {"time": statistics.median(took[3:]) * 1000, "writes": writes}
 
 
+def measure_new_streams(name, op, mtu, count=20):
+    try:
+        from clipstream.mux import Mux
+    except ImportError:
+        return {}
+    _, a, b = make_pair(NEW_STREAMS[name], op, mtu)
+    b.start()
+    a.connect()
+    b.connect()
+    near, far = Mux(a), Mux(b)
+
+    def serve():
+        while True:
+            stream = far.accept()
+            stream.confirm()
+            request = stream.recv()
+            time.sleep(0.02)
+            stream.send(request)
+            stream.send_eof()
+
+    threading.Thread(target=serve, daemon=True).start()
+    took = []
+    for _ in range(count + 3):
+        time.sleep(random.uniform(0, 4 * op))
+        t0 = time.perf_counter()
+        stream = near.open(b"new")
+        stream.send(b"0123456789")
+        stream.send_eof()
+        while stream.recv():
+            pass
+        took.append(time.perf_counter() - t0)
+    return {"time": statistics.median(took[3:]) * 1000}
+
+
 def measure_streams(name, op, mtu, seconds=8):
     try:
         from clipstream.mux import Mux
@@ -272,11 +312,14 @@ def measure_streams(name, op, mtu, seconds=8):
     src, dst = (far, near) if name in FILE_STREAMS else (near, far)
     sources = [src.open(b"bulk") for _ in range(count)]
     sinks = [dst.accept() for _ in range(count)]
+    if name == "mux-both/token":
+        sources.append(dst.open(b"bulk"))
+        sinks.append(src.accept())
     small, other = near.open(b"small"), far.accept()
     received = 0
 
     def send(stream):  # in pieces, like `forward`, and each something else
-        off = sources.index(stream) * len(data) // count
+        off = sources.index(stream) * len(data) // count % len(data)
         while True:
             stream.send(data[off:off + 64 * 1024])
             off = (off + 64 * 1024) % len(data)
@@ -434,7 +477,7 @@ def one_round(source, jobs, args):
         results[name] = child(source, name, args)
     # Transfers mostly sleep, so a few can share the machine.
     names = wanted([*(LONG if args.long else ()), *TRANSFERS, *REQUESTS, *MUX_REQUESTS,
-                    *STREAMS])
+                    *NEW_STREAMS, *STREAMS])
     with ThreadPoolExecutor(jobs) as pool:
         results.update(zip(names, pool.map(lambda n: child(source, n, args), names),
                            strict=True))
@@ -444,8 +487,8 @@ def one_round(source, jobs, args):
 def summarise(rounds):
     # Interference only ever makes CPU work slower, hence the minimum there.
     def typical(name):
-        cpu_bound = name not in {*LONG, *TRANSFERS, *REQUESTS, *MUX_REQUESTS, *STREAMS,
-                                 *FILE_STREAMS, *VIA}
+        cpu_bound = name not in {*LONG, *TRANSFERS, *REQUESTS, *MUX_REQUESTS,
+                                 *NEW_STREAMS, *STREAMS, *FILE_STREAMS, *VIA}
         return min if cpu_bound else statistics.median
     return {name: {m: typical(name)(r[name][m] for r in rounds) for m in metrics}
             for name, metrics in rounds[0].items()}
@@ -512,6 +555,8 @@ def main():
                          if args.child in REQUESTS
                          else measure_mux_requests(args.child, op, args.mtu)
                          if args.child in MUX_REQUESTS
+                         else measure_new_streams(args.child, op, args.mtu)
+                         if args.child in NEW_STREAMS
                          else measure_streams(args.child, op, args.mtu)
                          if args.child in STREAMS | FILE_STREAMS
                          else measure_via(args.child, op, args.mtu, args.scale)

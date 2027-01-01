@@ -31,7 +31,7 @@ ALLOWED = {
     "via": {"command", "encoding", "transport", "util"},
     "transfer": {"stream", "util"},
     "pipe": {"stream"},
-    "mux": {"stream", "util"},
+    "mux": {"pacing", "stream", "util"},
     "socks": set(),
     "forward": {"mux", "socks", "stream"},
     "console": set(),

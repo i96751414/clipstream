@@ -41,8 +41,11 @@ single slot forces. It holds one or more segments, the numbered pieces that the 
 **Piggybacking.** Every frame carries all its sender still has to say: its unacknowledged segments
 **and** a cumulative ACK of the other direction. So a newer frame always contains what matters of its
 sender's previous one, and overwriting that loses nothing. This also gives full duplex. An ACK waits up
-to 10 ms for the app's answer, if it tends to give one or the peer has ended its stream, so that both
-fit in one frame. Duplicates are acknowledged again, never delivered again.
+to 10 ms, or a quarter of a round trip, for the app's answer, if it tends to give one or the peer has ended its
+stream, so that both fit in one frame. Once it has answered, the ACK goes. With [`forward`](forward.md), that is
+decided for each connection: others may only listen. What isn't worth a frame, such as room for more data while there
+is enough, or that a connection was accepted, goes along with the next data: alone in a frame, even in that of an ACK,
+it would be in the way of an answer. Duplicates are acknowledged again, never delivered again.
 
 <p align="center">
   <img src="assets/piggybacking.svg" alt="Two peers and a clipboard that holds one frame. Each frame carries a data segment and an ACK of the other direction, so a newer frame contains what still matters of the one it replaces. An ACK waits briefly for the app's answer, and a duplicate is acknowledged again but not delivered." width="100%">
@@ -138,7 +141,7 @@ stateDiagram-v2
 Both sides contribute to the session id. The passive side reports a connection only after the peer has
 answered it, so frames left on the clipboard by an earlier run can't connect to it. At worst it answers
 one for 30 s. If the options of a SYN don't fit, it answers with RST and goes on listening, for the same reason. The
-last ACK of the handshake also waits up to 10 ms, to carry the first data.
+last ACK of the handshake also waits as long, to carry the first data.
 
 ## Closing
 
@@ -161,6 +164,7 @@ many go in a frame is up to its sender. Each direction starts with 256 KiB and a
 | ... and such a larger one isn't answered in time | the size from before, for good |
 | ... or two of them take over 2 s | the same |
 | ... or show that it is less than 20% faster | the size from before. It may have been chance, so the larger one is tried again after 20 s of full frames, then 40 s, and so on |
+| with `forward`, something small shared a frame with a lot of other data | the first size, at most, and at most 40% as much data before compression. The 10 s start over |
 
 - The segments that are left out of a frame stay queued until those before them are acknowledged. If the larger frame
   has arrived after all, its ACK covers them too.

@@ -14,6 +14,8 @@ from typing import Optional
 from .segment import PER_FRAME, Segment, Source
 from .sizing import SMALL, FrameSize
 
+HURRIED = 0.4                # of the most data in a frame, while something small waits for it
+
 
 class SendQueue:
     """The `Source` for what the app sends itself. ``lock`` is the connection's."""
@@ -62,8 +64,9 @@ class SendBuffer:
     """The segments made from the bytes of ``source``.
 
     At most one frame is in flight, with one or more segments (``flight``); those of the next
-    one may be built ahead of time so they are ready when the ACK arrives. Not if ``late``:
-    then their bytes are chosen as late as possible.
+    one may be built ahead of time so they are ready when the ACK arrives. If ``late``, the source
+    chooses as late as possible what goes first: then the last one of them is only built after
+    the ACK.
 
     A segment never changes once it has been sent, as the peer may have it although its ACK was
     lost. But a frame can be repeated with fewer of them, if ``size`` has become smaller."""
@@ -72,6 +75,8 @@ class SendBuffer:
                  size: FrameSize) -> None:
         self.source = source
         self.late = False
+        self.hurried = False             # something small waits for our frames. So put less data
+                                         # in them, as it takes time to compress and unpack it
         self.size = size
         self._mtu = mtu                  # most payload of a segment,
         self._raw_max = raw_max          # and most data
@@ -125,24 +130,33 @@ class SendBuffer:
         if self._fin_seq is not None or (self.flight is not None) != ahead:
             return False
         payload = raw = count = 0
+        last = self._raw_max
         for s in self._ready():
             payload, raw, count = payload + len(s.payload), raw + s.raw_len, count + 1
-        if count and (payload + self._mtu > self.size.now or raw >= self._raw_limit()
+            last = s.raw_len
+        if self.late and ahead:  # keep room for a segment with what comes until the ACK. It may
+            payload, count = payload + self._mtu, count + 1     # have more data than the last
+            raw += min(2 * last, self._raw_max)
+        limit = self._raw_limit() * (HURRIED if self.hurried else 1)
+        if count and (payload + self._mtu > self.size.now or raw >= limit
                       or count >= self._max_count()):
             return False  # the frame is full
         n = self.source.waiting
         if not n:
             return self.closing
-        if (self.late or count) and self.peer_hold or self.late and ahead:
+        if (self.late or count) and self.peer_hold:
             return False
         # Building early freezes the segment's size, so only do it once
         # it can't grow any more. Otherwise give a trickling writer one
         # poll interval to fill up more than a tiny frame.
-        full = n >= self._raw_max or self.closing
+        # A late source with this much gets more while it is taken, so that fills one too.
+        full = (n >= self._raw_max or self.closing
+                or self.late and ahead and n >= PER_FRAME * self._mtu)
         if ahead or full:
             return full
-        since = now if self._waiting_since is None else self._waiting_since
-        return hurry or count > 0 or n >= self.size.now or now - since >= self._max_delay
+        since = self._waiting_since  # None: it has waited in the source for as long as it should
+        return (hurry or count > 0 or n >= self.size.now or since is None
+                or now - since >= self._max_delay)
 
     def _raw_limit(self) -> int:
         """After how much data a frame is full, however small that gets."""
@@ -171,15 +185,17 @@ class SendBuffer:
         self.next_seq += 1
         return fin
 
-    def launch(self, fin_apart: bool) -> None:
+    def launch(self, fin_apart: bool) -> bool:
         """Put the segments that are ready in flight, as many as fit in a frame, if nothing
-        is. ``fin_apart`` if our FIN must not go along with much data."""
+        is -> whether it has. ``fin_apart`` if our FIN must not go along with much data."""
         if self.flight is not None:
-            return
+            return False
         count = self._fitting(len(self._segments), fin_apart)
         if count and not (self.peer_hold and self._segments[0].payload):
             self.flight = Flight(count, self._payload(count))
             self._sent = max(self._sent, self._unacked + count)
+            return True
+        return False
 
     def _fitting(self, most: int, fin_apart: bool) -> int:
         """-> how many of the first segments fit in a frame; at least one."""
@@ -237,6 +253,7 @@ class ReceiveBuffer:
         self.next_seq = 0                # next segment index we expect
         self.eof = False                 # peer's FIN reached in order
         self.told_hold = False           # we asked the peer to pause
+        self.awaited = False             # the app has read everything and wants more
 
     @property
     def is_full(self) -> bool:
@@ -250,6 +267,7 @@ class ReceiveBuffer:
 
     def accept(self, segments: list[bytes], fin: bool) -> None:
         """Add segments, of which the first has number ``next_seq``."""
+        self.awaited = False
         for data in segments:
             self.unread += data
         self.next_seq += len(segments)

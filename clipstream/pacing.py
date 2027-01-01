@@ -5,9 +5,12 @@ Like `RetransmitTimer`, these have no clock and know nothing of the state of the
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
-REPLY_WAIT = 0.01            # hold back an ACK this long for the app's answer
+REPLY_WAIT = 0.01            # hold back an ACK this long for the app's answer,
+REPLY_SHARE = 1 / 4          # but only for this part of a round trip, as that is what it saves,
+MORE = 0.002                 # and only this long after a part of the answer, for the next one
 FREE_REWRITES = 8            # of replaced frames at once, if the peer stays silent
 FIRST_PAUSE = 0.01           # before the next one. Then it doubles each time
 STUCK = 3.0                  # losses alone rarely delay a frame this long, if a round trip
@@ -29,13 +32,17 @@ class AckDelay:
     a shell echoes a command before its output, it does better if the ACK goes first. Then
     all of the answer fits in the next frame. With the first part in this one, the rest would
     have to wait for a round trip. (Twice, because of the one that gets such an answer: it
-    replies to every other frame, the last part.)"""
+    replies to every other frame, the last part.)
+
+    There is one for the connection, and one for each stream of a `Mux`: with a single one for
+    all of them, those that answer and those that only listen would hide each other."""
 
     def __init__(self) -> None:
         self._accepted_at: Optional[float] = None  # when the newest segment came
-        self._queued_at = 0.0        # when the app last added data to send
+        self._queued_at = -math.inf  # when the app last added data to send
         self._replies = 2            # segments in a row that the app answered completely
                                      # within REPLY_WAIT
+        self._took = 0.0             # seconds that it needed for that, lately
         self._until = 0.0
 
     def data_queued(self, now: float) -> None:
@@ -45,17 +52,48 @@ class AckDelay:
         """``last``: the peer's stream has ended, so the app may end ours as well."""
         if self._accepted_at is not None:  # how was it the last time?
             took = self._queued_at - self._accepted_at
-            self._replies = self._replies + 1 if 0 <= took <= REPLY_WAIT else 0
+            if took < 0 and now - self._accepted_at <= REPLY_WAIT and not last:
+                return  # this is more of the same, and the app may still answer all of it
+            answered = 0 <= took <= REPLY_WAIT
+            self._replies = self._replies + 1 if answered else 0
+            self._took = max(took, self._took / 2) if answered else 0.0
         self._accepted_at = now
         self._until = now + REPLY_WAIT if self._replies >= 2 or last else 0.0
+
+    def took(self, now: float) -> float:
+        """Seconds since the newest segment, for an app that answers now."""
+        return now - self._accepted_at if self._accepted_at is not None else 0.0
+
+    def skip(self) -> None:
+        """Don't wait this time."""
+        self._until = 0.0
 
     def connected(self, now: float) -> None:
         """The end of the handshake can go with the first data: most apps that connect have
         something to send."""
         self._until = now + REPLY_WAIT
 
+    @property
+    def until(self) -> float:
+        """When to send the ACK. Soon after the app has answered, but not before it usually has
+        all of its answer."""
+        start = self._accepted_at or 0.0
+        if self._queued_at < start:
+            return self._until
+        return min(self._until, max(self._queued_at + MORE, start + self._took))
+
     def left(self, now: float) -> float:
-        return max(0.0, self._until - now)
+        return max(0.0, self.until - now)
+
+    def longest(self, now: float) -> float:
+        """What `left` would be for an app that answers."""
+        return max(0.0, self._accepted_at + REPLY_WAIT - now) if self._accepted_at else 0.0
+
+
+def worthwhile(wait: float, srtt: Optional[float]) -> float:
+    """As much of ``wait``, for an answer to go with an ACK, as makes sense on this link. Through
+    a file, a frame of its own costs less than what an app may need to answer."""
+    return wait if srtt is None else min(wait, REPLY_SHARE * srtt)
 
 
 class RewriteLimit:

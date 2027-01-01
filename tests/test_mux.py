@@ -1,4 +1,5 @@
 """`Mux`: many streams over one connection."""
+import math
 import struct
 import threading
 import time
@@ -7,6 +8,7 @@ from _util import Slot, connect, main, pair, raises, rand_bytes, synced_pair, wa
 
 from clipstream import mux
 from clipstream.mux import BY_SENDER, DATA, END, HEADER, HELLO, OPEN, WINDOW_UPDATE, Mux
+from clipstream.pacing import REPLY_WAIT
 from clipstream.segment import PER_FRAME, SEGMENT, SegmentPacker
 from clipstream.stream import ConnectionError, ConnectionTimeout
 from clipstream.transport import SharedSlot
@@ -28,6 +30,23 @@ def read_all(s):
     while data := s.recv(timeout=10):
         got += data
     return bytes(got)
+
+
+def test_peer_learns_that_a_stream_is_open_though_nothing_follows():
+    """The app neither answers what came with the request nor ends the stream."""
+    a, b = muxes()
+    first = a.open(b"x")
+    b.accept(timeout=5).confirm()
+    first.wait_opened(timeout=5)             # so b has nothing else to say that it could go with
+    s = a.open(b"x")
+    s.send(b"?")
+    t = b.accept(timeout=5)
+    wait_for(lambda: t._unread)
+    t.confirm()
+    start = time.monotonic()
+    s.wait_opened(timeout=5)
+    assert time.monotonic() - start > mux.CONFIRM / 2     # but first it waited for an answer
+    a.close(); b.close()
 
 
 def serve(m, handle):
@@ -315,9 +334,9 @@ def test_refused_stream():
     assert (str(e), e.code, s.opened) == ("not allowed", 2, False)
 
 
-def test_small_streams_are_not_held_up_by_a_bulk_one():
-    """A fair turn is not enough: the connection sends in order, so nothing may be queued."""
-    slot, mtu = SharedSlot(), 16 * 1024
+def _beside_bulk(mtu):
+    """-> a connection on which one stream sends without end, and another that is answered"""
+    slot = SharedSlot()
     conns = connect(Slot(slot, op=0.01), Slot(slot, op=0.01), mtu=mtu)
     a, b = muxes(conns)
 
@@ -336,11 +355,32 @@ def test_small_streams_are_not_held_up_by_a_bulk_one():
     start(send)
     small = a.open(b"small")
     wait_for(lambda: conns[0].bytes_acked > 200_000, 20)
-    acked = conns[0].bytes_acked
+    return conns[0], small
+
+
+def test_small_streams_are_not_held_up_by_a_bulk_one():
+    """A fair turn is not enough: the connection sends in order, so nothing may be queued."""
+    mtu = 16 * 1024
+    conn, small = _beside_bulk(mtu)
+    acked = conn.bytes_acked
     small.send(b"hello")
     assert small.recv(timeout=20) == b"hello"
     # The frame on its way, the one with this, and at most two before the answer comes.
-    assert conns[0].bytes_acked - acked <= 4 * mtu
+    assert conn.bytes_acked - acked <= 4 * mtu
+
+
+def test_answer_beside_a_bulk_stream_comes_with_the_ack():
+    mtu = 16 * 1024
+    conn, small = _beside_bulk(mtu)
+    frames = []
+    for i in range(25):
+        time.sleep(0.01 * (i % 7))
+        acked = conn.bytes_acked
+        small.send(b"hello")
+        assert small.recv(timeout=20) == b"hello"
+        frames.append(math.ceil((conn.bytes_acked - acked) / mtu))
+    # The one on its way and the one with this, unless a thread was late
+    assert sum(n <= 2 for n in frames) >= 18, frames
 
 
 class Held:
@@ -405,6 +445,188 @@ def test_what_the_connection_takes():
     while off < len(got):
         off += HEADER.size + HEADER.unpack_from(got, off)[2]
     assert off == len(got)
+
+
+def _turns(count):
+    """-> a `Mux`, a function that gives the numbers of the next streams that have a turn, so
+    many streams with much to send, and one that has nothing yet"""
+    m = Mux(Held())
+    *busy, small = [m.open(b"x") for _ in range(count + 1)]
+    m.take(1000)
+
+    def turns(n):
+        return [HEADER.unpack_from(m.take(HEADER.size + mux.MAX_CHUNK))[1] for _ in range(n)]
+    for s in busy:
+        s.send(bytes(200_000))
+    return m, turns, busy, small
+
+
+def test_stream_that_had_nothing_to_send_goes_first():
+    m, turns, _, small = _turns(5)
+    turns(7)
+    data = bytes(mux.MAX_CHUNK)
+    small.send(data)
+    assert turns(1) == [6]                           # not behind the five
+    got = []
+    for _ in range(12):                              # but they get their turns
+        small.send(data)
+        got += turns(1)
+    assert sorted(got) == sorted([1, 2, 3, 4, 5, 6] * 2)
+
+
+def test_last_byte_of_a_stream_gets_its_turn():
+    m, turns, _, small = _turns(0)
+    small.send(bytes(2 * mux.MAX_CHUNK + 1))
+    assert turns(2) == [1, 1] and m.waiting
+    assert m.take(1000) == chunk(DATA | BY_SENDER, 1, b"\0") and not m.waiting
+
+
+def test_stream_that_waited_for_room_does_not_go_first():
+    m, turns, busy, _ = _turns(3)
+    busy[0]._credit = mux.MAX_CHUNK
+    assert turns(6) == [1, 2, 3, 2, 3, 2]
+    busy[0]._credit = 1_000_000
+    m._schedule(busy[0])
+    assert turns(3) == [3, 2, 1]
+
+
+def _reading(window=None):
+    """-> a `Mux`, its connection, and two streams which the peer has opened"""
+    m = Mux(conn := Held())
+    conn.say(HELLO)
+    conn.say(chunk(OPEN | BY_SENDER, 1, b"bulk") + chunk(OPEN | BY_SENDER, 2, b"small"))
+    bulk, small = m.accept(timeout=5), m.accept(timeout=5)
+    for s in (bulk, small):
+        s.confirm()
+        s._limit = s._window = window or s._limit
+    m.take(1000)
+    assert not m.waiting
+    return m, conn, bulk, small
+
+
+def test_ack_waits_for_the_answer_of_a_stream_whatever_others_do():
+    m, conn, bulk, small = _reading(window=1_000_000)
+
+    def wait_after(number, s, answer=b""):
+        """-> how long the ACK of some data is held back"""
+        time.sleep(1.5 * REPLY_WAIT)
+        conn.say(chunk(DATA | BY_SENDER, number, bytes(1000)))
+        s.recv(timeout=5)
+        wait = m.reply_wait(s._ack_delay._accepted_at)
+        if answer:
+            s._ack_delay._queued_at = 0.0
+            s.send(answer)
+            s._ack_delay._queued_at = s._ack_delay._accepted_at + REPLY_WAIT / 2  # in time
+        m.take(100_000)
+        return wait
+
+    for _ in range(2):                               # twice, in case it was slow to confirm
+        wait_after(2, small, b"yes")
+    wait_after(1, bulk)                              # may answer, for all we know
+    for _ in range(5):
+        assert not wait_after(1, bulk)               # but doesn't
+        assert wait_after(2, small, b"yes") > 0.9 * REPLY_WAIT
+
+
+def test_ack_waits_for_a_larger_window_if_the_peer_needs_one():
+    m, conn, bulk, _ = _reading(window=30_000)
+    bulk._ack_delay._replies = 0
+    for n, waits in ((15_000, False), (5_000, True)):
+        time.sleep(1.5 * REPLY_WAIT)
+        conn.say(chunk(DATA | BY_SENDER, 1, bytes(n)))
+        wait_for(lambda: bulk._unread)
+        assert (m.reply_wait(bulk._ack_delay._accepted_at) > 0) == waits
+        bulk._unread.clear()                         # without making room
+        bulk._ack_delay._replies = 0
+        bulk._ack_delay._queued_at = 0.0
+    bulk._window = 30_000
+    time.sleep(1.5 * REPLY_WAIT)
+    conn.say(chunk(END | BY_SENDER, 1))              # the app may end our side as well
+    assert bulk.recv(timeout=5) == b""
+    assert m.reply_wait(bulk._ack_delay._accepted_at) > 0
+
+
+def test_larger_window_goes_along_with_data_unless_the_peer_needs_it():
+    """In a frame of its own, it would be in the way of an answer that comes just after."""
+    m, conn, bulk, small = _reading(window=40_000)
+
+    def take():
+        """What goes along with some data, without that"""
+        small.send(b"x")
+        out, data = m.take(1000), chunk(DATA, 2, b"x")
+        assert out.endswith(data) and not m.waiting
+        return out.removesuffix(data)
+    m._extra = mux.EXTRA_WINDOW                      # it doesn't grow
+    conn.say(chunk(DATA | BY_SENDER, 1, bytes(15_000)))
+    assert len(bulk.recv(timeout=5)) == 15_000
+    assert not m.waiting
+    assert m.take(1000) == b""
+    assert take() == chunk(WINDOW_UPDATE, 1, struct.pack(">I", 15_000))
+    assert bulk._window == 40_000
+
+    for size, left in ((15_000, 25_000), (10_000, 15_000)):
+        conn.say(chunk(DATA | BY_SENDER, 1, bytes(size)))
+        wait_for(lambda left=left: bulk._window == left)
+    assert len(bulk.recv(timeout=5)) == 25_000
+    assert m.take(1000) == chunk(WINDOW_UPDATE, 1, struct.pack(">I", 25_000))
+
+    conn.say(chunk(DATA | BY_SENDER, 1, bytes(15_000)))
+    for read, enough in ((9_000, False), (1_000, True)):
+        bulk.recv(read, timeout=5)                   # a quarter of all that it may send
+        assert bool(m._room) == enough and not m.waiting
+    bulk.recv(timeout=5)
+    take()
+    assert bulk._window == 40_000 and not m._room
+
+    conn.say(chunk(DATA | BY_SENDER, 1, bytes(15_000)))
+    bulk.recv(timeout=5)
+    conn.say(chunk(END | BY_SENDER, 1))              # needs none any more
+    assert bulk.recv(timeout=5) == b""
+    assert take() == b""
+
+
+def test_says_when_something_small_has_to_wait_for_a_lot():
+    m = Mux(Held())
+    bulk, small = m.open(b"bulk"), m.open(b"small")
+    m.take(1000)
+
+    def hurried():
+        now, until, m._hurried_until = time.monotonic(), m._hurried_until, 0.0
+        assert not m.hurried(now)
+        m._hurried_until = until
+        hurried = m.hurried(now)
+        assert not m.hurried(now + mux.HURRY)        # not for ever
+        m._hurried_until = 0.0
+        return hurried
+
+    small.send(b"alone")
+    m.take(1000)
+    assert not hurried()
+    bulk.send(bytes(250_000))
+    m.take(60_000)
+    assert not hurried()                      # only one
+    small.send(b"hello")
+    m.take(60_000)
+    assert hurried()
+
+    bulk._credit = small._credit = 10_000_000
+    bulk.send(bytes(100_000))
+    small.send(bytes(mux.MAX_CHUNK + 5))             # the end of something larger isn't small
+    m.take(100_000)
+    assert not small._unsent and bulk._unsent and not hurried()
+    m.take(1_000_000)
+    bulk.send(bytes(50_000))
+    small.send(b"hello")
+    m.take(60_000)
+    assert not hurried()                      # there isn't much else
+    bulk.send(bytes(200_000))
+    small.send(b"hello")
+    m.take(60_000)
+    assert hurried()
+    bulk.send(bytes(50_000))
+    m.open(b"new").send(b"hello")                    # all that it ever sends
+    m.take(20_000)
+    assert hurried()
 
 
 def test_nothing_is_taken_beyond_the_window():

@@ -665,6 +665,41 @@ def test_streams_do_not_depend_on_how_their_data_is_cut(chunks, wrong, places, j
     assert results[0] == results[1]
 
 
+@given(many(st.tuples(st.integers(1, 2 * mux.MIN_WINDOW), st.integers(1, 2 * mux.MIN_WINDOW),
+                      st.booleans())))
+def test_peer_whose_data_is_read_can_always_go_on(steps):
+    """Though an update of its window may wait for data to go along with."""
+    m = Mux(_Wire([]))
+    m._reader.join(10)
+    m._over = False                      # as if it had not ended
+    with m._lock:
+        m._on_chunk(mux.OPEN | BY_SENDER, 1, b"")
+    s, allowed = m._incoming.popleft(), mux.MIN_WINDOW
+    s._error = None
+    m.take(100)
+    for sent, read, more in steps:
+        size = min(sent, allowed)
+        allowed -= size
+        with m._lock:
+            for start in range(0, size, mux.MAX_CHUNK):
+                m._on_chunk(mux.DATA | BY_SENDER, 1, bytes(min(size - start, mux.MAX_CHUNK)))
+        if s._unread:
+            s.recv(read)
+        if more:
+            s.send(b"data")
+        said, kinds = m.take(10_000), []
+        while said:
+            kind, _, size = HEADER.unpack_from(said)
+            payload, said = said[HEADER.size:][:size], said[HEADER.size + size:]
+            kinds.append(kind)
+            if kind == mux.WINDOW_UPDATE:
+                allowed += int.from_bytes(payload, "big")
+        assert kinds.count(mux.DATA) == more and kinds.count(mux.WINDOW_UPDATE) <= 1
+        assert len(kinds) <= 2
+        assert not m.waiting and allowed == s._window
+        assert allowed + len(s._unread) >= s._limit // 2
+
+
 if __name__ == "__main__":
     if SEARCH:
         _util.TOO_LONG = 24 * 3600
