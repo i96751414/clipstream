@@ -106,7 +106,7 @@ clipstream looks at the text every 2 s in any case.
 
 ## What it needs
 
-- Room for about 230 characters, or 280 with a password. That works, but [large frames](performance.md#choosing---mtu)
+- Room for about 230 characters, or 300 with a password. That works, but [large frames](performance.md#choosing---mtu)
   are what makes it fast.
 - An answer within seconds.
 - It may lose or replace values, as a clipboard does.

@@ -1,8 +1,9 @@
 import os
-import sys
+from unittest import mock
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from _util import main, raises
 
+from clipstream import secure
 from clipstream.encoding import RAW, VERSION, version_of, wrap
 from clipstream.frame import (
     F_ACK, F_DATA, Frame, OPT_SERVICE, pack_options, unpack_options,
@@ -70,6 +71,46 @@ def test_encrypted_data_cannot_be_changed():
         assert cipher.decrypt(sealed[:i] + bytes([sealed[i] ^ 1]) + sealed[i + 1:]) is None, i
 
 
+def test_each_end_has_a_key_of_its_own():
+    """Else the same password gives the same keys each time, which can be prepared for."""
+    a, b = Cipher(b"password"), Cipher(b"password")
+    salts = {c.encrypt(b"x")[:16] for c in (a, a, b, b)}
+    assert len(salts) == 2
+    assert b.decrypt(a.encrypt(b"from a")) == b"from a" and a.decrypt(b.encrypt(b"")) == b""
+    other = b.encrypt(b"x")[:16] + a.encrypt(b"x")[16:]
+    assert a.decrypt(other) is None and b.decrypt(other) is None
+
+
+def test_key_is_made_once_for_each_peer():
+    """It takes long, so not for each frame, but not all that ever came are remembered either."""
+    cipher, peer = Cipher(b"password"), Cipher(b"password")
+    made = []
+    derive = mock.Mock(side_effect=lambda salt: made.append(salt) or (b"", b""))
+    with mock.patch.object(secure.Cipher, "_derive", derive):
+        cipher = Cipher(b"password")
+        for _ in range(3):
+            cipher.decrypt(peer.encrypt(b"x"))
+            cipher.encrypt(b"y")
+        assert len(made) == 2
+        for i in range(100):
+            cipher.decrypt(bytes([i]) * 60)
+        assert cipher._keys.cache_info().currsize < 10
+
+
+def test_key_derivation():
+    """What peers of this version have to agree on: it can't change without a new version."""
+    with mock.patch("os.urandom", lambda n: bytes(range(n))):
+        sealed = Cipher(b"password").encrypt(b"attack at dawn")
+    assert sealed.hex() == (
+        "000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f90bb6614ba23bda1"
+        "6ee1e30fd53632c921129b7ff3a01dafbf0711e19131")
+
+
+def test_python_without_scrypt_is_explained():
+    for error in (AttributeError("no scrypt"), ValueError("disabled for FIPS")):
+        with mock.patch("hashlib.scrypt", side_effect=error):
+            assert "can't use a password" in str(raises(RuntimeError, Cipher, b"password"))
+
+
 if __name__ == "__main__":
-    from _util import main
     main(globals())
