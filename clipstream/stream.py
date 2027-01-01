@@ -83,7 +83,8 @@ class Connection:
                   eighth of ``idle_timeout``, and should be of the peer's too
     rtx_base      retransmit timeout until a round trip has been measured
     rtx_cap       upper bound for the backed-off retransmit timeout
-    max_outstanding  send buffer size, in MTUs (at least two full frames)
+    max_outstanding  send buffer size, in MTUs (at least two full frames). More is no faster:
+                  now and then all of it is copied, and everything waits for that
     recv_buffer   unread bytes after which the peer is told to pause
     idle_timeout  give up when the peer is silent this long (None = never).
                   An idle connection is probed several times within it. With None,
@@ -117,7 +118,7 @@ class Connection:
         poll: float = 0.01,
         rtx_base: float = 0.5,
         rtx_cap: float = 8.0,
-        max_outstanding: int = 4,
+        max_outstanding: int = 2,
         recv_buffer: int = 8 * 1024 * 1024,
         idle_timeout: Optional[float] = 60.0,
         io_timeout: float = 15.0,

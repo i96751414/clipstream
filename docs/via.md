@@ -117,7 +117,7 @@ On one Linux machine, for incompressible data and without a password:
 
 | | `--mtu 256` | `--mtu 4096` |
 |---|---:|---:|
-| a file | ~38 MiB/s | ~280 MiB/s |
+| a file | ~38 MiB/s | ~300 MiB/s |
 | commands that take no longer than starting them | ~5 MiB/s | ~50 MiB/s |
 | ... that take 50 ms more | ~1.2 MiB/s | ~17 MiB/s |
 | ... that take 500 ms more | ~0.14 MiB/s | ~2.3 MiB/s |

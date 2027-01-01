@@ -760,6 +760,16 @@ def test_parameter_validation():
         Connection(Slot(SharedSlot()), True, **fine)
 
 
+def test_room_for_what_is_to_be_sent():
+    """Two frames: one on its way, and the next. More takes longer to copy."""
+    def room(**given):
+        return Connection(Slot(SharedSlot()), True, **given)._queue.capacity / (1 << 20)
+
+    assert 8 <= room() < 9 and 8 <= room(mtu=4 << 20) < 9     # the first may grow to that
+    assert room(mtu=16 << 20) == 32
+    assert room(mtu=4 << 20, max_outstanding=5) == 20
+
+
 def test_compression_is_an_option():
     for compress in (True, False):
         s = SharedSlot()
