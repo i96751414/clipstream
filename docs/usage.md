@@ -19,6 +19,7 @@ That adds a `clipstream` command. Without installing, run `python -m clipstream`
 repository; the two are the same.
 
 Both ends must run the same protocol version, so use the same version of clipstream on both.
+`clipstream --version` shows it.
 
 ### Getting it onto a machine without a network
 

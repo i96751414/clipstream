@@ -35,7 +35,7 @@ ALLOWED = {
     "forward": {"mux", "socks", "stream"},
     "console": set(),
     "bootstrap": set(),
-    "cli": {"bootstrap", "clipboard", "console", "forward", "pipe", "stream",
+    "cli": {"__init__", "bootstrap", "clipboard", "console", "forward", "pipe", "stream",
             "transfer", "transport", "via"},
     "__init__": {"clipboard", "mux", "stream", "transport", "via"},
     "__main__": {"cli"},
@@ -53,7 +53,8 @@ def _imports(path):
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.level:
             ours |= ({node.module.split(".")[0]} if node.module
-                     else {a.name for a in node.names})
+                     else {a.name if os.path.exists(os.path.join(PACKAGE, f"{a.name}.py"))
+                           else "__init__" for a in node.names})
             continue
         if isinstance(node, ast.ImportFrom):
             names = [node.module]
