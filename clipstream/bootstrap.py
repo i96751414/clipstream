@@ -24,6 +24,7 @@ from importlib import resources
 # so that a script which has been cut short never runs.
 _TEMPLATE = '''\
 # clipstream (https://github.com/i96751414/clipstream) as a single script.
+# Copyright (c) 2026 i96751414. MIT License, see LICENSE there.
 # Save it under any name and run it with Python: python NAME.py --help
 import os, sys
 

@@ -6,6 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "clipstream"
 description = "Reliable full-duplex byte stream and file transfer over a shared clipboard"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11.4"  # first release with tarfile's 'data' filter
 dependencies = []             # stdlib only, on purpose: see CLAUDE.md
 dynamic = ["version"]
