@@ -65,7 +65,8 @@ test objects to.
 Lines where only comments or annotations changed don't count. Text in quotes, constants outside
 functions, and functions with a decorator such as `@property` are left out. It takes about a minute for
 a small change, and a bit over two for 165 errors in the engine and `cli`, on 16 processors. Changes
-to much of `cli` take longer, up to seven: its tests wait for real processes.
+to much of `cli` take longer, up to seven: its tests wait for real processes. A large change to the engine, with 850
+errors, takes 16. CI shares them between four machines, with `--part`, and then decides on all of them together.
 
 [`tests/generated.py`](../tests/generated.py) says what has to hold whatever arrives: nothing received
 is ever wrong, no archive writes outside the destination, only what is allowed is connected to. Hypothesis

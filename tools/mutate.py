@@ -243,14 +243,25 @@ class Tests:
         return "passed"
 
 
-def check(changed: dict[str, set[int]], workers: int) -> int:
-    """Test the mutants of the ``changed`` lines, in the current directory: a copy."""
+def verdict(caught: int, of: int) -> int:
+    """-> exit code"""
+    share = caught / of if of else 1
+    print(f"{caught} of {of} mutants caught: {share:.0%}, at least {MIN_CAUGHT:.0%} needed.")
+    return int(share < MIN_CAUGHT)
+
+
+def check(changed: dict[str, set[int]], workers: int, part: int = 1, parts: int = 1,
+          ) -> tuple[int, int]:
+    """Test the mutants of the ``changed`` lines, in the current directory: a copy. Or only
+    one part of them, the others being tested elsewhere. -> (how many were caught, of how many)
+    """
     with open("pyproject.toml", "a", encoding="utf-8") as fh:
         fh.write(CONFIG)
     mutants = [m for module, lines in changed.items() for m in make_mutants(module, lines)]
+    mutants = mutants[part - 1::parts]  # of each module some, as they don't take equally long
     if not mutants:
         print("Nothing in the changed code that can be mutated.")
-        return 0
+        return 0, 0
     print(f"{len(mutants)} mutants in {', '.join(sorted({m.module for m in mutants}))}",
           flush=True)
 
@@ -259,8 +270,7 @@ def check(changed: dict[str, set[int]], workers: int) -> int:
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         try:
             if not all(list(pool.map(tests.try_without_mutant, names))):
-                print("The tests have to pass without a mutant first.")
-                return 2
+                sys.exit("The tests have to pass without a mutant first.")
             results = list(pool.map(tests.try_mutant, mutants))
         except BaseException:
             tests.stopped.set()
@@ -271,11 +281,22 @@ def check(changed: dict[str, set[int]], workers: int) -> int:
         if result == "passed":
             print(f"\nclipstream/{mutant.module}.py:{mutant.line}: the tests don't notice",
                   *mutant.change, sep="\n  ")
-    caught = 1 - results.count("passed") / len(results)
-    print(f"\n{len(results) - results.count('passed')} of {len(results)} mutants caught: "
-          f"{caught:.0%}, at least {MIN_CAUGHT:.0%} needed. "
-          f"{results.count('too slow')} of them only took too long.")
-    return int(caught < MIN_CAUGHT)
+    print(f"\n{results.count('too slow')} were only caught by taking too long.")
+    return len(results) - results.count("passed"), len(results)
+
+
+def _fraction(text: str) -> tuple[int, int]:
+    m = re.fullmatch(r"(\d+)/(\d+)", text)
+    if not m or int(m[1]) > int(m[2]):
+        raise argparse.ArgumentTypeError(f"{text!r} is not like 1/4")
+    return int(m[1]), int(m[2])
+
+
+def _part(text: str) -> tuple[int, int]:
+    part, parts = _fraction(text)
+    if not part:
+        raise argparse.ArgumentTypeError("the first part is 1")
+    return part, parts
 
 
 def main() -> int:
@@ -285,16 +306,30 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 4,
                     help="mutants to test at the same time. With more, tests may only fail "
                          "because the machine is slow (default: %(default)s)")
+    ap.add_argument("--part", type=_part, metavar="N/OF",
+                    help="only test this part of the mutants, such as 1/4. Then the last line "
+                         "says how many were caught, for --total, and that decides")
+    ap.add_argument("--total", type=_fraction, nargs="+", metavar="CAUGHT/OF",
+                    help="test nothing, but say if that is enough, from the result of each part")
     args = ap.parse_args()
+    if args.total:
+        return verdict(sum(caught for caught, _ in args.total), sum(of for _, of in args.total))
+    caught, of = test_changes(args)
+    if args.part:
+        print(f"{caught}/{of}")
+        return 0
+    return verdict(caught, of)
 
+
+def test_changes(args: argparse.Namespace) -> tuple[int, int]:
+    """-> (how many mutants were caught, of how many)"""
     changed = {m: lines for m, lines in sorted(changed_lines(args.against).items())
                if lines and m not in SKIPPED}
     if unknown := set(changed) - set(TESTS):
-        print(f"Add the tests of {', '.join(sorted(unknown))} to TESTS in {__file__}")
-        return 2
+        sys.exit(f"Add the tests of {', '.join(sorted(unknown))} to TESTS in {__file__}")
     if not changed:
         print("No changed code to mutate.")
-        return 0
+        return 0, 0
     with tempfile.TemporaryDirectory(prefix="clipstream_mutate_",
                                      ignore_cleanup_errors=True) as tmp:
         work = os.path.join(tmp, "project")
@@ -305,7 +340,7 @@ def main() -> int:
                 shutil.copy(os.path.join(ROOT, path), os.path.join(work, path))
         os.chdir(work)
         try:
-            return check(changed, args.workers)
+            return check(changed, args.workers, *args.part or (1, 1))
         finally:
             os.chdir(ROOT)
 
