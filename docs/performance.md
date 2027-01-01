@@ -89,9 +89,11 @@ larger one after 10 s of full frames, and if the link refuses that, it stalls fo
 |---|---:|---:|
 | by default | 256 KiB | 4096 KiB |
 | `--mtu N` | N | N: it never grows |
+| `--max-mtu N` | 256 KiB, or N if that is less | N |
+| `--mtu N --max-mtu M` | N | M |
 
-- So `--mtu 1024` is faster from the start, if the link takes it, and `--mtu 256` keeps to the default without trying
-  more.
+- So `--mtu 1024` is faster from the start, if the link takes it, and `--max-mtu 256` keeps to the default without
+  trying more.
 - It always sends less if frames don't arrive, down to 64 KiB, or to N if that is less.
 - Each side only chooses for what it sends.
 

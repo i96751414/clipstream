@@ -753,9 +753,10 @@ def test_close_before_connect():
 
 
 def test_parameter_validation():
-    for bad in (dict(mtu=0), dict(mtu=-5), dict(mtu=1 << 40), dict(poll=0)):
+    for bad in (dict(mtu=0), dict(mtu=-5), dict(mtu=1 << 40), dict(poll=0), dict(max_mtu=0),
+                dict(max_mtu=-5), dict(max_mtu=1 << 40), dict(mtu=2000, max_mtu=1999)):
         raises(ValueError, Connection, Slot(SharedSlot()), True, **bad)
-    for fine in (dict(mtu=MIN_MTU), dict(mtu=MAX_MTU)):
+    for fine in (dict(mtu=MIN_MTU), dict(mtu=MAX_MTU), dict(max_mtu=MAX_MTU)):
         Connection(Slot(SharedSlot()), True, **fine)
 
 
@@ -879,6 +880,11 @@ def test_sizes_to_start_with_and_to_grow_to():
     assert sizes() == (256, 4096)
     assert sizes(mtu=512 * KIB) == (512, 512)
     assert sizes(mtu=256 * KIB) == (256, 256)
+    assert sizes(max_mtu=256 * KIB) == (256, 256)
+    assert sizes(max_mtu=100 * KIB) == (100, 100)
+    assert sizes(max_mtu=1024 * KIB) == (256, 1024)
+    assert sizes(mtu=512 * KIB, max_mtu=2048 * KIB) == (512, 2048)
+    assert sizes(mtu=1 * KIB, max_mtu=4096 * KIB) == (1, 1024)    # or too many segments
 
 
 # -- segment packing -----------------------------------------------------------------------

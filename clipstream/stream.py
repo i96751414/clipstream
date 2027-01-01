@@ -42,7 +42,9 @@ from .frame import F_RST
 from .link import FrameLink
 from .pacing import MAX_MAX_POLL, adaptive_poll
 from .protocol import MAX_SERVICE, Due, Protocol, State
-from .segment import MAX_MTU, MIN_MTU, PER_FRAME, SEGMENT, SegmentPacker, Source, unpack
+from .segment import (
+    MAX_FULL, MAX_MTU, MIN_MTU, PER_FRAME, SEGMENT, SegmentPacker, Source, unpack,
+)
 from .sizing import LARGEST, START, FrameSize
 from .timer import RetransmitTimer
 from .transport import Transport
@@ -70,8 +72,9 @@ class ConnectionTimeout(ConnectionError, TimeoutError):
 class Connection:
     """
     mtu           max payload bytes per frame (after compression), at first. Smaller frames are
-                  used if the link doesn't take those, down to 64 KiB (None = 256 KiB,
-                  and a long transfer tries up to 4 MiB, and keeps to that if it is faster)
+                  used if the link doesn't take those, down to 64 KiB (None = 256 KiB)
+    max_mtu       a long transfer also tries larger frames, up to this, and keeps to them if
+                  they are faster (None = 4 MiB, or ``mtu`` if that is given: then none larger)
     poll          seconds between clipboard checks
     max_poll      after 2 s in which nothing was sent or received, check less and less often,
                   up to this many seconds apart, for instance to start fewer clipboard helpers
@@ -124,10 +127,14 @@ class Connection:
         expects: str = "",
         keep_copy: Optional[float] = 0,
         max_poll: Optional[float] = None,
+        max_mtu: Optional[int] = None,
     ) -> None:
-        start, largest = (START, LARGEST) if mtu is None else (mtu, mtu)
-        if not MIN_MTU <= start <= MAX_MTU:
+        largest = max_mtu or mtu or LARGEST
+        start = mtu or min(START, largest)
+        if not MIN_MTU <= start <= MAX_MTU or mtu == 0:
             raise ValueError(f"mtu must be between {MIN_MTU} and {MAX_MTU} bytes")
+        if not start <= largest <= MAX_MTU or max_mtu == 0:
+            raise ValueError(f"max_mtu must be between mtu and {MAX_MTU} bytes")
         if poll <= 0:
             raise ValueError("poll must be positive")
         if max_poll is not None and not 0 < max_poll <= MAX_MAX_POLL:
@@ -149,6 +156,7 @@ class Connection:
             self._max_poll = min(self._max_poll, idle_timeout / IDLE_POLLS)  # answer, may be late
         self._pausing = False        # for longer than ``poll``
         segment = start // math.ceil(start / SEGMENT)  # so that they fill a frame
+        largest = min(largest, MAX_FULL * segment)
         self._packer = SegmentPacker(segment, compress)
         raw_max = self._packer.raw_max
         self._lock = threading.RLock()

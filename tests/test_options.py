@@ -74,13 +74,28 @@ def test_version():
 
 def test_defaults_are_those_in_the_docs():
     made = connection("recv")
-    assert (made["mtu"], made["idle_timeout"], made["rewrite_pause"], made["compress"]) == \
-        (None, 60, 0.1, True)
+    assert (made["mtu"], made["max_mtu"], made["idle_timeout"], made["rewrite_pause"],
+            made["compress"]) == (None, None, 60, 0.1, True)
 
 
 def test_options_reach_the_connection():
     made = connection("recv", "--mtu", "100", "--idle-timeout", "7", "--no-compress")
     assert (made["mtu"], made["idle_timeout"], made["compress"]) == (100 * 1024, 7, False)
+
+
+def test_size_of_a_frame():
+    """Where it starts, how large it may get, or both"""
+    def sizes(*args):
+        made = connection("recv", *args)
+        return made["mtu"], made["max_mtu"]
+
+    assert sizes("--max-mtu", "128") == (None, 128 * 1024)
+    assert sizes("--mtu", "512", "--max-mtu", "2048") == (512 * 1024, 2048 * 1024)
+    assert cli._misfits(parse("recv", "--mtu", "512", "--max-mtu", "511")) == \
+        "--max-mtu can't be less than --mtu"
+    for fine in (("--mtu", "512", "--max-mtu", "512"), ("--max-mtu", "1"), ("--mtu", "512")):
+        assert not cli._misfits(parse("recv", *fine))
+    assert "must be 1..65536\n" in refuses("recv", "--max-mtu", "65537")
 
 
 def test_limits_of_numbers():

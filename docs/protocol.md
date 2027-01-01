@@ -170,7 +170,8 @@ many go in a frame is up to its sender. Each direction starts with 256 KiB and a
   had replaced it. After a quiet time it has up to 2 s more, as the other side may [look less
   often](#looking-less-often).
 - A large frame may take longer than those before, so it also gets more time before it is repeated.
-- With `--mtu`, that is the size to start with and the largest. It can still get smaller, if it is over 64 KiB.
+- `--mtu` sets the size to start with, and `--max-mtu` how far it may grow. With `--mtu` alone, it doesn't grow. It
+  can still get smaller, if it is over 64 KiB.
 
 ## When things go wrong
 
