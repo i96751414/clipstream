@@ -22,7 +22,7 @@ Every frame is then encrypted and authenticated, using only Python's standard li
 
 | step | construction |
 |---|---|
-| key derivation | PBKDF2-HMAC-SHA256, 200,000 rounds, with a fixed salt |
+| key derivation | scrypt with N = 32768, r = 8 and p = 3, so 32 MiB of memory, and a random 16-byte salt for each side of each connection |
 | encryption | XOR with a SHAKE-256 keystream, over the key and a random 16-byte nonce per frame |
 | authentication | HMAC-SHA256 over nonce and ciphertext, cut to 16 bytes, checked before anything else |
 
@@ -32,7 +32,11 @@ Every frame is then encrypted and authenticated, using only Python's standard li
 > sending it, or replace `Cipher` in [`secure.py`](../clipstream/secure.py) by AES-256-GCM of the
 > `cryptography` package.
 
-As the salt is fixed, equal passwords give equal keys. Use a long random one.
+- Who has recorded a frame can try passwords on it, as fast as they can compute scrypt. So use a long random one.
+- The salt goes with each frame. Making a key takes some 0.15 s, so connecting takes about 0.3 s longer. Whoever can
+  write to the clipboard can make a side spend that again with each frame, but can disturb the connection in easier
+  ways too.
+- Python needs scrypt for it. Some builds lack that, as may systems in FIPS mode: then `--password` fails with an error.
 
 ## Without a clipboard
 

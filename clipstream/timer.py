@@ -21,6 +21,7 @@ class RetransmitTimer:
         self._sent_at: dict[int, float] = {}  # tx -> time written
         self.srtt: Optional[float] = None     # smoothed round trip
         self._rttvar = 0.0
+        self._from_handshake = True           # ... and nothing else has been measured
         self._backoff = 1.0
         self.wrote_at = 0.0      # when our last frame was written
         self._deadline = 0.0
@@ -68,8 +69,11 @@ class RetransmitTimer:
         if tx not in self._sent_at:
             return
         rtt = now - self._sent_at[tx]
-        if self.srtt is None:
+        if self.srtt is None or self._from_handshake and self.data_acked:
+            # Start over with the first data: with a password, the peer needed time for the
+            # key during the handshake.
             self.srtt, self._rttvar = rtt, rtt / 2
+            self._from_handshake = not self.data_acked
         else:
             self._rttvar += (abs(rtt - self.srtt) - self._rttvar) / 4
             self.srtt += (rtt - self.srtt) / 8

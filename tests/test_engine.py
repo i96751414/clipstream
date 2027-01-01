@@ -560,6 +560,19 @@ def test_unanswered_frame_is_repeated_with_backoff():
     assert a.frame_due(5.92, False) == Due.REPEAT
 
 
+def test_handshake_says_little_about_the_round_trip():
+    """With a password, it includes the time that the peer needs to make the key."""
+    timer = RetransmitTimer(0.5, 8.0, 0.01)
+    timer.frame_sent(1, 1.0)
+    timer.frame_answered(1, 2.0)
+    assert timer.srtt == 1.0
+    timer.data_acked = True
+    for tx, took, srtt in ((2, 0.25, 0.25), (3, 0.5, 0.25 + 0.25 / 8)):  # averaged from then on
+        timer.frame_sent(tx, 10.0 * tx)
+        timer.frame_answered(tx, 10.0 * tx + took)
+        assert timer.srtt == srtt
+
+
 def test_timer_remembers_only_the_last_frames():
     """A connection may last for weeks."""
     t = RetransmitTimer(1.0, 8.0, 0.01)
