@@ -17,7 +17,7 @@ class RetransmitTimer:
         self._base = base
         self._min = min(base, 0.1)
         self._cap = cap
-        self._poll = poll
+        self.poll = poll
         self._sent_at: dict[int, float] = {}  # tx -> time written
         self.srtt: Optional[float] = None     # smoothed round trip
         self._rttvar = 0.0
@@ -33,10 +33,16 @@ class RetransmitTimer:
             return self._base
         # Keep a margin even if round trips look steady: a needless rewrite of a
         # big frame costs far more than noticing a rare loss a little later.
-        rto = self.srtt + max(4 * self._rttvar, self.srtt / 2, 2 * self._poll)
+        rto = self.srtt + max(4 * self._rttvar, self.srtt / 2, 2 * self.poll)
         if not self.data_acked:
             rto = max(rto, self._base)
         return min(max(rto, self._min), max(self._cap, 2 * self.srtt))
+
+    @property
+    def trip(self) -> Optional[float]:
+        """The usual round trip. None until data has been answered: the handshake takes as long as
+        the peer needs to start, and that is all a side that only receives ever measures."""
+        return None if self._from_handshake else self.srtt
 
     def expired(self, now: float) -> bool:
         return now >= self._deadline
@@ -65,6 +71,11 @@ class RetransmitTimer:
             wait = min(wait, first * self._backoff)
         # Jitter, so two waiting peers don't keep colliding.
         self._deadline = now + wait * random.uniform(1.0, 1.3)
+
+    def read_hung(self) -> None:
+        """Here or at the peer, so the answers to what was written until now took longer than
+        they usually do."""
+        self._sent_at.clear()
 
     def frame_answered(self, tx: int, now: float) -> None:
         """The peer just answered our frame number ``tx``."""

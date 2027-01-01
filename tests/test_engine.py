@@ -1,5 +1,5 @@
 """The engine's parts on their own: no threads, no sleeping."""
-import random
+import itertools
 import struct
 import threading
 import time
@@ -13,7 +13,7 @@ from clipstream import segment
 from clipstream.buffers import ReceiveBuffer, SendBuffer, SendQueue
 from clipstream.encoding import FOR, KNOWN, unwrap, wrap
 from clipstream.frame import (
-    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame, OPT_SERVICE,
+    F_ACK, F_DATA, F_FIN, F_HOLD, F_HUNG, F_PING, F_RST, F_SYN, Frame, OPT_SERVICE,
     OPT_YIELD, ROLE_ACTIVE, pack_options, pack_segments,
 )
 from clipstream.link import FrameLink, MAX_FRAME
@@ -91,6 +91,11 @@ def _connected(timeout=1.0, a_opts=None, b_opts=None):
     _tell(a, b, 1.2)
     assert a.state == b.state == State.ESTABLISHED and a.session == b.session
     return a, b
+
+
+def _measured(p, trip):
+    """Data has been answered after ``trip`` s."""
+    p.timer.srtt, p.timer._from_handshake = trip, False
 
 
 def test_listener_stops_answering_a_request_nobody_stands_behind():
@@ -256,7 +261,7 @@ def test_last_fin_is_repeated_while_the_peer_lingers():
         _tell(a, b, 1.5)
         _tell(b, a, 1.6)
         b.add_segment(0, payload, False)              # 0: as if no data was ever measured
-        b.launch(1.6)
+        assert b.launch(1.65)
         _tell(b, a, 1.7)
         return a, b
 
@@ -475,26 +480,31 @@ def test_ack_of_the_last_segment_waits_for_our_own_end():
 class RdpEnd:
     """One end of a modelled RDP session, in virtual time. A text gets here as soon as it
     is written, plus ``delay``, but is only fetched when read, which takes 80 ms. If it is
-    replaced meanwhile, a read by an end that ``hangs`` is given up after 5 s."""
+    replaced meanwhile, a read by an end that ``hangs`` is given up after 5 s. So is one by
+    either end if their texts have crossed: each then has to ask the other for it."""
 
     def __init__(self, active, hangs=False, delay=0.04):
         self.p, self.hangs, self.delay = _protocol(active, 1.0), hangs, delay
         self.coming, self.text, self.fetching = [], None, None
-        self.now, self.busy, self.hung = 1.0, 0.0, 0
+        self.now, self.busy, self.hung, self.hanging = 1.0, 0.0, 0, False
+        self.theirs = False                      # the text here is the other end's
 
     def step(self, now, peer, lost=lambda: False):
         self.now = now
         while self.coming and self.coming[0][0] <= now:
-            self.text = self.coming.pop(0)[1]
+            self.text, self.theirs = self.coming.pop(0)[1], True
         if now < self.busy:
             return
         p = self.p
-        if self.fetching is None and self.text is not None:
+        if self.hanging:
+            self.hanging = False
+            p.read_hung(now)
+        elif self.fetching is None and self.text is not None and not p.gives_way(now):
             self.fetching, self.busy = self.text, now + 0.08
             return
         if self.fetching is not None:
-            if self.fetching is not self.text and self.hangs:
-                self.fetching, self.busy = None, now + 5.0
+            if (self.fetching is not self.text or self.theirs and peer.theirs) and self.hangs:
+                self.fetching, self.busy, self.hanging = None, now + 5.0, True
                 self.hung += 1
                 return
             f, self.text, self.fetching = self.text, None, None
@@ -507,6 +517,7 @@ class RdpEnd:
         if due != Due.NOTHING:
             f = p.build_frame(due, now)
             p.frame_written(f, True, now)
+            self.text, self.theirs = None, False
             if not lost():
                 peer.coming.append((now + self.delay, f))
 
@@ -535,31 +546,42 @@ def _requests(a, b, n, after, lost=lambda: False):
 
 
 def test_quick_second_frame_that_hangs_the_reader():
-    for after in (0.02, 0.035, 0.05, 0.07):
-        a, b = RdpEnd(True, hangs=True), RdpEnd(False)
-        took = _requests(a, b, 30, after)
-        assert a.hung == 1, (after, a.hung)
-        assert max(took[5:]) < 0.6, took
+    for before, after in itertools.product((2, 50), (0.02, 0.035, 0.05)):
+        a, b = RdpEnd(True), RdpEnd(False)
+        _requests(a, b, before, after)        # however often it went well
+        a.hangs = True
+        _requests(a, b, 30, after)            # By chance, it may take more than one to find a
+        hung = a.hung                         # pause that is enough,
+        assert hung, (before, after)
+        took = _requests(a, b, 30, after)     # but then none hangs
+        assert a.hung == hung and max(took) < 0.6, (before, after, took)
+        assert max(a.p._spacing.pause, b.p._spacing.pause) < 0.3  # not as long as that took
     a, b = RdpEnd(True, hangs=True), RdpEnd(False)
     _requests(a, b, 30, 0.0)
-    assert a.hung == 0                    # the ACK and the answer share a frame
-    a, b = RdpEnd(True), RdpEnd(False)
-    _requests(a, b, 5, 0.03)
-    a.hangs = True
-    _requests(a, b, 30, 0.03)
-    assert a.hung == 2                    # the first one may have been an accident
+    assert a.hung == 0                        # the ACK and the answer share a frame
 
 
-def test_healthy_links_rarely_make_us_wait():
-    for delay, loss, n in ((0.04, 0.05, 200), (0.2, 0.03, 200), (1.6, 0.0, 30)):
-        learned = 0
-        for seed in range(10):
-            random.seed(seed)
-            a, b = RdpEnd(True, delay=delay), RdpEnd(False, delay=delay)
-            _requests(a, b, n, 0.03, lost=lambda: random.random() < loss)
-            learned += a.p._spacing.pause > 0 or b.p._spacing.pause > 0
-        assert learned <= (loss > 0), (delay, learned)
-    random.seed()  # or chance would be the same for all tests after this, in every run
+def test_peer_that_starts_late_and_hangs_at_once_does_not_slow_us_down():
+    a, b = _connected()
+    a.timer.srtt = b.timer.srtt = None                # not even the handshake was measured
+    a.read_hung(5.0)
+    b.on_frame(Frame(flags=F_ACK | F_HUNG, session=b.session, tx=a._tx + 1, echo=b._tx), None, 5.0)
+    assert a._spacing.pause == b._spacing.pause == 0.01
+
+    a, b = _connected()
+    a.timer.srtt = b.timer.srtt = 6.0                 # the SYN waited for so long
+    for n in range(1, 4):                             # one that only receives has to learn, too
+        a.read_hung(10.0 * n)
+        a._owe_now = True
+        _tell(a, b, 10.0 * n + 1)
+        assert a._spacing.pause == b._spacing.pause == 0.01 * 2 ** n
+        b._owe_now = True
+        _tell(b, a, 10.0 * n + 2)
+        a._owe_now = True
+        _tell(a, b, 10.0 * n + 3)
+    a.timer.srtt = 0.09
+    a.read_hung(50.0)
+    assert a._spacing.pause == 0.09
 
 
 def test_what_waits_between_frames():
@@ -610,52 +632,146 @@ def test_what_waits_between_frames():
     assert _segment(b, now + 0.14, ahead=True) == bytes(1000)
 
 
-def test_what_counts_as_stuck():
-    def pause(second=b"!", clobbered=False, silent=5.0, crossing=False, again=False,
-              busy=False, srtt=0.1, before=0.0, prompt=0):
-        """... after a second frame, written soon after the first"""
+def test_both_ends_hang_as_their_frames_have_crossed():
+    # Each then waits for the other's text, and gives up at the same time.
+    for ms in range(0, 60, 5):
+        a, b = RdpEnd(True, hangs=True), RdpEnd(False, hangs=True)
+        _requests(a, b, 5, 0.1)
+        now = a.now + 1
+        _add(a.p, b"1", now)
+        _add(b.p, b"2", now + ms / 1000)
+        end = now + 14
+        got = set()
+        while len(got) < 2:
+            now += 0.002
+            assert now < end, (ms, got)          # not again and again
+            a.step(now, b)
+            b.step(now, a)
+            got |= {p for p in (a, b) if p.p.recv.take(None)}
+
+
+def test_passive_side_lets_the_other_go_first_after_a_hung_read():
+    def news(srtt=0.1):
         a, b = _connected()
+        for p in (a, b):
+            _measured(p, srtt)
+            _queue(p, b"x", 9.0)
+            p.read_hung(10.0)
+        return a, b
 
-        def write(now, clobbered=False, ok=True):
-            b._owe_now = True
-            assert b.frame_due(now, clobbered) == Due.NOW
-            b.frame_written(b.build_frame(Due.NOW, now), ok, now)
+    a, b = news()
+    assert a.frame_due(10.0, False) == Due.NOW
+    assert b.frame_due(10.29, True) == Due.NOTHING and b.frame_due(10.3, False) == Due.NOW
+    b.read_hung(15.3)                                 # nothing came, so only a write may help
+    assert b.frame_due(15.3, False) == Due.NOW
+    b.read_hung(20.3)
+    assert b.frame_due(20.59, False) == Due.NOTHING
 
-        def read(tx, now):
-            """b hears from a peer that has read its frame ``tx``"""
-            b.on_frame(Frame(flags=F_ACK, session=a.session, tx=90 + tx, echo=tx, ack=1),
-                       None, now)
+    a, b = news()
+    _tell(a, b, 10.1)
+    assert b.frame_due(10.1, False) == Due.NOW        # it has come
+    b.read_hung(15.0)
+    assert b.frame_due(15.29, False) == Due.NOTHING   # another one
 
-        _queue(a, b"?", 9.0)
-        _tell(a, b, 10.0)
-        b.timer.srtt = srtt
-        write(10.02)
-        if second:
-            _queue(b, second, 9.0)
-        b._spacing.pause, b._spacing.prompt = before, prompt
-        write(10.05 + before, clobbered, ok=not busy)
-        hasty = b._tx
-        if crossing:
-            read(hasty - 1, 10.06)
-        if again or busy:
-            write(13.0)
-        if again:
-            write(13.05)
-        read(b._tx, 10.05 + before + silent)
-        return b._spacing.pause
+    a, b = news(srtt=3.0)                             # the active one doesn't wait until it
+    a.frame_written(a.build_frame(Due.NOW, 10.0), True, 10.0)        # would repeat its frame,
+    assert a.frame_due(10.1, False) == Due.NOTHING
+    a.timer.back_off()
+    a.frame_written(a.build_frame(Due.NOW, 10.0), True, 10.0)
+    assert a.frame_due(15.0, False) == Due.NOTHING
+    a.read_hung(15.0)
+    assert a.frame_due(15.0, False) == Due.NOW and not a.gives_way(15.0)
+    a, _ = _connected()
+    a.read_hung(10.0)
+    assert a.frame_due(10.0, False) == Due.NOTHING    # unless it has none
+    a._owe_now = True
+    a.read_hung(10.0)
+    assert a.frame_due(10.0, False) == Due.NOW
 
-    assert pause() == 0.05
-    assert pause(before=0.05) == 0.1    # that wasn't enough
-    assert pause(before=0.05, srtt=0.09) == 0.09
-    assert pause(silent=2.0) == 0
-    assert pause(srtt=1.3) == 0         # nothing unusual then
-    assert pause(prompt=3) == 0         # it usually works
-    assert pause(prompt=2) == 0.05
-    assert pause(second=b"") == 0       # the peer had nothing to answer
-    assert pause(clobbered=True) == 0   # the first one wasn't there any more
-    assert pause(busy=True) == 0        # it wasn't written until much later
-    assert pause(crossing=True) == 0.05  # what came was written before it got stuck
-    assert pause(again=True) == 0.05    # it counts from the first such frame
+    _, b = news(srtt=0.8)
+    assert b.frame_due(10.79, False) == Due.NOTHING and b.frame_due(10.8, False) == Due.NOW
+
+
+def test_both_leave_more_time_between_frames_after_a_hung_read():
+    def pauses():
+        return [round(p._spacing.pause, 3) for p in (a, b)]
+
+    a, b = _connected()
+    _measured(a, 0.1); _measured(b, 0.2)
+    assert pauses() == [0.01, 0.01]                   # as often as they look
+    a.read_hung(2.0)
+    a.read_hung(2.0)                                  # the same text again
+    assert pauses() == [0.06, 0.01]
+    for now in (3.0, 4.0):                            # until one has arrived
+        a._owe_now = True
+        assert a.build_frame(Due.NOW, now).flags & F_HUNG
+    b._echo = a._tx - 2
+    b._owe_now = True
+    _tell(b, a, 4.5)                                  # this is from before
+    for now in (5.0, 6.0):
+        a._owe_now = True
+        assert _tell(a, b, now).flags & F_HUNG
+        assert pauses() == [0.06, 0.11]
+    b._owe_now = True
+    assert not _tell(b, a, 7.0).flags & F_HUNG
+    a._owe_now = True
+    assert not _tell(a, b, 8.0).flags & F_HUNG
+    assert pauses() == [0.06, 0.11]
+
+    for now in (10.0, 20.0):                          # it wasn't enough, but there is a limit
+        a.timer.srtt, b.timer.srtt = 0.1, 0.2
+        a.read_hung(now)
+        a._owe_now = True
+        assert _tell(a, b, now + 2).flags & F_HUNG
+        b._owe_now = True
+        _tell(b, a, now + 3)
+        a._owe_now = True
+        _tell(a, b, now + 4)
+    assert pauses() == [0.1, 0.2]
+
+    a.read_hung(25.0)                                 # the first one is enough
+    for now in (26.0, 26.1):
+        a._owe_now = True
+        a.build_frame(Due.NOW, now)
+    f = Frame(flags=F_ACK, session=a.session, tx=99, echo=a._tx - 1)
+    a.on_frame(f, None, 26.2)
+    assert not a._spacing.telling
+
+    a.timer.srtt = 0.05
+    a.read_hung(30.0)
+    assert pauses() == [0.1, 0.2]                     # never less
+
+
+def test_time_that_a_read_hung_is_no_round_trip():
+    """Or both would leave far too much time between their frames, and repeat them late."""
+    def usual():
+        return [round(p.timer.srtt, 3) for p in (a, b)]
+
+    a, b = _connected()
+    now = 2.0
+    for _ in range(30):
+        _queue(a, b"?", now - 1)
+        _tell(a, b, now)
+        _queue(b, b"!", now - 1)
+        _tell(b, a, now + 0.1)
+        now += 0.2
+    _tell(a, b, now)
+    now += 1
+    before = usual()
+    _queue(a, b"?", now - 1)
+    _tell(a, b, now)
+    _queue(b, b"!", now - 1)
+    f = b.build_frame(Due.NOW, now + 0.1)
+    b.frame_written(f, True, now + 0.1)
+    a.read_hung(now + 5)
+    _hear(a, f, now + 5.1)
+    assert _tell(a, b, now + 5.2).flags & F_HUNG
+    assert usual() == before
+    _queue(b, b"y", now + 5)                          # the next ones count again
+    _tell(b, a, now + 6)
+    a._owe_now = True
+    _tell(a, b, now + 6.5)
+    assert b.timer.srtt > before[1]
 
 
 def test_unanswered_frame_is_repeated_with_backoff():
@@ -1016,6 +1132,22 @@ def test_only_frames_written_once_tell_how_long_they_take():
             now += 0.1
             _cut(a, now)
         assert a.send.size.now == size, written
+
+
+def test_time_that_a_read_hung_says_nothing_about_the_size():
+    for hung in (None, "a", "b"):
+        a, b = _many(FrameSize(100, 100, 100))
+        told = []
+        a.send.size.arrived = lambda payload, took: told.append(took)
+        a.read_hung(1.9)                              # not if that was before the frame
+        _hear(b, _lose(a, 2.0), 2.0)
+        if hung == "a":
+            a.read_hung(7.0)
+        elif hung == "b":
+            b.read_hung(7.0)
+        b._owe_now = True
+        _tell(b, a, 7.5)
+        assert told == [None if hung else 5.5], hung
 
 
 def test_ack_of_data_is_a_round_trip():

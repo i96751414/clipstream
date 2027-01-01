@@ -13,15 +13,10 @@ REPLY_SHARE = 1 / 4          # but only for this part of a round trip, as that i
 MORE = 0.002                 # and only this long after a part of the answer, for the next one
 FREE_REWRITES = 8            # of replaced frames at once, if the peer stays silent
 FIRST_PAUSE = 0.01           # before the next one. Then it doubles each time
-STUCK = 3.0                  # losses alone rarely delay a frame this long, if a round trip
-                             # is much shorter. A hung read of the clipboard does: it is
-                             # only given up after 5 s
-PROMPT = 3                   # so many such frames in a row that arrived in time mean that
-                             # the next one that doesn't was just lost
+SPACE = 0.03                 # between our frames, at most, as long as no read has hung
 CALM = 2.0                   # look as often as ever until it has been quiet this long
 CALM_SHARE = 20              # then pause for this part of the time it has been quiet,
-MAX_MAX_POLL = 2.0           # and no longer than this. Beyond, the peer could take us for a
-                             # clipboard that hangs, see `STUCK`
+MAX_MAX_POLL = 2.0           # and no longer than this
 
 
 class AckDelay:
@@ -125,34 +120,43 @@ class RewriteLimit:
 class FrameSpacing:
     """How far apart to keep our frames. On some links, reading one hangs for seconds if
     another replaces it meanwhile: with RDP, the text is only fetched when a program asks for
-    it. ``pause`` is 0 until that seems to have happened."""
+    it. Only the one that reads can tell, so it says so in its frames until the other has got
+    one, and then both leave more time.
 
-    def __init__(self) -> None:
-        self.pause = 0.0
-        self.prompt = 0              # hasty frames in a row that didn't get stuck
-        self._hasty_tx = 0           # one with data that replaced another too soon,
-        self._hasty_at = 0.0         # and when; not read yet
+    At first they leave as long as they wait between two looks, ``poll``: a peer that waits as
+    long may only now be reading the last frame."""
 
-    def hasty_frame(self, tx: int, now: float) -> None:
-        """Frame number ``tx``, with data, replaces one that the peer may be reading."""
-        if not self._hasty_tx:
-            self._hasty_tx, self._hasty_at = tx, now
+    def __init__(self, poll: float) -> None:
+        self.pause = min(poll, SPACE)
+        self.telling = False         # the peer doesn't know yet of a read that hung here
+        self._told = 0               # our first frame that says so, if there is one
+        self._heard = False          # the peer's last frame said so
 
-    def not_written(self, tx: int) -> None:
-        if self._hasty_tx == tx:
-            self._hasty_tx = 0
+    def read_hung(self, trip: Optional[float], most: float) -> None:
+        """``trip``: the usual round trip, if it is known. ``most``: what it can't be over."""
+        if not self.telling:  # or it is the same again
+            self.telling = True
+            self._widen(trip, most)
 
-    def peer_heard(self, echo: int, srtt: float, now: float) -> None:
-        """The peer has read our frame number ``echo``."""
-        if not 0 < self._hasty_tx <= echo:
-            return
-        stuck = now - self._hasty_at > max(STUCK, 4 * srtt)
-        if stuck and self.prompt < PROMPT:
-            # Half a round trip is enough if both directions take as long. Don't let the
-            # pause follow srtt: that includes the peer's pauses, and its follow ours.
-            self.pause = min(self.pause + srtt / 2, srtt)
-        self.prompt = 0 if stuck else self.prompt + 1
-        self._hasty_tx = 0
+    def told(self, tx: int) -> None:
+        """Our frame number ``tx`` says so."""
+        if not self._told:
+            self._told = tx
+
+    def peer_heard(self, echo: int, hung: bool, trip: Optional[float], most: float) -> None:
+        """A frame came that answers our frame number ``echo``. ``hung`` if it says that
+        one of ours got stuck."""
+        if 0 < self._told <= echo:
+            self.telling, self._told = False, 0
+        if hung and not self._heard:
+            self._widen(trip, most)
+        self._heard = hung
+
+    def _widen(self, trip: Optional[float], most: float) -> None:
+        # Half a round trip is enough if both directions take as long. Don't let the pause
+        # follow the round trip: that includes the peer's pauses, and its follow ours.
+        step = self.pause if trip is None else trip / 2
+        self.pause = min(self.pause + step, max(self.pause, most))
 
 
 def adaptive_poll(poll: float, longest: float, quiet: float) -> float:
