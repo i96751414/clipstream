@@ -3,10 +3,12 @@
 The clipboard holds exactly one value and every write fully replaces it, so
 the medium is inherently half-duplex and single-slot: you can never have more
 than one frame "in flight" on the wire. The engine therefore runs a
-**per-direction stop-and-wait ARQ** (window 1) and emulates full duplex by
-*piggybacking*: every frame carries the sender's unacked segment (if any) and a
+**per-direction stop-and-wait ARQ** (a window of one frame) and emulates full duplex by
+*piggybacking*: every frame carries the sender's unacked segments (if any) and a
 cumulative ACK of the other direction. A newer frame is thus always a superset
-of the one it overwrites, which is what makes overwriting safe.
+of the one it overwrites, which is what makes overwriting safe. The exception is a
+frame that was too large for the link: it is repeated with fewer segments, and the
+others stay queued until those have been acknowledged.
 
 Loss (both peers write at once, a human overwrites the clipboard, a sync tool
 skips an update) is repaired by whichever peer is waiting for something: it
@@ -20,14 +22,16 @@ the lock held, so API calls and their timeouts never wait on a slow clipboard.
 
 `Connection` holds the public API, the thread and the lock. Its parts do the
 rest: `Protocol` (the state machine), `SendBuffer` and `ReceiveBuffer` (the two
-directions), `RetransmitTimer`, `SegmentPacker` (compression) and `FrameLink`
-(clipboard access).
+directions), `RetransmitTimer`, `SegmentPacker` (compression), `FrameSize` and
+`FrameLink` (clipboard access).
 
 Every frame read or written is logged to the ``clipstream`` logger, at level DEBUG.
 """
 
 from __future__ import annotations
 
+import logging
+import math
 import threading
 import time
 from types import TracebackType
@@ -36,17 +40,18 @@ from typing import Optional, Self
 from .buffers import ReceiveBuffer, SendBuffer, SendQueue
 from .frame import F_RST
 from .link import FrameLink
-from .pacing import adaptive_poll
+from .pacing import MAX_MAX_POLL, adaptive_poll
 from .protocol import MAX_SERVICE, Due, Protocol, State
-from .segment import MAX_MTU, MIN_MTU, SegmentPacker, Source, unpack
+from .segment import MAX_MTU, MIN_MTU, PER_FRAME, SEGMENT, SegmentPacker, Source, unpack
+from .sizing import LARGEST, START, FrameSize
 from .timer import RetransmitTimer
 from .transport import Transport
 from .util import wait_until
 
+log = logging.getLogger("clipstream")
+
 YIELD_PAUSE = 5              # while yielding, pause this many times as long as a read takes
 MAX_YIELD_PAUSE = 0.5
-MAX_MAX_POLL = 2.0           # beyond, the peer could take us for a clipboard that hangs, see
-                             # `pacing.STUCK`
 IDLE_POLLS = 8               # look at least this often within ``idle_timeout``
 RST_LINGER = 1.0             # keep defending our RST against overwrites
 REWRITE_PAUSE = 0.1          # default for ``rewrite_pause``
@@ -64,7 +69,9 @@ class ConnectionTimeout(ConnectionError, TimeoutError):
 
 class Connection:
     """
-    mtu           max payload bytes per frame (after compression)
+    mtu           max payload bytes per frame (after compression), at first. Smaller frames are
+                  used if the link doesn't take those, down to 64 KiB (None = 256 KiB,
+                  and a long transfer tries up to 4 MiB, and keeps to that if it is faster)
     poll          seconds between clipboard checks
     max_poll      after 2 s in which nothing was sent or received, check less and less often,
                   up to this many seconds apart, for instance to start fewer clipboard helpers
@@ -73,7 +80,7 @@ class Connection:
                   eighth of ``idle_timeout``, and should be of the peer's too
     rtx_base      retransmit timeout until a round trip has been measured
     rtx_cap       upper bound for the backed-off retransmit timeout
-    max_outstanding  send buffer size, in MTUs (at least two full segments)
+    max_outstanding  send buffer size, in MTUs (at least two full frames)
     recv_buffer   unread bytes after which the peer is told to pause
     idle_timeout  give up when the peer is silent this long (None = never).
                   An idle connection is probed several times within it. With None,
@@ -102,7 +109,7 @@ class Connection:
         transport: Transport,
         active: bool,
         password: Optional[bytes] = None,
-        mtu: int = 256 * 1024,
+        mtu: Optional[int] = None,
         compress: bool = True,
         poll: float = 0.01,
         rtx_base: float = 0.5,
@@ -118,7 +125,8 @@ class Connection:
         keep_copy: Optional[float] = 0,
         max_poll: Optional[float] = None,
     ) -> None:
-        if not MIN_MTU <= mtu <= MAX_MTU:
+        start, largest = (START, LARGEST) if mtu is None else (mtu, mtu)
+        if not MIN_MTU <= start <= MAX_MTU:
             raise ValueError(f"mtu must be between {MIN_MTU} and {MAX_MTU} bytes")
         if poll <= 0:
             raise ValueError("poll must be positive")
@@ -140,12 +148,16 @@ class Connection:
         if idle_timeout:             # or the peer's question whether we are there, and our
             self._max_poll = min(self._max_poll, idle_timeout / IDLE_POLLS)  # answer, may be late
         self._pausing = False        # for longer than ``poll``
-        self._packer = SegmentPacker(mtu, compress)
+        segment = start // math.ceil(start / SEGMENT)  # so that they fill a frame
+        self._packer = SegmentPacker(segment, compress)
         raw_max = self._packer.raw_max
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
-        self._queue = SendQueue(self._lock, max(max_outstanding * mtu, 2 * raw_max))
-        self._send = SendBuffer(mtu, raw_max, self._queue, max_delay=poll)
+        self._queue = SendQueue(self._lock, max(max_outstanding * start, 2 * largest,
+                                                2 * PER_FRAME * raw_max))
+        self._send = SendBuffer(segment, raw_max, self._queue, max_delay=poll,
+                                size=FrameSize(start, largest, segment))
+        self._frame_size = start     # in the log
         self._recv = ReceiveBuffer(recv_buffer)
         self._protocol = Protocol(active, self._send, self._recv,
                                   RetransmitTimer(rtx_base, rtx_cap, poll),
@@ -409,10 +421,10 @@ class Connection:
             return
         # Only this thread changes what wants_data() looks at.
         wanted = self._protocol.wants_data(f)
-        data = unpack(f.payload, f.flags) if wanted else None
+        data = unpack(f.payload, skip=self._recv.next_seq - f.seq) if wanted else None
         with self._cond:
             if wanted and data is None:
-                self._protocol.fail("peer sent an invalid compressed segment")
+                self._protocol.fail("peer sent an invalid segment")
             else:
                 self._protocol.on_frame(f, data, time.monotonic())
             self._cond.notify_all()
@@ -426,15 +438,19 @@ class Connection:
             self._stop.wait(wait)
 
     def _fill_window(self, ahead: bool) -> None:
-        """Put the next segment in flight if the window is open; with ``ahead``,
-        build the one after it so it's ready when the ACK arrives."""
+        """Put the next segments in flight if nothing is; with ``ahead``, build those
+        after them so they're ready when the ACK arrives."""
         with self._cond:
-            if not self._protocol.segment_due(ahead, time.monotonic()):
-                return
-        used, payload, flags = self._packer.pack(self._send.source)
+            due = self._protocol.segment_due(ahead, time.monotonic())
+        while due:
+            segment = self._packer.pack(self._send.source, self._send.size.now)
+            with self._cond:
+                self._protocol.add_segment(*segment)
+                # If there was nothing to take, don't ask for it again at once.
+                due = segment[0] > 0 and self._protocol.segment_due(ahead, time.monotonic())
+                self._cond.notify_all()
         with self._cond:
-            self._protocol.add_segment(used, payload, flags)
-            self._cond.notify_all()
+            self._protocol.launch(time.monotonic())
 
     def _transmit(self) -> None:
         rechecked = False
@@ -448,16 +464,25 @@ class Connection:
                 due = self._protocol.frame_due(now, self._link.take_clobbered())
                 if due == Due.NOTHING:
                     return
-                if due == Due.NOW or rechecked:
+                if due == Due.NOW or rechecked or self._link.hangs:
                     f = self._protocol.build_frame(due, now)
                     break
-            # About to retransmit: make sure the answer isn't already there.
+            # About to retransmit: make sure the answer isn't already there. Not if the
+            # clipboard has just hung, as that takes seconds, and only a write may help.
             self._receive(force=True)
             rechecked = True
 
+        self._log_frame_size()
         ok = self._link.write(f)
         with self._lock:
             self._protocol.frame_written(f, ok, time.monotonic())  # the write may be slow
+
+    def _log_frame_size(self) -> None:
+        size = self._send.size
+        if size.now != self._frame_size:
+            self._frame_size = size.now
+            log.debug("%s frame size is now %d KiB: %s", self._link.name, size.now // 1024,
+                      size.why)
 
     def _send_rst(self) -> None:
         """Tell the peer it's over, rewriting the RST if a frame the peer had

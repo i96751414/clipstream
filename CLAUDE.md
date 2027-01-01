@@ -48,6 +48,7 @@ cli ──> transfer, pipe ──> stream ──> frame, secure, encoding, trans
 | `protocol` | the state machine: what a frame means, what to write next. No I/O, threads or clock |
 | `buffers` | the two directions: queued, in flight, received |
 | `segment` | cutting and compressing the stream into segments, from a `Source` |
+| `sizing` | how much to put in a frame: what the link takes, and what is fast |
 | `timer` | when to retransmit |
 | `pacing` | when to hold back an ACK, a rewrite or a quick second frame, and when to look less often |
 | `link` | reading and writing frames through a `Transport`, and how much of what it holds that takes |
@@ -90,9 +91,12 @@ Use the `protocol-change` skill for any change to `frame.py` or the engine (`str
 and the modules only it uses).
 
 - The clipboard holds one value and each write replaces it, so there is at most one
-  segment in flight per direction. No sliding window.
-- A frame carries everything its sender still needs to say (unacked segment and
-  cumulative ACK), so overwriting an older frame loses nothing.
+  frame in flight per direction, with one or more segments. No sliding window.
+- A frame carries everything its sender still needs to say (unacked segments and
+  cumulative ACK), so overwriting an older frame loses nothing. Only if it seems too large
+  for the link is it repeated with fewer segments. The others stay queued until those are
+  acknowledged.
+- A segment never changes once it has been sent: the peer may have it.
 - Every write is distinct (`tx`), or sync tools drop it as unchanged.
 - End of stream is only reported if the peer's FIN arrived in order. Every failure raises.
 - Only the engine thread touches the transport. Clipboard access, compression and

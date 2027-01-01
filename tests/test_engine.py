@@ -3,32 +3,48 @@ import random
 import struct
 import threading
 import time
+import tracemalloc
 import zlib
 from unittest import mock
 
 from _util import FAST, Slot, main
 
+from clipstream import segment
 from clipstream.buffers import ReceiveBuffer, SendBuffer, SendQueue
 from clipstream.encoding import FOR, KNOWN, unwrap, wrap
 from clipstream.frame import (
-    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, F_ZLIB, Frame, OPT_SERVICE,
-    OPT_YIELD, ROLE_ACTIVE, pack_options,
+    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame, OPT_SERVICE,
+    OPT_YIELD, ROLE_ACTIVE, pack_options, pack_segments,
 )
 from clipstream.link import FrameLink, MAX_FRAME
 from clipstream.pacing import adaptive_poll
 from clipstream.protocol import Due, Protocol, State
 from clipstream.secure import Cipher
-from clipstream.segment import MAX_MTU, unpack
+from clipstream.segment import MAX_INFLATE, MAX_MTU, MAX_RAW, SEGMENT, unpack
+from clipstream.sizing import CHANGED, FrameSize
 from clipstream.stream import Connection
 from clipstream.timer import RetransmitTimer
 from clipstream.transport import Holds, InMemoryTransport, SharedSlot
 
 
-def _protocol(active, timeout, **kw):
+def _protocol(active, timeout, size=None, **kw):
+    """Unless given a ``size``, each frame has one segment."""
     source = SendQueue(threading.RLock(), 2000)
-    return Protocol(active, SendBuffer(100, 1000, source, max_delay=0.01),
+    return Protocol(active, SendBuffer(100, 1000, source, max_delay=0.01,
+                                       size=size or FrameSize(100, 100, 100)),
                     ReceiveBuffer(50), RetransmitTimer(timeout, 8.0, 0.01),
                     idle_timeout=60, linger=1.0, io_timeout=15, rewrite_pause=0.5, **kw)
+
+
+def _hear(p, f, now):
+    """``p`` reads ``f``, as `Connection` does it."""
+    data = unpack(f.payload, p.recv.next_seq - f.seq) if p.wants_data(f) else None
+    p.on_frame(f, data, now)
+
+
+def _data(f):
+    """-> what the segments in ``f`` hold"""
+    return b"".join(unpack(f.payload))
 
 
 def _tell(src, dst, now, due=Due.NOW):
@@ -36,8 +52,7 @@ def _tell(src, dst, now, due=Due.NOW):
     assert src.frame_due(now, False) == due
     f = src.build_frame(due, now)
     src.frame_written(f, True, now)
-    data = f.payload if dst.wants_data(f) else None
-    dst.on_frame(f, data, now)
+    _hear(dst, f, now)
     return f
 
 
@@ -49,11 +64,18 @@ def _add(p, data, now):
 
 def _segment(p, now, ahead=False):
     """Make the next segment if it is time to. -> its data, or None"""
-    if not p.segment_due(ahead, now):
-        return None
-    raw = p.send.source.take(1000)
-    p.add_segment(len(raw), raw, F_DATA if raw else 0)
+    raw = None
+    if p.segment_due(ahead, now):
+        raw = p.send.source.take(1000)
+        p.add_segment(len(raw), raw, False)
+    p.launch(now)
     return raw
+
+
+def _put(p, data, now=1.0):
+    """Send ``data`` as one segment, whatever its size."""
+    p.add_segment(len(data), data, False)
+    p.launch(now)
 
 
 def _queue(p, data, now=0.0):
@@ -233,7 +255,8 @@ def test_last_fin_is_repeated_while_the_peer_lingers():
         _segment(a, 1.5)
         _tell(a, b, 1.5)
         _tell(b, a, 1.6)
-        b.add_segment(0, payload, F_DATA if payload else 0)
+        b.add_segment(0, payload, False)              # 0: as if no data was ever measured
+        b.launch(1.6)
         _tell(b, a, 1.7)
         return a, b
 
@@ -259,7 +282,7 @@ def test_last_fin_is_repeated_while_the_peer_lingers():
 
     a, _ = _connected(timeout=3.0)                    # b may still send: no hurry
     a.send.closing = True
-    a.add_segment(0, bytes(100_000), F_DATA)
+    _put(a, bytes(100_000))
     f = a.build_frame(Due.NOW, 1.5)
     a.frame_written(f, True, 1.5)
     assert f.flags & F_FIN and a.frame_due(4.4, False) == Due.NOTHING
@@ -281,7 +304,7 @@ def test_third_leg_of_the_handshake_waits_for_the_first_data():
     _add(a, b"x", 1.105)
     assert not a.reply_wait(1.105)
     _segment(a, 1.105)
-    assert _tell(a, b, 1.105).payload == b"x"
+    assert _data(_tell(a, b, 1.105)) == b"x"
     assert b.state == State.ESTABLISHED and bytes(b.recv.unread) == b"x"
     assert b.reply_wait(1.105) > 0             # b's ACK may wait as usual
     _tell(b, a, 1.12)
@@ -310,12 +333,12 @@ def test_ack_waits_only_for_an_app_that_answers_at_once():
                 assert f.ack == a.send.next_seq
             if t is not None:
                 _add(b, b"!", now + t)
-        while b.send.current or b.send.has_unsent:   # get the rest across
+        while b.send.flight or b.send.has_unsent:   # get the rest across
             now += 0.1
             if _segment(b, now):
                 _tell(b, a, now)
             _tell(a, b, now + 0.01)
-        return wait > 0, f.payload
+        return wait > 0, _data(f) if f.flags & F_DATA else b""
 
     assert request(0.001, 0.005) == (True, b"!!")    # in one frame, small as it is
     assert request() == (True, b"")
@@ -385,7 +408,7 @@ class RdpEnd:
                 self.hung += 1
                 return
             f, self.text, self.fetching = self.text, None, None
-            p.on_frame(f, f.payload if p.wants_data(f) else None, now)
+            _hear(p, f, now)
             if p.reply_wait(now):
                 self.busy = now + p.reply_wait(now)
                 return
@@ -484,7 +507,7 @@ def test_what_waits_between_frames():
     _queue(a, b"?", now - 1)
     f = a.build_frame(Due.NOW, now + 0.05)
     f.echo -= 1                                     # it crossed ours
-    b.on_frame(f, f.payload, now + 0.05)
+    _hear(b, f, now + 0.05)
     assert b.frame_due(now + 0.06, False) == Due.NOTHING
     _add(b, b"3", now + 0.13)
     _segment(b, now + 0.13)
@@ -593,7 +616,7 @@ def test_replaced_frame_is_rewritten_but_not_all_the_time():
             if a.frame_due(i / 100, clobbered) == Due.NOW:
                 f = a.build_frame(Due.NOW, i / 100)
                 a.frame_written(f, True, i / 100)
-                b.on_frame(f, f.payload if b.wants_data(f) else None, i / 100)
+                _hear(b, f, i / 100)
                 out.append(round(i / 100, 2))
         return out
 
@@ -611,6 +634,50 @@ def test_replaced_frame_is_rewritten_but_not_all_the_time():
         assert writes(now + 6.01, now + 6.1, True) == []
         _tell(b, a, now + 6.1)                        # the answer came all the same
         assert writes(now + 6.1, now + 8, True) == []
+
+
+def test_frame_that_is_always_replaced_may_be_too_large():
+    """Then the peer doesn't see it either, but the timer starts over with each write."""
+    a, _ = _many(FrameSize(300, 300, 100))
+    now, last, seen = 2.0, "abc", []
+    while last == "abc" and now < 20:
+        if (due := a.frame_due(now, clobbered=now > 2)) != Due.NOTHING:
+            last = _letters(f := a.build_frame(due, now))
+            a.frame_written(f, True, now + 0.1)
+            seen.append(due)
+        now += 0.1
+    assert last == "a" and set(seen) == {Due.NOW}
+    assert 5 < now < 6                                # after 1 s, and then another 2
+
+
+def test_time_in_which_a_frame_could_not_be_written_does_not_count():
+    a, _ = _many(FrameSize(300, 300, 100))
+    f = a.build_frame(Due.NOW, 2.0)
+    a.frame_written(f, False, 2.0)
+    for now in (10.0, 20.0, 30.0):                    # still busy
+        a.frame_written(f := a.build_frame(Due.NOW, now), now == 30.0, now)
+        assert _letters(f) == "abc"
+    assert _letters(_lose(a, 30.9)) == "abc" and a.send.flight.unanswered == 0
+    assert _letters(_lose(a, 31.1)) == "abc" and a.send.flight.unanswered == 1
+    assert _letters(_lose(a, 33.0)) == "abc" and _letters(_lose(a, 33.2)) == "a"
+
+
+def test_peer_that_looks_less_often_is_no_reason_for_smaller_frames():
+    """After a quiet time it may notice our first frame late. That may be up to 2 s."""
+    for quiet, late in ((1.9, 0.0), (4.0, 0.2), (20.0, 1.0), (40.0, 2.0), (1000.0, 2.0)):
+        for asked_first in (False, True):             # the engine may do either
+            a, _ = _connected(a_opts=dict(size=FrameSize(300, 300, 100)))
+            a.send.source.capacity = 1000
+            assert a.quiet(2.0) < 1
+            now = a._busy_at + quiet
+            _add(a, bytes(300), now)
+            if asked_first:
+                a.quiet(now)
+            _cut(a, now)
+            _lose(a, now)
+            a.quiet(now)
+            for after, size in ((0.99, 300), (1.01, 300), (2.99, 300), (3.02, 100)):
+                assert len(_data(_lose(a, now + late + after))) == size, (quiet, after)
 
 
 def test_new_request_starts_rewriting_over():
@@ -641,11 +708,10 @@ def test_old_and_duplicate_frames():
     _queue(a, b"x")
     f = _tell(a, b, 2.0)
     _tell(b, a, 2.1)
-    b.on_frame(f, b"x", 2.2)                          # resurfaces: tx is old
+    _hear(b, f, 2.2)                                  # resurfaces: tx is old
     assert bytes(b.recv.unread) == b"x" and b.frame_due(2.2, False) == Due.NOTHING
     f.tx += 100                                       # repeated by the peer
-    assert not b.wants_data(f)
-    b.on_frame(f, None, 9.0)
+    _hear(b, f, 9.0)
     assert bytes(b.recv.unread) == b"x" and b.frame_due(9.0, False) == Due.NOW
 
 
@@ -657,8 +723,9 @@ def test_segment_after_a_missing_one_is_not_taken():
     def comes(seq, data, flags=F_ACK | F_DATA):
         nonlocal tx
         tx += 1
-        f = Frame(flags, session=session, seq=seq, payload=data, tx=tx)
-        b.on_frame(f, data if b.wants_data(f) else None, 2.0)
+        f = Frame(flags, session=session, seq=seq, tx=tx,
+                  payload=pack_segments([(False, data)]))
+        _hear(b, f, 2.0)
 
     comes(1, b"two")
     comes(1, b"two", F_ACK | F_DATA | F_FIN)
@@ -670,9 +737,9 @@ def test_segment_after_a_missing_one_is_not_taken():
 
 def test_compressed_segment_that_is_cut_off_is_invalid():
     packed = zlib.compress(b"data" * 100)
-    assert unpack(packed, F_ZLIB) == b"data" * 100
+    assert unpack(pack_segments([(True, packed)])) == [b"data" * 100]
     for n in range(len(packed)):
-        assert unpack(packed[:n], F_ZLIB) is None, n
+        assert unpack(pack_segments([(False, b"x"), (True, packed[:n])])) is None, n
 
 
 def test_full_receiver_pauses_the_sender():
@@ -681,13 +748,13 @@ def test_full_receiver_pauses_the_sender():
     _tell(a, b, 2.0)
     assert _tell(b, a, 2.1).flags & F_HOLD
     _queue(a, b"more")
-    assert a.send.current is None and a.frame_due(2.2, False) == Due.NOTHING
+    assert a.send.flight is None and a.frame_due(2.2, False) == Due.NOTHING
     b.recv.take(20)
     assert not b.data_read()                         # still more than half full
     b.recv.take(None)
     assert b.data_read()
     _tell(b, a, 2.3)
-    assert _segment(a, 2.4) is None and a.send.current is not None
+    assert _segment(a, 2.4) is None and a.send.flight is not None
 
 
 def test_sender_that_ignores_our_pause_gets_no_ack():
@@ -700,14 +767,14 @@ def test_sender_that_ignores_our_pause_gets_no_ack():
     for now in (2.2, 2.4):
         f = a.build_frame(Due.NOW, now)
         a.frame_written(f, True, now)
-        b.on_frame(f, f.payload, now)
+        _hear(b, f, now)
         answer = _tell(b, a, now + 0.1)               # not left without an answer
         assert answer.flags & F_HOLD and answer.ack == first.ack
         assert len(b.recv.unread) == 60
     b.recv.take(None)                                 # and nothing is lost
     assert b.data_read()
     f = a.build_frame(Due.NOW, 3.0)
-    b.on_frame(f, f.payload, 3.0)
+    _hear(b, f, 3.0)
     assert b.recv.take(None) == b"more"
 
 
@@ -728,11 +795,11 @@ def test_large_frame_that_never_arrives_is_explained():
     def lose(payload, seconds, acked=0, seen=False, reset=b"no response"):
         a, b = _connected()
         if acked:
-            a.add_segment(0, bytes(acked), F_DATA)
+            _put(a, bytes(acked))
             _tell(a, b, 1.5)
             b.recv.take(None)
             _tell(b, a, 1.6)
-        a.add_segment(0, bytes(payload), F_DATA)
+        _put(a, bytes(payload))
         f = a.build_frame(Due.NOW, 3.0)
         a.frame_written(f, True, 3.0)
         if reset is None:
@@ -750,6 +817,534 @@ def test_large_frame_that_never_arrives_is_explained():
     assert "mtu" not in lose(100_000, 2)                   # it may still be on its way
 
 
+def _many(size, closing=False):
+    """-> a connected pair of which the first has segments of 100 bytes: a to e"""
+    a, b = _connected(a_opts=dict(size=size))
+    a.send.source.capacity = b.recv._limit = 1 << 20
+    for c in b"abcde":
+        _add(a, bytes([c]) * 100, 2.0)
+    a.send.closing = closing
+    _cut(a, 2.0)
+    return a, b
+
+
+def _cut(p, now, ahead=False):
+    """Make all segments that are due, of 100 bytes."""
+    while p.segment_due(ahead, now):
+        raw = p.send.source.take(100)
+        p.add_segment(len(raw), raw, False)
+    p.launch(now)
+
+
+def _letters(f):
+    return _data(f)[::100].decode()
+
+
+def _lose(a, now):
+    """a writes a frame that gets lost, or the same again. -> it"""
+    f = a.build_frame(Due.REPEAT if a.send.flight.first_tx else Due.NOW, now)
+    a.frame_written(f, True, now)
+    return f
+
+
+def test_app_that_adds_a_little_all_the_time():
+    """Its frame does get sent, without waiting for it to be full."""
+    a, b = _connected(a_opts=dict(size=FrameSize(300, 300, 100)))
+    now, made = 2.0, 0
+    _add(a, b"x", now)
+    assert not a.segment_due(False, now)              # there may be more in a moment
+    now += 0.02
+    while a.segment_due(False, now):
+        a.add_segment(1, a.send.source.take(1), False)
+        _add(a, b"x", now)
+        made += 1
+        assert made < 100
+    a.launch(now)
+    f = _tell(a, b, now)
+    assert len(_data(f)) == made == 6                 # twice as many as if they were full
+
+
+def test_frame_carries_several_segments():
+    a, b = _many(FrameSize(300, 300, 100), closing=True)
+    f = _tell(a, b, 2.0)
+    assert (_letters(f), f.seq, f.flags & F_FIN) == ("abc", 0, 0)
+    _cut(a, 2.0, ahead=True)                          # all there is, with the end
+    assert _tell(b, a, 2.1).ack == 3 and a.send.bytes_acked == 300
+    _cut(a, 2.1)
+    f = _tell(a, b, 2.2)
+    assert (_letters(f), f.seq, bool(f.flags & F_FIN)) == ("de", 3, True)
+    assert b.recv.eof and len(b.recv.take(None)) == 500
+
+
+def test_frame_is_full_if_it_holds_much_data():
+    """... however well that compresses: the peer has to keep it."""
+    a, _ = _connected(a_opts=dict(size=FrameSize(600, 600, 100)))
+    a.send.source.capacity = 1 << 20
+    _add(a, bytes(20_000), 2.0)
+    while a.segment_due(False, 2.0):
+        a.send.source.take(1000)
+        a.add_segment(1000, b"z" * 10, True)
+    a.launch(2.0)
+    assert (a.send.flight.count, a.send.flight.payload) == (a.send.next_seq, 40) == (4, 40)
+
+
+def test_only_as_many_segments_are_made_as_fit_in_a_frame():
+    """What waits for longer may still grow, or be taken back."""
+    a, _ = _many(FrameSize(300, 300, 100))
+    assert (a.send.next_seq, a.send.source.waiting) == (3, 200)
+
+
+def test_lost_connection_is_only_blamed_on_a_large_frame_if_there_was_time():
+    for at, blamed in ((10.0, True), (60.5, False)):
+        a, _ = _connected(a_opts=dict(size=FrameSize(20_000, 20_000, 10_000)))
+        _put(a, bytes(9000), at)
+        _lose(a, at)
+        assert not a.check_alive(62.0)
+        assert ("8 KiB of data, more than any before, never arrived" in str(a.error)) == blamed
+
+
+def test_segments_left_over_fill_a_frame():
+    """After a smaller frame, there may be more ready than fits in the next."""
+    for raw, payload, fit in ((10, 99, 2), (10, 1, 4), (1500, 1, 3)):
+        a, _ = _connected(a_opts=dict(size=FrameSize(200, 200, 100)))
+        for _ in range(6):
+            a.add_segment(raw, b"z" * payload, True)
+        a.launch(2.0)
+        assert (a.send.flight.count, a.send.flight.payload) == (fit, fit * payload), payload
+
+
+def test_only_frames_written_once_tell_how_long_they_take():
+    for written, size in ((1, 200), (2, 100)):
+        a, b = _many(FrameSize(100, 200, 100))
+        a.send.size.try_after, now = 0, 2.0
+        for _ in range(2):
+            for _ in range(written):
+                f = _lose(a, now)
+                now += 0.1
+            _hear(b, f, now)
+            _tell(b, a, now)
+            now += 0.1
+            _cut(a, now)
+        assert a.send.size.now == size, written
+
+
+def test_ack_of_data_is_a_round_trip():
+    a, b = _connected()
+    _queue(a, b"x", now=2.0)
+    _tell(a, b, 3.0)
+    _tell(b, a, 3.25)
+    assert a.timer.srtt == 0.25
+
+
+def test_frame_is_repeated_with_fewer_segments():
+    """... once it seems too large. Then the peer may have got the large one or not."""
+    for arrived in (False, True):
+        a, b = _many(FrameSize(300, 300, 100))
+        large = _lose(a, 2.0)
+        assert _letters(large) == _letters(_lose(a, 4.0)) == "abc"   # lost once: no reason
+        if arrived:
+            _hear(b, large, 4.1)                      # but its ACK gets lost
+        small = _lose(a, 9.0)
+        assert (_letters(small), small.seq) == ("a", 0)
+        _hear(b, small, 9.1)
+        assert _tell(b, a, 9.2).ack == (3 if arrived else 1)
+        assert a.send.bytes_acked == (300 if arrived else 100)
+        _cut(a, 9.3)
+        # Nothing twice, and nothing left out
+        now, got = 9.3, _letters(large if arrived else small)
+        while a.send.flight:
+            got += _letters(_tell(a, b, now))
+            _tell(b, a, now + 0.1)
+            now += 0.2
+            _cut(a, now)
+        assert got == "abcde" and b.recv.take(None)[::100] == b"abcde"
+
+
+def test_late_ack_of_a_larger_frame():
+    """It may also come when the next, smaller one is already on its way."""
+    a, b = _many(FrameSize(300, 300, 100))
+    large = _lose(a, 2.0)
+    _lose(a, 4.0)
+    small = _lose(a, 9.0)
+    _hear(b, small, 9.1)
+    _tell(b, a, 9.2)
+    a.send.size.now = 100
+    a.launch(9.3)
+    assert _letters(_lose(a, 9.3)) == "b"
+    large.tx = a._tx                                  # as if it came only now
+    _hear(b, large, 9.4)
+    assert b.recv.next_seq == 3
+    _tell(b, a, 9.5)
+    assert a.send.bytes_acked == 300 and a.send.flight is None
+    _cut(a, 9.6)
+    assert _letters(_tell(a, b, 9.6))[0] == "d"
+
+
+def test_late_ack_before_the_next_frame():
+    a, _ = _many(FrameSize(300, 300, 100))
+    for now in (2.0, 4.0, 9.0):
+        _lose(a, now)
+    assert a.send.acknowledge(1, 9.1) and a.send.flight is None
+    assert a.send.acknowledge(3, 9.2) and a.send.bytes_acked == 300
+
+
+def test_segments_can_only_get_so_large_when_unpacked():
+    """Together, and before they take the memory."""
+    half = zlib.compress(bytes(MAX_INFLATE // 2))
+    assert [len(d) for d in unpack(pack_segments([(True, half)] * 2))] == [MAX_INFLATE // 2] * 2
+    assert unpack(pack_segments([(True, half)] * 2 + [(True, zlib.compress(b"x"))])) is None
+    with mock.patch.object(segment, "MAX_INFLATE", 1000):
+        packed = True, zlib.compress(bytes(400))
+        assert unpack(pack_segments([(False, bytes(600)), packed])) == [bytes(600), bytes(400)]
+        for raw in (601, 1001, 1002):                 # those that aren't compressed count too
+            assert unpack(pack_segments([(False, bytes(raw)), packed])) is None
+            assert unpack(pack_segments([packed, (False, bytes(raw))])) is None
+    bomb = pack_segments([(True, zlib.compress(bytes(3 * MAX_INFLATE)))])
+    tracemalloc.start()
+    try:
+        assert unpack(bomb) is None
+        assert tracemalloc.get_traced_memory()[1] < 2.5 * MAX_INFLATE
+    finally:
+        tracemalloc.stop()
+
+
+def test_largest_frame_can_be_unpacked():
+    send = SendBuffer(SEGMENT, MAX_RAW, SendQueue(threading.RLock(), 1), max_delay=0,
+                      size=FrameSize(MAX_MTU, MAX_MTU, SEGMENT))
+    for _ in range(100):
+        send.add_segment(MAX_RAW - 1, b"z", True)
+    send.launch(False)
+    assert MAX_MTU < sum(s.raw_len for s in send.in_flight()) <= MAX_INFLATE
+
+
+def test_ack_of_what_was_never_sent_is_ignored():
+    a, _ = _many(FrameSize(200, 200, 100))
+    _lose(a, 2.0)
+    for ack in (0, 3, 4, 1 << 31):
+        assert not a.send.acknowledge(ack, 2.1)
+    assert a.send.acknowledge(1, 2.1) and not a.send.acknowledge(1, 2.1)  # only a part: fine
+    _cut(a, 2.2)
+    assert _letters(_lose(a, 2.2)) == "bc"
+
+
+def test_end_of_the_stream_gets_no_large_company():
+    """If the peer has ended its own, it only waits for a moment: see `add_segment`."""
+    for theirs in (False, True):
+        a, _ = _connected(a_opts=dict(size=FrameSize(20_000, 20_000, 10_000)))
+        a.recv.eof = theirs
+        a.add_segment(9000, bytes(9000), False)
+        a.send.closing = True
+        a.add_segment(0, b"", False)
+        a.launch(2.0)
+        assert bool(_lose(a, 2.0).flags & F_FIN) == (not theirs)
+
+
+def test_full_side_takes_the_end_but_no_data():
+    for data, taken in (([b""], True), ([b"x", b""], False)):
+        _, b = _connected()
+        b.recv.put_back(bytearray(60))
+        b.recv.told_hold = True
+        b.on_frame(Frame(F_ACK | F_DATA | F_FIN, session=b.session, tx=99, payload=pack_segments(
+            [(False, d) for d in data])), data, 2.0)
+        assert b.recv.eof == taken and b.frame_due(2.0, False) == Due.NOW
+
+
+def test_full_peer_is_no_reason_for_smaller_frames():
+    """It answers, so our frames do arrive."""
+    a, b = _many(FrameSize(300, 300, 100))
+    b.recv.told_hold, b.recv._limit = True, 0
+    now = 2.0
+    for due in (Due.NOW, Due.REPEAT, Due.REPEAT, Due.REPEAT):
+        assert _letters(_tell(a, b, now, due)) == "abc"
+        assert _tell(b, a, now + 0.1).ack == 0
+        now += 9
+
+
+def _steady(size, n, seconds, payload=None):
+    """``n`` full frames arrive, which takes each so many seconds: a number, or what gives it
+    for a size"""
+    for _ in range(n):
+        size.arrived(payload or size.now, seconds(size.now) if callable(seconds) else seconds)
+
+
+KIB = 1024
+
+
+def _size(start=256, largest=4096):
+    return FrameSize(start * KIB, largest * KIB, 64 * KIB)
+
+
+def test_answer_that_takes_no_time_to_measure():
+    """Windows' clock only ticks every 15 ms."""
+    size = _size()
+    size.try_after = 0
+    _steady(size, 2, 0.0)
+    assert size.now == 512 * KIB
+
+
+def test_size_grows_in_a_long_transfer():
+    size = _size()
+    _steady(size, 9, 1.0)
+    assert size.now == 256 * KIB                      # if that fails, it takes seconds
+    _steady(size, 1, 1.0)
+    assert size.now == 512 * KIB
+    _steady(size, 9, 1.0)
+    assert size.now == 512 * KIB                      # twice as fast, but that may fail too
+    _steady(size, 1, 1.0)
+    assert size.now == 1024 * KIB
+    _steady(size, 40, 1.0)
+    assert size.now == 4096 * KIB
+
+
+def test_size_that_is_no_faster_is_not_kept():
+    size = _size()
+    _steady(size, 60, lambda n: 0.5 if n <= 512 * KIB else 0.9)
+    assert size.now == 512 * KIB
+    size = _size()
+    _steady(size, 60, lambda n: n / (512 * KIB))      # only the bytes count
+    assert size.now == 256 * KIB
+    for trip, larger, largest in ((0.99, 1.98, 4096), (0.99, 2.01, 256), (1.01, 2.02, 4096)):
+        size = _size()                                # the other direction has to wait too
+        _steady(size, 59, lambda n, t=trip, u=larger: t if n == 256 * KIB else u)
+        assert size.now == 256 * KIB, trip            # never both faster and that slow
+        assert size._largest == largest * KIB and bool(size.why) == (trip < 1)
+    size = _size()
+    _steady(size, 12, 0.99)
+    _steady(size, 2, 1.5)                             # faster, but not fast enough to go on
+    assert size.now == 512 * KIB
+    _steady(size, 20, 1.5)
+    assert size.now == 512 * KIB
+
+
+def test_size_that_seemed_no_faster_is_tried_again():
+    """Two frames may have been slow by chance. But each time it waits for longer."""
+    size, tried = _size(), []
+    for n in range(1600):                             # only the bytes count
+        if size.now > 256 * KIB:
+            tried.append(n)
+        _steady(size, 1, lambda n: n / (2560 * KIB))
+    assert [round(n / 100) for n in tried[::2]] == [1, 3, 7, 15] and len(tried) == 8
+    size = _size()
+    _steady(size, 12, lambda n: n / (256 * KIB))
+    for larger in (256, 512, 1024):                   # faster the second time: start over
+        _steady(size, 10, 1.0)
+        assert size.now == larger * KIB
+
+
+def test_size_is_judged_by_full_frames_written_once():
+    size = _size()
+    _steady(size, 99, 1.0, payload=100 * KIB)
+    _steady(size, 99, None)
+    assert size.now == 256 * KIB
+    _steady(size, 99, 1.0, payload=200 * KIB)         # nearly
+    assert size.now > 256 * KIB
+
+
+def test_size_that_was_given_is_not_exceeded():
+    size = _size(700, 700)
+    _steady(size, 99, 1.0)
+    assert size.now == 700 * KIB
+
+
+def test_larger_size_that_fails_is_not_tried_again():
+    size = _size()
+    _steady(size, 20, 1.0)
+    assert size.now == 1024 * KIB
+    size.unanswered(1000 * KIB, 1)
+    assert size.now == 512 * KIB
+    _steady(size, 99, 1.0)
+    assert size.now == 512 * KIB
+
+
+def test_larger_size_is_not_to_blame_for_a_frame_that_is_no_larger():
+    size = _size()
+    _steady(size, 20, 1.0)
+    assert size.now == 1024 * KIB
+    size.unanswered(300 * KIB, 1)
+    assert size.now == 1024 * KIB
+
+
+def test_smaller_frames_arrive_that_are_not_full():
+    """As with data that compresses so well that a frame has all it may take in. Else it would
+    stay with one segment."""
+    size = _size()
+    for times in (1, 2):
+        size.unanswered(70 * KIB, times)
+    for _ in range(2):
+        size.arrived(20 * KIB, 1.0)
+    assert size.now == 256 * KIB
+
+
+def test_limit_just_below_a_size_that_is_not_always_full():
+    """Half of what failed isn't known to arrive."""
+    size, failed = _size(), 0
+    for payload in [250, 100, 110, 125, 64, 125, 64, 125, 64, 125] * 3:
+        payload = min(payload * KIB, size.now)
+        if payload > 105 * KIB:
+            failed += 1
+            size.unanswered(payload, 1)
+            size.unanswered(payload, 2)
+            payload = 64 * KIB
+        size.arrived(payload, None)
+    assert size.now == 64 * KIB and failed <= 4, failed
+
+
+def test_first_frame_that_is_lost_by_chance():
+    """As over RDP, if the peer was reading the frame before it. Then the link has no limit."""
+    size = _size()
+    for times in (1, 2):
+        size.unanswered(256 * KIB, times)
+    assert size.now == 64 * KIB
+    for _ in range(2):
+        size.arrived(size.now, 1.0)
+    assert size.now == 256 * KIB                      # at once, not after 10 s, and not just half
+    _steady(size, 99, 1.0)
+    assert size.now > 256 * KIB
+
+
+def test_first_size_that_fails():
+    size = _size()
+    size.unanswered(256 * KIB, 1)
+    assert size.now == 256 * KIB                      # may just be lost
+    size.unanswered(256 * KIB, 2)
+    assert size.now == 64 * KIB
+    for _ in range(2):
+        size.arrived(size.now, 1.0)
+    for times in (1, 2):
+        size.unanswered(256 * KIB, times)
+    _steady(size, 99, 1.0)
+    assert size.now == 128 * KIB                      # half of what failed twice
+    size.arrived(256 * KIB, None)                     # it came through after all
+    _steady(size, 99, 1.0)
+    assert size.now == 256 * KIB
+
+
+def test_never_less_than_a_segment():
+    """That can't be divided."""
+    size = _size(100)
+    for _ in range(2):
+        for times in (1, 2):
+            size.unanswered(100 * KIB, times)
+        size.arrived(size.now, 3.0)
+    _steady(size, 20, 3.0)
+    assert size.now == 64 * KIB
+
+
+def test_limit_just_above_what_arrives():
+    """A frame that isn't quite full arrives, and a full one never does. Each time costs seconds,
+    so don't go on trying."""
+    for grown in (256, 1024):
+        size = _size()
+        _steady(size, 22 if grown > 256 else 0, 1.0)
+        size.works = 0
+        assert size.now == grown * KIB
+        size.arrived(0.8 * size.now, None)
+        for again in (False, True):
+            for times in (1, 2):
+                assert size.now == grown * KIB
+                size.unanswered(size.now, times)
+            assert size.now == 64 * KIB
+            while size.now < size._good:
+                _steady(size, 1, None)
+            assert size.now == (grown // 2 if again else grown) * KIB
+        _steady(size, 99, 1.0)
+        assert size.now == grown // 2 * KIB
+
+
+def test_limit_that_gets_lower():
+    """As when somebody else takes over a remote session. Each time costs seconds."""
+    size = _size()
+    _steady(size, 1, 1.0)
+
+    def lose(times):
+        for _ in range(times):
+            assert size.now == 256 * KIB
+            size.unanswered(250 * KIB, 1)
+            size.unanswered(250 * KIB, 2)
+            assert size.now == 64 * KIB
+            while size.now < size._good:
+                _steady(size, 1, None)
+    lose(CHANGED - 1)
+    size.arrived(250 * KIB, None)                    # so that was chance
+    lose(CHANGED)
+    assert size.now == 128 * KIB
+    _steady(size, 99, 1.0)
+    assert size.now == size.works == 128 * KIB       # and it stays there
+    for _ in range(CHANGED):                         # but may get lower still
+        assert size._good == 128 * KIB
+        size.now = 128 * KIB
+        size.unanswered(128 * KIB, 2)
+    assert size._good == 64 * KIB
+
+
+def test_limit_that_gets_lower_with_frames_of_any_size():
+    """What arrives just below the limit doesn't mean that those above were lost by chance."""
+    size, failed = _size(), 0
+    _steady(size, 1, 1.0)
+    for payload in [140, 99, 110, 90, 130, 99, 120] * 9:
+        payload = min(payload * KIB, size.now)
+        if payload > 100 * KIB:
+            failed += 1
+            size.unanswered(payload, 2)
+            payload = 64 * KIB
+        size.arrived(payload, None)
+    assert size._good == 64 * KIB and failed <= 2 * CHANGED, failed
+
+
+def test_what_arrives_says_little_about_somewhat_larger_frames():
+    for arrives, good in ((200, 128), (249, 128), (250, 256)):
+        size = _size()
+        _steady(size, 1, None, 200 * KIB)
+        for _ in range(2):
+            size.now = 256 * KIB
+            size.unanswered(250 * KIB, 2)
+            size.arrived((arrives if size._good > 128 * KIB else 1) * KIB, None)
+        assert size._good == good * KIB, arrives
+
+
+def test_size_that_worked_comes_back_soon():
+    size = _size()
+    _steady(size, 1, 0.1)
+    size.unanswered(250 * KIB, 1)
+    assert size.now == 256 * KIB
+    size.unanswered(250 * KIB, 2)
+    assert size.now == 64 * KIB
+    size.arrived(64 * KIB, None)
+    assert size.now == 128 * KIB
+    size.arrived(128 * KIB, 0.1)
+    assert size.now == 256 * KIB
+    for _ in range(3):                                # however often that is only lost
+        size.unanswered(size.works, 2)
+        _steady(size, 2, None)
+        assert size.now == size.works == 256 * KIB
+    _steady(size, 120, 0.1)
+    assert size.now > 256 * KIB
+
+
+def test_small_frames_say_nothing_about_the_size():
+    size = _size()
+    for n in range(9):
+        size.unanswered(64 * KIB, n)
+    assert size.now == 256 * KIB
+
+
+def test_large_frame_gets_more_time():
+    """... than those before it took, or it is repeated for nothing."""
+    size = _size()
+    assert size.patience(256 * KIB) == 0              # nothing known yet
+    size.arrived(4 * KIB, 9.0)                        # a small one says nothing about it
+    assert size.patience(256 * KIB) == 0
+    size.arrived(256 * KIB, 1.0)
+    assert size.patience(256 * KIB) == 1.5
+    assert size.patience(512 * KIB) == size.patience(4096 * KIB) == 3.0
+    assert size.patience(128 * KIB) == 1.5 and size.patience(127 * KIB) == 0
+    a, _ = _many(FrameSize(300, 300, 100))
+    a.send.size._last = 300, 4.0
+    _lose(a, 2.0)
+    assert a.frame_due(7.9, False) == Due.NOTHING and a.frame_due(10.3, False) == Due.REPEAT
+
+
+
 def test_late_source():
     """Its data isn't taken before it can go, as something more urgent may come."""
     a, b = _connected()
@@ -764,10 +1359,10 @@ def test_late_source():
     assert not a.segment_due(False, 9.2) and not a.segment_due(True, 9.2)
     a.send.peer_hold = False
     a.send.source.take(5000)                           # withdrawn just now
-    a.add_segment(0, b"", 0)
-    assert a.send.current is None and a.frame_due(9.3, False) == Due.NOTHING
+    _put(a, b"")
+    assert a.send.flight is None and a.frame_due(9.3, False) == Due.NOTHING
     _queue(a, b"2", 9.3)
-    assert _tell(a, b, 9.4).payload == b"2"
+    assert _data(_tell(a, b, 9.4)) == b"2"
     _tell(b, a, 9.5)
     a.send.closing = True
     _segment(a, 9.6)
@@ -790,7 +1385,7 @@ def test_more_that_comes_while_a_segment_is_filled_is_no_late_answer():
         assert b.segment_due(False, now + 0.2)
         _add(b, bytes(300), now + 0.2)
         raw = b.send.source.take(1000)
-        b.add_segment(len(raw), raw, F_DATA)
+        _put(b, raw)
         _tell(b, a, now + 0.3)
         a.recv.take(None)
         _tell(a, b, now + 0.4)
@@ -944,7 +1539,7 @@ def test_what_has_to_be_said_replaces_what_was_copied():
 
     a, b = connected()                          # data, and its ACK
     _queue(a, b"x", 1000.0)
-    assert _tell(a, b, 1001.0).payload == b"x"
+    assert _data(_tell(a, b, 1001.0)) == b"x"
     assert not _tell(b, a, 1001.1).flags & F_PING
     assert _writes(a, 1002, 1100) == _writes(b, 1002, 1100) == []
 

@@ -91,7 +91,7 @@ def _make_conn(args: argparse.Namespace, backend: Backend | ViaTransport,
         backend,
         active=active,
         password=_password(args),
-        mtu=args.mtu * 1024,
+        mtu=args.mtu and args.mtu * 1024,
         compress=not args.no_compress,
         poll=args.poll or backend.poll,
         max_poll=args.max_poll,
@@ -175,9 +175,11 @@ def _add_common(p: argparse.ArgumentParser) -> None:
                    help="if --via-in is a command: cmd:COMMAND for one that prints something "
                         "short, and something else after each write. Then the text is only "
                         "read if it has changed")
-    p.add_argument("--mtu", type=_mtu, default=256,
+    p.add_argument("--mtu", type=_mtu, metavar="KIB",
                    help="max data per clipboard write in KiB, after compression; "
-                        "the clipboard text is a third larger (default 256)")
+                        "the clipboard text is a third larger. Less is used if the link doesn't "
+                        "take that (default: start with 256, and try up to 4096 in a long "
+                        "transfer)")
     p.add_argument("--poll", type=_positive, metavar="S",
                    help="clipboard poll interval in seconds (default "
                         f"{FAST_POLL:g} on Windows, macOS, most of Wayland and for files, else "

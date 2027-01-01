@@ -75,7 +75,7 @@ def test_version():
 def test_defaults_are_those_in_the_docs():
     made = connection("recv")
     assert (made["mtu"], made["idle_timeout"], made["rewrite_pause"], made["compress"]) == \
-        (256 * 1024, 60, 0.1, True)
+        (None, 60, 0.1, True)
 
 
 def test_options_reach_the_connection():

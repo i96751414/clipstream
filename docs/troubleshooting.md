@@ -39,15 +39,16 @@ goes on waiting, so just run the right command on the other. If it waits for lon
 
 ## It connects, but no data arrives
 
-The link probably refuses texts of that size. After 60 s, the side that sends then says that `a frame ... never
-arrived`. Lower `--mtu` there:
+Many links refuse texts over some size. clipstream notices that, and sends less at a time, down to 64 KiB of data, which
+makes 88 KB of text. If the link takes even less, the side that sends says after 60 s that `a frame ... never
+arrived`. Then use a smaller `--mtu` there, such as 16.
 
-| link | largest text | use |
-|---|---|---|
-| `xrdp` with FreeRDP | 1 MiB | `--mtu 700` or less; 1024 fails |
-| Windows Cloud Clipboard | about 100 KB | `--mtu 70` |
+| link | largest text |
+|---|---|
+| `xrdp` with FreeRDP | 1 MiB |
+| Windows Cloud Clipboard | about 100 KB |
 
-The default of 256 fits the first, but not the second.
+If you know the limit, `--mtu` saves the time to find it: see [choosing it](performance.md#choosing---mtu).
 
 ## It stalls for a few seconds
 
@@ -55,6 +56,10 @@ Over RDP, reading the clipboard can hang for seconds if the text changes again b
 arrived. clipstream notices that and leaves more time between its frames from then on. A connection
 over which requests are answered usually stalls only once or twice; with both sides sending at will,
 it can still happen now and then.
+
+In a long transfer, it may also be an attempt to send more at a time, which fails if the link has a limit. That costs
+about 5 s, once. `--debug` says so: `frame size is now ...`. With `--mtu 256`, there are no such attempts. If you know
+the limit, [choose the size](performance.md#choosing---mtu) by it instead: that is faster, too.
 
 ## Windows flicker, or lose the focus
 

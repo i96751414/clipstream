@@ -20,17 +20,19 @@ import zlib
 import _util
 from _util import main
 from hypothesis import HealthCheck, assume, given, settings, strategies as st
-from test_engine import _add, _connected, _protocol, _segment
+from test_engine import _add, _connected, _cut, _hear, _protocol
 from test_transfer import END, _Script
 
-from clipstream import encoding, frame, mux, segment, socks, transfer
+from clipstream import encoding, mux, segment, socks, transfer
 from clipstream.forward import AllowList, Target
 from clipstream.frame import (
-    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame, pack_options, unpack_options,
+    F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN, Frame, pack_options, pack_segments,
+    unpack_options, unpack_segments,
 )
 from clipstream.mux import BY_SENDER, HEADER, HELLO, Mux
 from clipstream.protocol import Due, State
 from clipstream.secure import Cipher
+from clipstream.sizing import FrameSize
 
 SEARCH = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 settings.register_profile("ours", deadline=None, max_examples=SEARCH or 200,
@@ -158,9 +160,9 @@ def test_segments_hold_all_of_the_data_and_fit(parts, mtu, compress, seed):
     data = b"".join(bytes(rng.choices(range(values), k=n)) for values, n in parts)
     source, packer, got = _Bytes(data), segment.SegmentPacker(mtu, compress), b""
     while source.waiting:
-        used, payload, flags = packer.pack(source)
-        assert 0 < used and len(payload) <= mtu and flags & F_DATA
-        raw = segment.unpack(payload, flags)
+        used, payload, packed = packer.pack(source)
+        assert 0 < used and len(payload) <= mtu
+        raw, = segment.unpack(pack_segments([(packed, payload)]))
         assert len(raw) == used
         got += raw
     assert got == data
@@ -170,34 +172,51 @@ def test_segments_hold_all_of_the_data_and_fit(parts, mtu, compress, seed):
 def test_damaged_segment_is_noticed_or_the_same(data, at, new):
     packed = zlib.compress(data)
     at %= len(packed)
-    assert segment.unpack(packed[:at] + new + packed[at + len(new):], frame.F_ZLIB) in (None, data)
-    segment.unpack(new, frame.F_ZLIB)
+    damaged = packed[:at] + new + packed[at + len(new):]
+    assert segment.unpack(pack_segments([(True, damaged)])) in (None, [data])
+    segment.unpack(pack_segments([(True, new)]))
+
+
+@given(st.lists(st.tuples(st.booleans(), st.binary(max_size=20)), min_size=1, max_size=5))
+def test_segments_share_a_frame(segments):
+    payload = pack_segments(segments)
+    assert unpack_segments(payload) == segments
+    for n in range(len(payload)):                     # what is cut off is never just missing
+        assert unpack_segments(payload[:n]) != segments
+
+
+@given(st.binary(max_size=60), st.integers(0, 5))
+def test_any_payload_is_segments_or_refused(junk, skip):
+    segments = unpack_segments(junk)
+    assert segments is None or pack_segments(segments) == junk != b""
+    segment.unpack(junk, skip)
 
 
 # -- the protocol ----------------------------------------------------------------
 class _Link:
     """Two connected ends and one clipboard, which others may write to."""
 
-    def __init__(self):
+    def __init__(self, size):
         self.now = 10.0
-        self.ends = dict(zip("ab", _connected(), strict=True))
+        opts = [dict(size=FrameSize(size, 400, 100)) for _ in "ab"]
+        self.ends = dict(zip("ab", _connected(a_opts=opts[0], b_opts=opts[1]), strict=True))
         self.sent, self.got = {"a": b"", "b": b""}, {"a": b"", "b": b""}
         self.slot, self.old = None, []
 
     def write(self, me):
         p = self.ends[me]
-        _segment(p, self.now)
+        _cut(p, self.now)
         due = p.frame_due(self.now, self.slot is None)
         if due != Due.NOTHING:
             self.slot = p.build_frame(due, self.now)
             self.old.append(self.slot)
             p.frame_written(self.slot, True, self.now)
-        _segment(p, self.now, ahead=True)
+        _cut(p, self.now, ahead=True)
 
     def read(self, me):
         p, f = self.ends[me], self.slot
         if f is not None and f.src != p.role:
-            p.on_frame(f, f.payload if p.wants_data(f) else None, self.now)
+            _hear(p, f, self.now)
 
     def take(self, me):
         self.got[me] += self.ends[me].recv.take(None)
@@ -215,6 +234,11 @@ class _Link:
     def end(self, me):
         self.ends[me].send.closing = True
 
+    def resize(self, me):
+        """As if a size had turned out to be good, or bad."""
+        size = self.ends[me].send.size
+        size.now = 100 if size.now > 100 else 300
+
     def check(self):
         for me, peer in ("ab", "ba"):
             p, other = self.ends[me], self.ends[peer]
@@ -228,16 +252,17 @@ class _Link:
 
 
 DOES = st.tuples(st.sampled_from([_Link.write, _Link.write, _Link.read, _Link.read, _Link.take,
-                                  _Link.send, _Link.send_more, _Link.end]), st.sampled_from("ab"))
+                                  _Link.send, _Link.send_more, _Link.resize, _Link.end]),
+                 st.sampled_from("ab"))
 HAPPENS = st.one_of(DOES, DOES, DOES, st.none(), st.integers(0, 99),
                     st.sampled_from([0.1, 0.5, 3.0]))
 
 
-@given(many(HAPPENS))
-def test_what_is_received_is_what_was_sent_whatever_happens(events):
+@given(many(HAPPENS), st.sampled_from([100, 200, 400]))
+def test_what_is_received_is_what_was_sent_whatever_happens(events, size):
     """Nothing is ever wrong or missing, though frames get lost and old ones come back. Once
     that is over, all of it arrives."""
-    link = _Link()
+    link = _Link(size)
     for event in events:
         link.now += 0.01
         if event is None:
@@ -267,10 +292,14 @@ def flags(*usual):
         lambda y: st.sampled_from(usual) if y else BYTE)
 
 
+PAYLOAD = st.one_of(st.binary(max_size=20), st.lists(
+    st.tuples(st.just(False), st.binary(max_size=20)), min_size=1, max_size=3).map(pack_segments))
+
+
 @given(st.booleans(), many(st.tuples(
     flags(F_ACK | F_DATA, F_ACK, F_ACK | F_DATA | F_PING, F_ACK | F_HOLD, F_SYN),
     st.sampled_from([True, True, True, False]), st.integers(-1, 1), st.integers(0, 3),
-    st.integers(-1, 3), st.integers(0, 9), st.binary(max_size=20),
+    st.integers(-1, 3), st.integers(0, 9), PAYLOAD,
     st.sampled_from([0.01, 0.01, 1.0, 20.0]))))
 def test_no_frame_breaks_the_protocol(listens, frames):
     """From a peer that knows the password, or without one. Only a FIN ends the stream."""
@@ -282,13 +311,12 @@ def test_no_frame_breaks_the_protocol(listens, frames):
         f = Frame(flags, 0, (p.session or session) if ours else 9 << 32,
                   max(0, p.recv.next_seq + seq), ack, payload, tx, echo)
         before, wanted = p.recv.next_seq, p.wants_data(f)
-        welcome = (f.seq == before and f.session == p.session and f.tx > p._peer_tx
-                   and flags & (F_DATA | F_FIN) and not (flags & F_DATA and p.recv.refuses_data))
-        data = segment.unpack(payload, flags) if wanted else None
+        data = segment.unpack(payload, before - f.seq) if wanted else None
         if wanted and data is None:
             continue  # `Connection` fails
+        welcome = bool(data) and not (any(data) and p.recv.refuses_data)
         p.on_frame(f, data, now)
-        assert p.recv.next_seq == before or welcome and p.recv.next_seq == before + 1
+        assert p.recv.next_seq == before or welcome and p.recv.next_seq == before + len(data)
         fin = fin or p.recv.next_seq > before and bool(flags & F_FIN)
         assert p.recv.eof == fin
         assert p.state != State.CLOSED or fin or flags & F_RST

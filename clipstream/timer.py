@@ -47,13 +47,15 @@ class RetransmitTimer:
     def reset_backoff(self) -> None:
         self._backoff = 1.0
 
-    def frame_sent(self, tx: int, now: float, prompt: bool = False) -> None:
+    def frame_sent(self, tx: int, now: float, prompt: bool = False,
+                   at_least: float = 0.0) -> None:
         """Frame number ``tx`` has been written: restart the timer. ``prompt`` if the
-        peer will not wait for long: then leave no margin for unsteady round trips."""
+        peer will not wait for long: then leave no margin for unsteady round trips.
+        ``at_least`` is how long a frame of this size may take, if it is a large one."""
         self.wrote_at = now
         self._sent_at[tx] = now
         self._sent_at.pop(tx - 64, None)
-        rto = self.timeout()
+        rto = max(self.timeout(), at_least)
         wait = min(rto * self._backoff, max(rto, self._cap))
         if prompt:
             # Still back off: the round trip may have become longer than we know, and

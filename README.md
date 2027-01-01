@@ -102,14 +102,16 @@ unaudited, so read [what it does and doesn't protect](docs/security.md) first.
 ## How fast is it?
 
 Fast enough for documents, logs and source trees; a last resort for a disk image. These figures
-are for X11, from a model of a clipboard where every read or write takes 50 ms:
+are for X11, from a model of a clipboard where every read or write takes 50 ms, and 30 ms more for
+each MiB of text:
 
 | data | default | `--mtu 1024` |
 |---|---:|---:|
-| incompressible | ~1.1 MiB/s | ~4.0 MiB/s |
-| source code | ~3.8 MiB/s | ~12 MiB/s |
+| incompressible | ~1.0 MiB/s | ~2.9 MiB/s |
+| source code | ~3.4 MiB/s | ~9 MiB/s |
 
-A real clipboard takes longer for larger frames and may refuse them, so expect less.
+In a long transfer, the default tries larger frames and gets faster. A real clipboard may refuse
+those; then it goes on with smaller ones.
 [Performance](docs/performance.md) explains what sets the speed and how to tune it.
 
 ## Where it has been tried

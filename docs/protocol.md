@@ -30,12 +30,15 @@ sequenceDiagram
 Each arrow is one frame, written to the clipboard by one side and read from it by the other. It
 replaces the frame before it. Segments are numbered from 0, and an ACK names the *next* one expected.
 
+In the picture, the numbers go up in fours: a segment has up to 64 KiB, and a full frame has 256 KiB at first, so it
+holds four. After `DATA 0–3`, `ACK 4` says that all before 4 have arrived.
+
 ## The ideas
 
-**Stop and wait.** Each direction has at most one unacknowledged segment: a window of 1, which the
-single slot forces.
+**Stop and wait.** Each direction has at most one unacknowledged frame: a window of 1, which the
+single slot forces. It holds one or more segments, the numbered pieces that the stream is cut into.
 
-**Piggybacking.** Every frame carries all its sender still has to say: its unacknowledged segment
+**Piggybacking.** Every frame carries all its sender still has to say: its unacknowledged segments
 **and** a cumulative ACK of the other direction. So a newer frame always contains what matters of its
 sender's previous one, and overwriting that loses nothing. This also gives full duplex. An ACK waits up
 to 10 ms for the app's answer, if it tends to give one or the peer has ended its stream, so that both
@@ -45,8 +48,12 @@ fit in one frame. Duplicates are acknowledged again, never delivered again.
   <img src="assets/piggybacking.svg" alt="Two peers and a clipboard that holds one frame. Each frame carries a data segment and an ACK of the other direction, so a newer frame contains what still matters of the one it replaces. An ACK waits briefly for the app's answer, and a duplicate is acknowledged again but not delivered." width="100%">
 </p>
 
-**Retransmission.** An unacknowledged segment is sent again after a timeout derived from the measured
+**Retransmission.** An unacknowledged frame is sent again after a timeout derived from the measured
 round trip, with exponential backoff and jitter, so that two waiting peers don't keep colliding.
+
+**Frames of any size.** Larger ones are faster, but links have limits that nobody tells us. A segment never changes
+once it has been sent, as the peer may have it although its ACK was lost. But a frame can be repeated with fewer of
+them. [Below](#the-size-of-a-frame) is how that is used.
 
 **Numbered transmissions.** Every frame a peer writes has a new number. That keeps round-trip samples
 exact, exposes old frames, and makes retransmissions distinct, so that sync tools don't skip them
@@ -80,15 +87,19 @@ The packet:
 | `flags` | 1 | see below |
 | `src` | 1 | role of the sender: 0 = active, 1 = passive. So a peer never mistakes its own frame for the other's |
 | `session` | 8 | connection id: one half chosen by each side |
-| `seq` | 4 | number of the segment carried here |
+| `seq` | 4 | number of the first segment carried here |
 | `ack` | 4 | the next segment expected from the peer |
 | `tx` | 4 | transmission counter, unique per frame a peer writes |
 | `echo` | 4 | `tx` of the newest frame received from the peer |
 | `length` | 4 | length of the payload |
-| `payload` | `length` | the segment, compressed if `ZLIB` is set |
+| `payload` | `length` | with `DATA`, the segments; with `SYN`, options; with `RST`, the reason |
 | `crc` | 4 | CRC-32 of everything above |
 
 All numbers are big-endian.
+
+Segments have consecutive numbers. For each, the payload holds 1 byte that is 1 if the segment is compressed with zlib,
+and otherwise 0, its length (4 bytes), and the segment. There are at most 2048 in a frame, and they may decompress to
+65 MiB at most. The end of a stream is a segment too, which may be empty.
 
 The payload of a SYN holds options: for each a number (1 byte), a length (2 bytes) and a value. An option that is
 unknown is ignored, so more can be added without a new protocol version.
@@ -102,10 +113,9 @@ unknown is ignored, so more can be added without a new protocol version.
 |---|---|
 | `SYN` | handshake; the payload holds options |
 | `ACK` | `ack` is meaningful; set on all but the first SYN |
-| `DATA` | carries a segment |
-| `FIN` | this segment is the last of the stream |
+| `DATA` | carries segments |
+| `FIN` | the last of these segments is the last of the stream |
 | `RST` | abort; the payload may hold the reason |
-| `ZLIB` | the payload is compressed |
 | `PING` | please answer with any frame |
 | `HOLD` | the receive buffer is full: send no new data. It wouldn't be accepted |
 
@@ -137,6 +147,30 @@ sent the last ACK lingers about a second in case it got lost, or up to 5 s if th
 
 `send` succeeds only after the receiver has extracted everything. In the last frame, `recv` tells it what it has
 left out, even if that is nothing. Without this, `send` fails.
+
+## The size of a frame
+
+A segment has up to 64 KiB, after compression. As text that is 88 KB, which even Windows' Cloud Clipboard takes. How
+many go in a frame is up to its sender. Each direction starts with 256 KiB and adapts on its own:
+
+| what happens | the next frames have |
+|---|---|
+| a frame isn't answered in time, twice in a row | one segment. Once those arrive, the size doubles with each, up to what it was before. If that happens again before one of that size has arrived, half of what failed is the most: the link has a limit |
+| six times in a row, that goes for a frame of a size that used to arrive | half as much at most: the link now takes less than before |
+| 10 s were spent on full frames, each answered within 1 s | twice as much, up to 4 MiB |
+| ... and such a larger one isn't answered in time | the size from before, for good |
+| ... or two of them take over 2 s | the same |
+| ... or show that it is less than 20% faster | the size from before. It may have been chance, so the larger one is tried again after 20 s of full frames, then 40 s, and so on |
+
+- The segments that are left out of a frame stay queued until those before them are acknowledged. If the larger frame
+  has arrived after all, its ACK covers them too.
+- Over RDP, reading a text that is too large hangs for 5 s. That is why larger sizes are only tried in long transfers,
+  and never again after one didn't arrive.
+- A frame counts as not answered once its time is up, even if it was written again meanwhile because foreign content
+  had replaced it. After a quiet time it has up to 2 s more, as the other side may [look less
+  often](#looking-less-often).
+- A large frame may take longer than those before, so it also gets more time before it is repeated.
+- With `--mtu`, that is the size to start with and the largest. It can still get smaller, if it is over 64 KiB.
 
 ## When things go wrong
 
@@ -192,6 +226,7 @@ happen now and then.
 | [`frame.py`](../clipstream/frame.py) | the wire format of a packet |
 | [`protocol.py`](../clipstream/protocol.py) | the state machine: what a frame means, what to write next |
 | [`timer.py`](../clipstream/timer.py) | when to retransmit |
+| [`sizing.py`](../clipstream/sizing.py) | how much to put in a frame |
 | [`pacing.py`](../clipstream/pacing.py) | when to hold a frame back for a moment, and when to look less often |
 | [`stream.py`](../clipstream/stream.py) | `Connection`, which runs it all in a thread |
 

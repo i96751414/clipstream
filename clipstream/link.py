@@ -16,6 +16,7 @@ log = logging.getLogger("clipstream")
 
 # Bytes: the largest frame holds 64 MiB, a third more in base64. Someone may have copied more.
 MAX_FRAME = 90 * 1024 * 1024
+HUNG = 1.0  # seconds. A clipboard that is only in use by another program says so sooner
 
 
 class FrameLink:
@@ -26,7 +27,7 @@ class FrameLink:
         self._encoding = FOR[getattr(transport, "holds", Holds.BYTES)]
         self._same_slot: bool = getattr(transport, "same_slot", True)
         self._role = role
-        self._name = "active" if role == ROLE_ACTIVE else "passive"  # in the log
+        self.name = "active" if role == ROLE_ACTIVE else "passive"  # in the log
         self._cipher = cipher
         self._io_timeout = io_timeout
         self._held: Optional[bytes] = None  # last content known to be on the clipboard
@@ -43,6 +44,12 @@ class FrameLink:
         doesn't, or can't be used now: perhaps the program it comes from hangs, and then
         only another write helps."""
         return None if self._failing else self._copied_at
+
+    @property
+    def hangs(self) -> bool:
+        """True if the last `read` took long and failed. What is on the clipboard now can't be
+        read: over RDP, a text that is too large for the link."""
+        return "read" in self._failing and self.took > HUNG
 
     def read(self, force: bool = False) -> Optional[Frame]:
         """The peer's frame if the clipboard holds one we haven't seen.
@@ -79,7 +86,7 @@ class FrameLink:
         self._copied_at = None
         if f.src == self._role:
             return None
-        log.debug("%s READ  %s", self._name, f)
+        log.debug("%s READ  %s", self.name, f)
         return f
 
     def _why_undecodable(self, held: bytes, version: int) -> str:
@@ -96,7 +103,7 @@ class FrameLink:
         ok, _ = self._io("write", data)
         if not ok:
             return False
-        log.debug("%s WROTE %s", self._name, f)
+        log.debug("%s WROTE %s", self.name, f)
         if not self._same_slot:
             return True  # what we read next may still be the same, or a new frame
         self._held = data
@@ -121,7 +128,7 @@ class FrameLink:
             value = getattr(self.transport, name)(*args)
         except (TransportBusy, OSError) as e:
             now = time.monotonic()
-            log.debug("%s BUSY  %s: %s", self._name, name, e)
+            log.debug("%s BUSY  %s: %s", self.name, name, e)
             if now - self._failing.setdefault(name, now) > self._io_timeout:
                 raise
             return False, None

@@ -40,6 +40,7 @@ TESTS = {
     "pacing": ENGINE,
     "protocol": ENGINE,
     "segment": ENGINE,
+    "sizing": ENGINE,
     "stream": ENGINE,
     "timer": ENGINE,
     "transport": ENGINE,

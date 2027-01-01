@@ -106,7 +106,7 @@ clipstream looks at the text every 2 s in any case.
 
 ## What it needs
 
-- Room for about 230 characters, or 300 with a password. That works, but [large frames](performance.md#choosing---mtu)
+- Room for about 240 characters, or 310 with a password. That works, but [large frames](performance.md#choosing---mtu)
   are what makes it fast.
 - An answer within seconds.
 - It may lose or replace values, as a clipboard does.
@@ -115,16 +115,17 @@ clipstream looks at the text every 2 s in any case.
 
 On one Linux machine, for incompressible data and without a password:
 
-| | `--mtu 256` (default) | `--mtu 4096` |
+| | `--mtu 256` | `--mtu 4096` |
 |---|---:|---:|
-| a file | ~35 MiB/s | ~300 MiB/s |
+| a file | ~38 MiB/s | ~280 MiB/s |
 | commands that take no longer than starting them | ~5 MiB/s | ~50 MiB/s |
-| ... that take 50 ms more | ~1.2 MiB/s | ~16 MiB/s |
-| ... that take 500 ms more | ~0.14 MiB/s | ~2.2 MiB/s |
+| ... that take 50 ms more | ~1.2 MiB/s | ~17 MiB/s |
+| ... that take 500 ms more | ~0.14 MiB/s | ~2.3 MiB/s |
 
-They were measured by `via-file` and `via-commands` of [the benchmark](development.md#benchmarks), with no limit for
-size or bandwidth: a real network is slower. A frame takes about four times as long as a command, so if commands are slow,
-use a large `--mtu`, if the medium takes it.
+They were measured by `via-file` and `via-commands` of [the benchmark](development.md#benchmarks), with enough data to
+fill many frames (up to 256 MiB), and no limit for size or bandwidth: a real network is slower. By default, it starts
+with 256, and a long transfer tries up to 4096, unless a frame takes over a second. That is about four times as long
+as a command, so if commands are slow, use a large `--mtu`, if the medium takes it.
 
 ## Where it has been tried
 

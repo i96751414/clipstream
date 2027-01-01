@@ -6,10 +6,13 @@ Plain bookkeeping without I/O: `Connection` calls these with its lock held, apar
 from __future__ import annotations
 
 import threading
+from collections import deque
+from collections.abc import Iterator
+from itertools import islice
 from typing import Optional
 
-from .frame import F_DATA, F_FIN
-from .segment import Segment, Source
+from .segment import PER_FRAME, Segment, Source
+from .sizing import SMALL, FrameSize
 
 
 class SendQueue:
@@ -41,39 +44,64 @@ class SendQueue:
             return out
 
 
+class Flight:
+    """The segments in our newest frame: the first ``count`` of those that aren't acknowledged."""
+    __slots__ = ("count", "payload", "first_tx", "first_at", "written", "unanswered", "since")
+
+    def __init__(self, count: int, payload: int) -> None:
+        self.count = count
+        self.payload = payload       # bytes of them
+        self.first_tx = 0            # tx of the first frame that carried them; 0 = unsent
+        self.first_at = 0.0          # when that was built
+        self.written = 0             # how many frames have carried them
+        self.unanswered = 0          # how often there was no answer in time, in a row
+        self.since = 0.0             # when the wait for the next one began; 0 = it hasn't yet
+
+
 class SendBuffer:
     """The segments made from the bytes of ``source``.
 
-    At most one segment is in flight (``current``); the next one may be built
-    ahead of time so it is ready when the ACK arrives. Not if ``late``: then its
-    bytes are chosen as late as possible."""
+    At most one frame is in flight, with one or more segments (``flight``); those of the next
+    one may be built ahead of time so they are ready when the ACK arrives. Not if ``late``:
+    then their bytes are chosen as late as possible.
 
-    def __init__(self, mtu: int, raw_max: int, source: Source, max_delay: float) -> None:
+    A segment never changes once it has been sent, as the peer may have it although its ACK was
+    lost. But a frame can be repeated with fewer of them, if ``size`` has become smaller."""
+
+    def __init__(self, mtu: int, raw_max: int, source: Source, max_delay: float,
+                 size: FrameSize) -> None:
         self.source = source
         self.late = False
-        self._mtu = mtu
-        self._raw_max = raw_max
+        self.size = size
+        self._mtu = mtu                  # most payload of a segment,
+        self._raw_max = raw_max          # and most data
         self._max_delay = max_delay      # how long to hold back a tiny segment
         self._waiting_since: Optional[float] = None  # when source last became non-empty
         self.filling = False             # bytes are being taken for a segment
-        self.current: Optional[Segment] = None  # in flight
-        self._next: Optional[Segment] = None    # built ahead of time
+        self._segments: deque[Segment] = deque()  # not acknowledged yet
+        self.flight: Optional[Flight] = None
         self._unacked = 0                # first unacked segment
+        self._sent = 0                   # first segment that has never been in a frame
         self.next_seq = 0                # next seq to assign
         self.closing = False             # no more data will be added
         self._fin_seq: Optional[int] = None
         self.peer_hold = False           # the peer asked us to pause
         self.bytes_acked = 0             # app bytes confirmed by the peer
 
+    def _ready(self) -> Iterator[Segment]:
+        """The segments for the next frame."""
+        return islice(self._segments, self.flight.count if self.flight else 0, None)
+
     @property
     def has_unsent(self) -> bool:
-        return self._next is not None or self._fin_seq is None and self.source.waiting > 0
+        return (next(self._ready(), None) is not None
+                or self._fin_seq is None and self.source.waiting > 0)
 
     @property
     def has_undelivered(self) -> bool:
         """True if app bytes are queued or not yet acknowledged."""
-        return self.has_unsent or (
-            self.current is not None and bool(self.current.flags & F_DATA))
+        return (self._fin_seq is None and self.source.waiting > 0
+                or any(s.raw_len for s in self._segments))
 
     @property
     def fin_acked(self) -> bool:
@@ -85,23 +113,27 @@ class SendBuffer:
             self._waiting_since = now
 
     def segment_due(self, ahead: bool, now: float, hurry: bool = False) -> bool:
-        """Should the next segment be built now? Then answer with `add_segment`, without
+        """Should another segment be built now? Then answer with `add_segment`, without
         data if the source has none: that is for a bare FIN.
 
-        ``ahead`` selects between building the segment to send now and the one
-        after it. ``hurry`` if a frame is about to be written anyway."""
-        self.promote()
+        ``ahead`` selects between building segments to send now and those for the frame
+        after that. ``hurry`` if a frame is about to be written anyway."""
         self.filling = self._is_due(ahead, now, hurry)
         return self.filling
 
     def _is_due(self, ahead: bool, now: float, hurry: bool) -> bool:
-        if (self._next is not None or self._fin_seq is not None
-                or (self.current is not None) != ahead):
+        if self._fin_seq is not None or (self.flight is not None) != ahead:
             return False
+        payload = raw = count = 0
+        for s in self._ready():
+            payload, raw, count = payload + len(s.payload), raw + s.raw_len, count + 1
+        if count and (payload + self._mtu > self.size.now or raw >= self._raw_limit()
+                      or count >= self._max_count()):
+            return False  # the frame is full
         n = self.source.waiting
         if not n:
             return self.closing
-        if self.late and (ahead or self.peer_hold):
+        if (self.late or count) and self.peer_hold or self.late and ahead:
             return False
         # Building early freezes the segment's size, so only do it once
         # it can't grow any more. Otherwise give a trickling writer one
@@ -110,9 +142,18 @@ class SendBuffer:
         if ahead or full:
             return full
         since = now if self._waiting_since is None else self._waiting_since
-        return hurry or n >= self._mtu or now - since >= self._max_delay
+        return hurry or count > 0 or n >= self.size.now or now - since >= self._max_delay
 
-    def add_segment(self, used: int, payload: bytes, flags: int,
+    def _raw_limit(self) -> int:
+        """After how much data a frame is full, however small that gets."""
+        return max(self.size.now, PER_FRAME * self._raw_max)
+
+    def _max_count(self) -> int:
+        """How many segments a frame has at most. More than if all are full. But if the app adds
+        a little all the time, we would go on making tiny ones, and never send the frame."""
+        return 2 * max(1, self.size.now // self._mtu)
+
+    def add_segment(self, used: int, payload: bytes, packed: bool,
                     fin_apart: bool = False) -> bool:
         """Queue a segment holding ``used`` bytes that were taken from the source.
         ``fin_apart`` if our FIN must not go along with them, but follow in a segment of
@@ -125,28 +166,66 @@ class SendBuffer:
         if not payload and not fin:
             return False  # what was there has been withdrawn
         if fin:
-            flags |= F_FIN
             self._fin_seq = self.next_seq
-        self._next = Segment(self.next_seq, flags, payload, used)
+        self._segments.append(Segment(self.next_seq, payload, packed, used, fin))
         self.next_seq += 1
-        self.promote()
         return fin
 
-    def promote(self) -> None:
-        """Put the prepared segment in flight if the window is open."""
-        if (self.current is None and self._next is not None
-                and not (self.peer_hold and self._next.flags & F_DATA)):
-            self.current, self._next = self._next, None
+    def launch(self, fin_apart: bool) -> None:
+        """Put the segments that are ready in flight, as many as fit in a frame, if nothing
+        is. ``fin_apart`` if our FIN must not go along with much data."""
+        if self.flight is not None:
+            return
+        count = self._fitting(len(self._segments), fin_apart)
+        if count and not (self.peer_hold and self._segments[0].payload):
+            self.flight = Flight(count, self._payload(count))
+            self._sent = max(self._sent, self._unacked + count)
 
-    def acknowledge(self, ack: int) -> Optional[Segment]:
-        """Handle a cumulative ACK -> the segment it newly confirms, if any."""
-        cur = self.current
-        if cur is None or ack != cur.seq + 1:
-            return None
-        self._unacked = ack
-        self.bytes_acked += cur.raw_len
-        self.current = None
-        return cur
+    def _fitting(self, most: int, fin_apart: bool) -> int:
+        """-> how many of the first segments fit in a frame; at least one."""
+        payload = raw = 0
+        for count, s in enumerate(islice(self._segments, most)):
+            payload += len(s.payload)
+            if count and (payload > self.size.now or raw >= self._raw_limit()
+                          or count >= self._max_count()
+                          or s.fin and fin_apart and payload > SMALL):
+                return count
+            raw += s.raw_len
+        return min(most, len(self._segments))
+
+    def _payload(self, count: int) -> int:
+        return sum(len(s.payload) for s in islice(self._segments, count))
+
+    def unanswered(self) -> None:
+        """The frame in flight hasn't been answered in time. If it may be too large, leave some
+        of its segments for later."""
+        flight = self.flight
+        if flight is None:
+            return
+        flight.unanswered, flight.since = flight.unanswered + 1, 0.0
+        self.size.unanswered(flight.payload, flight.unanswered)
+        count = self._fitting(flight.count, False)
+        if count < flight.count:
+            flight.count, flight.payload, flight.unanswered = count, self._payload(count), 0
+
+    def in_flight(self) -> list[Segment]:
+        return list(islice(self._segments, self.flight.count)) if self.flight else []
+
+    def acknowledge(self, ack: int, now: float) -> bool:
+        """Handle a cumulative ACK -> True if it is news. It may also be for segments that are
+        no longer in flight, if an earlier, larger frame has arrived after all."""
+        if not self._unacked < ack <= self._sent:
+            return False
+        payload = 0
+        while self._unacked < ack:
+            s = self._segments.popleft()
+            self.bytes_acked += s.raw_len
+            payload += len(s.payload)
+            self._unacked += 1
+        flight, self.flight = self.flight, None
+        once = flight is not None and flight.written == 1
+        self.size.arrived(payload, now - flight.first_at if flight and once else None)
+        return True
 
 
 class ReceiveBuffer:
@@ -165,15 +244,15 @@ class ReceiveBuffer:
 
     @property
     def refuses_data(self) -> bool:
-        """True if the peer goes on sending although it was asked to pause. A segment that
+        """True if the peer goes on sending although it was asked to pause. A frame that
         was sent before that is welcome."""
         return self.told_hold and self.is_full
 
-    def accept(self, data: Optional[bytes], fin: bool) -> None:
-        """Add the segment with number ``next_seq``."""
-        if data:
+    def accept(self, segments: list[bytes], fin: bool) -> None:
+        """Add segments, of which the first has number ``next_seq``."""
+        for data in segments:
             self.unread += data
-        self.next_seq += 1
+        self.next_seq += len(segments)
         if fin:
             self.eof = True
 

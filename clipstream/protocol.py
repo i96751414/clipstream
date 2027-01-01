@@ -16,15 +16,15 @@ from typing import Optional
 from .buffers import ReceiveBuffer, SendBuffer
 from .frame import (
     F_ACK, F_DATA, F_FIN, F_HOLD, F_PING, F_RST, F_SYN,
-    Frame, OPT_SERVICE, OPT_YIELD, ROLE_ACTIVE, ROLE_PASSIVE, pack_options,
+    Frame, OPT_SERVICE, OPT_YIELD, ROLE_ACTIVE, ROLE_PASSIVE, pack_options, pack_segments,
     unpack_options,
 )
-from .pacing import AckDelay, FrameSpacing, RewriteLimit
+from .pacing import CALM, MAX_MAX_POLL, AckDelay, FrameSpacing, RewriteLimit, adaptive_poll
+from .sizing import SMALL
 from .timer import RetransmitTimer
 from .util import printable
 
 ANSWER_TIMEOUT = 30.0        # stop repeating a SYN-ACK nobody answers after this
-SMALL = 4096                 # payload of a frame that arrives about as fast as an ACK
 TOO_LARGE = 10.0             # a frame that takes longer than this to arrive may never do
 HOLD_PROBE = 2.0             # probe a full peer after this long without news
 MAX_SERVICE = 64             # bytes of the name of a service
@@ -90,7 +90,6 @@ class Protocol:
         self._owe_now = active           # write a frame at once (SYN, ACK, ...)
         self._owe_later = False          # ... when the retransmit timer fires
 
-        self._largest = SMALL            # payload that is known to arrive
         self._echo = 0                   # the newest frame of ours that the peer has read
         self._tx = 0                     # number of the last frame we built
         self._peer_tx = 0                # ... and of the newest from the peer
@@ -105,6 +104,8 @@ class Protocol:
         self._closed_at: Optional[float] = None
         self._busy_at: Optional[float] = None  # when there last was something to do, or
                                          # None if there is right now
+        self._away_until = 0.0           # the peer may have looked less often, and not noticed
+                                         # our frame yet
         self._repeat_gap = 0.0           # longest wait for a repeated frame since
         self._fin_after_eof = False      # every frame with our FIN acks theirs
 
@@ -188,7 +189,7 @@ class Protocol:
         s = self.send
         return (self.copied_at is not None and now - self.copied_at < self._yield_for
                 and self.state == State.ESTABLISHED
-                and s.current is None and not s.has_unsent
+                and s.flight is None and not s.has_unsent
                 and not (s.closing or self.recv.eof))  # else one side waits for the end
 
     def quiet(self, now: float) -> float:
@@ -196,8 +197,10 @@ class Protocol:
         the peer's next frame may be noticed a little later. 0 while we expect an answer."""
         s = self.send
         waits = self.state in (State.LISTEN, State.ESTABLISHED) or self._unanswered(now)
-        if (self._busy_at is None or not waits or s.current is not None or s.has_unsent
+        if (self._busy_at is None or not waits or s.flight is not None or s.has_unsent
                 or s.closing or self.recv.eof or self._refusal is not None):
+            if self._busy_at is not None and now - self._busy_at > CALM:
+                self._away_until = now + adaptive_poll(0.0, MAX_MAX_POLL, now - self._busy_at)
             self._busy_at = now
         # Checking whether the peer is still there is no reason to go on looking often.
         waiting = self._owe_now or self._owe_later or self._ping_due(now)
@@ -218,7 +221,10 @@ class Protocol:
         elif ok:
             # Once the peer has ended its stream, it only waits a moment for a repeat of
             # our FIN, and it can't know our timeout. See linger_time().
-            self.timer.frame_sent(f.tx, now, prompt=bool(f.flags & F_FIN) and self.recv.eof)
+            self.timer.frame_sent(f.tx, now, prompt=bool(f.flags & F_FIN) and self.recv.eof,
+                                  at_least=self.send.size.patience(len(f.payload)))
+            if self.send.flight is not None and not self.send.flight.since:
+                self.send.flight.since = now
             if self._rival and self._probed_at is None:
                 self._probed_at = now
         else:
@@ -227,13 +233,13 @@ class Protocol:
 
     # -- inbound --------------------------------------------------------------
     def wants_data(self, f: Frame) -> bool:
-        """True if ``f`` carries the segment we are waiting for."""
-        return (bool(f.flags & F_DATA) and f.seq == self.recv.next_seq
-                and f.session == self.session)
+        """True if ``f`` may carry the segment we are waiting for."""
+        return (bool(f.flags & F_DATA) and f.seq <= self.recv.next_seq
+                and f.session == self.session and f.tx > self._peer_tx)
 
-    def on_frame(self, f: Frame, data: Optional[bytes], now: float) -> None:
-        """Handle a frame from the peer; ``data`` is its unpacked segment if
-        `wants_data`."""
+    def on_frame(self, f: Frame, data: Optional[list[bytes]], now: float) -> None:
+        """Handle a frame from the peer; ``data`` are its unpacked segments, without those
+        that we have, if `wants_data`."""
         if self.error is not None:
             return
         same_peer = f.session >> 32 == self.session >> 32
@@ -306,11 +312,11 @@ class Protocol:
     def _size_hint(self, now: float) -> str:
         """For the message if the connection is lost while a frame larger than any before
         wasn't read. Some links drop large texts; the peer then hears nothing from us."""
-        cur = self.send.current
-        if (cur is None or not 0 < self._echo < cur.first_tx or now - cur.first_at < TOO_LARGE
-                or len(cur.payload) <= self._largest):
+        flight = self.send.flight
+        if (flight is None or not 0 < self._echo < flight.first_tx
+                or now - flight.first_at < TOO_LARGE or flight.payload <= self.send.size.works):
             return ""
-        return (f"; a frame with {len(cur.payload) // 1024} KiB of data, more than any before,"
+        return (f"; a frame with {flight.payload // 1024} KiB of data, more than any before,"
                 " never arrived: if the link has a limit for texts, use a smaller mtu")
 
     def _on_syn_ack(self, f: Frame, now: float) -> None:
@@ -325,7 +331,7 @@ class Protocol:
         self._ack_delay.connected(now)
         self.timer.frame_answered(f.echo, now)
 
-    def _on_peer_frame(self, f: Frame, data: Optional[bytes], now: float) -> None:
+    def _on_peer_frame(self, f: Frame, data: Optional[list[bytes]], now: float) -> None:
         """A new frame of this connection, after the peer's handshake."""
         self._heard(f, now)
         if f.flags & F_RST:
@@ -342,23 +348,23 @@ class Protocol:
         if f.flags & F_PING:
             self._owe_now = True
 
-        acked = self.send.acknowledge(f.ack)
-        if acked is not None:
-            self._largest = max(self._largest, len(acked.payload))
+        flight = self.send.flight
+        if self.send.acknowledge(f.ack, now):
             self.timer.data_acked = self.send.bytes_acked > 0
-            if f.echo >= acked.first_tx:
+            if flight is not None and f.echo >= flight.first_tx:
                 self.timer.frame_answered(f.echo, now)
+        elif flight is not None and f.echo >= flight.first_tx:
+            flight.unanswered, flight.since = 0, now  # it has arrived, but the peer is full
 
-        if f.flags & (F_DATA | F_FIN):
+        if f.flags & F_DATA:
             self._busy_at = now
-            if f.seq == self.recv.next_seq and f.flags & F_DATA and self.recv.refuses_data:
-                self._owe_now = True  # say again that we are full, but not that we have it
-            elif f.seq == self.recv.next_seq:
-                self.recv.accept(data, fin=bool(f.flags & F_FIN))
-                self._owe_now = True
+        if data:
+            self._owe_now = True
+            if not (self.recv.refuses_data and any(data)):  # else say again that we are full,
+                self.recv.accept(data, fin=bool(f.flags & F_FIN))  # but not that we have it
                 self._ack_delay.segment_accepted(now, last=self.recv.eof)
-            elif f.seq < self.recv.next_seq:
-                self._on_duplicate(now)
+        elif data is not None:
+            self._on_duplicate(now)
 
         if self.state != State.CLOSED and self.recv.eof and self.send.fin_acked:
             self._set_closed(now)
@@ -407,7 +413,7 @@ class Protocol:
         handshake, for the app to add something. See `AckDelay`."""
         s = self.send
         if (self.state != State.ESTABLISHED or self.error is not None
-                or s.closing or s.peer_hold or s.current is not None or s.has_unsent):
+                or s.closing or s.peer_hold or s.flight is not None or s.has_unsent):
             return 0.0
         return self._ack_delay.left(now)
 
@@ -424,12 +430,17 @@ class Protocol:
             return False  # it can still grow
         return self.send.segment_due(ahead, now, hurry=self._owe_now)
 
-    def add_segment(self, used: int, payload: bytes, flags: int) -> None:
+    def add_segment(self, used: int, payload: bytes, packed: bool) -> None:
         # If the peer's stream has ended, it soon stops listening. Until then our FIN may
         # have to be repeated, and a big frame could just be taking long to arrive.
         fin_apart = self.recv.eof and len(payload) > SMALL
-        if self.send.add_segment(used, payload, flags, fin_apart):
+        if self.send.add_segment(used, payload, packed, fin_apart):
             self._fin_after_eof = self.recv.eof
+
+    def launch(self, now: float) -> None:
+        """Put the segments that have been added into the next frame, if it is time for one."""
+        if not self._too_soon(now, self._spacing.pause):
+            self.send.launch(fin_apart=self.recv.eof)
 
     def frame_due(self, now: float, clobbered: bool) -> Due:
         """``clobbered``: foreign content has replaced a frame on the clipboard since
@@ -444,11 +455,11 @@ class Protocol:
             # Leave the clipboard alone. But a late answer still counts, as a live
             # peer may have got our SYN-ACK.
             return Due.NOTHING
-        cur = self.send.current
-        waiting = (cur is not None or self._owe_later or self._ping_due(now)
+        flight = self.send.flight
+        waiting = (flight is not None or self._owe_later or self._ping_due(now)
                    or self.state in (State.SYN_SENT, State.SYN_RCVD))
         self._rewrites.replaced = waiting and (self._rewrites.replaced or clobbered)
-        news = self._owe_now or (cur is not None and not cur.first_tx)
+        news = self._owe_now or (flight is not None and not flight.first_tx)
         if news and not self._too_soon(now, self._spacing.pause) or self._rewrites.due(now):
             return Due.NOW
         return Due.REPEAT if waiting and self.timer.expired(now) else Due.NOTHING
@@ -459,9 +470,11 @@ class Protocol:
             return self._build_refusal(self._refusal)
         if due == Due.REPEAT:
             self.timer.back_off()
-        elif (self.send.current is not None and not self._rewrites.replaced
+        elif (self.send.flight is not None and not self._rewrites.replaced
                 and self._too_soon(now, self.timer.srtt or 0.0)):
             self._spacing.hasty_frame(self._tx + 1, now)
+        if self._overdue(now):
+            self.send.unanswered()
         self._rewrites.frame_built(now)
         self._tx += 1
         self._owe_now = self._owe_later = False
@@ -471,18 +484,31 @@ class Protocol:
         elif self.state == State.SYN_RCVD:
             flags, payload = F_SYN | F_ACK, self._options
         else:
-            cur = self.send.current
-            if cur is not None:
-                if not cur.first_tx:
-                    cur.first_tx, cur.first_at = self._tx, now
-                seq, payload = cur.seq, cur.payload
-                flags |= cur.flags
+            flight = self.send.flight
+            if flight is not None:
+                if not flight.first_tx:
+                    flight.first_tx, flight.first_at = self._tx, now
+                flight.written += 1
+                segments = self.send.in_flight()
+                seq = segments[0].seq
+                payload = pack_segments((s.packed, s.payload) for s in segments)
+                flags |= F_DATA | (F_FIN if segments[-1].fin else 0)
             if self._ping_due(now):
                 flags |= F_PING
             if self.recv.is_full:
                 flags |= F_HOLD
                 self.recv.told_hold = True
         return self._frame(flags, seq, payload)
+
+    def _overdue(self, now: float) -> bool:
+        """True if the frame in flight should have been answered by now. The timer can't tell, as
+        it starts over with each write, and something may replace our frames all the time."""
+        flight = self.send.flight
+        if flight is None or not flight.since:
+            return False
+        wait = max(self.timer.timeout(), self.send.size.patience(flight.payload))
+        since = max(flight.since, self._away_until)
+        return now - since >= wait * (2 if flight.unanswered else 1)
 
     def build_rst(self) -> Frame:
         self._tx += 1
