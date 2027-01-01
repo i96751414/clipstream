@@ -19,7 +19,9 @@ from .frame import (
     Frame, OPT_SERVICE, OPT_YIELD, ROLE_ACTIVE, ROLE_PASSIVE, pack_options, pack_segments,
     unpack_options,
 )
-from .pacing import CALM, MAX_MAX_POLL, AckDelay, FrameSpacing, RewriteLimit, adaptive_poll
+from .pacing import (
+    CALM, MAX_MAX_POLL, AckDelay, FrameSpacing, RewriteLimit, adaptive_poll, worthwhile,
+)
 from .sizing import SMALL
 from .timer import RetransmitTimer
 from .util import printable
@@ -410,12 +412,22 @@ class Protocol:
     # -- outbound -------------------------------------------------------------
     def reply_wait(self, now: float) -> float:
         """How long to hold back the ACK of the segment just received, or the end of the
-        handshake, for the app to add something. See `AckDelay`."""
+        handshake, for the app to add something. See `AckDelay`. For a `LateSource` that is the
+        longest: ask it too. Something that waits already is no reason not to, as what
+        comes until then still goes along with it."""
         s = self.send
         if (self.state != State.ESTABLISHED or self.error is not None
-                or s.closing or s.peer_hold or s.flight is not None or s.has_unsent):
+                or s.closing or s.peer_hold or s.flight is not None):
             return 0.0
-        return self._ack_delay.left(now)
+        if s.late:
+            wait = self._ack_delay.longest(now)
+        else:
+            wait = 0.0 if s.has_unsent else self._ack_delay.left(now)
+        return worthwhile(wait, self.timer.srtt)
+
+    def answer_wait(self, now: float) -> float:
+        """The same once we wait, and the app may have sent some of its answer."""
+        return 0.0 if self.send.closing else self._ack_delay.left(now)
 
     def _too_soon(self, now: float, pause: float) -> bool:
         """True if a frame written now replaces one we wrote less than ``pause`` ago, which
@@ -437,10 +449,11 @@ class Protocol:
         if self.send.add_segment(used, payload, packed, fin_apart):
             self._fin_after_eof = self.recv.eof
 
-    def launch(self, now: float) -> None:
-        """Put the segments that have been added into the next frame, if it is time for one."""
-        if not self._too_soon(now, self._spacing.pause):
-            self.send.launch(fin_apart=self.recv.eof)
+    def launch(self, now: float) -> bool:
+        """Put the segments that have been added into the next frame, if it is time for one ->
+        whether it was."""
+        return (not self._too_soon(now, self._spacing.pause)
+                and self.send.launch(fin_apart=self.recv.eof))
 
     def frame_due(self, now: float, clobbered: bool) -> Due:
         """``clobbered``: foreign content has replaced a frame on the clipboard since

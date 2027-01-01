@@ -105,7 +105,7 @@ This is only about what is written to the clipboard. To also look at it less oft
 ## What to expect
 
 - **Speed.** All connections share the [speed of the clipboard](performance.md). A small request takes at least
-  a round trip, about 0.2 s if each clipboard access takes 50 ms, and about 0.5 s
+  a round trip, about 0.2 s if each clipboard access takes 50 ms, and about 0.4 s
   [next to a large download](performance.md#several-connections).
 - **Broken connections stay broken.** If a service, a program or clipstream itself breaks off, the program at
   the other end sees its connection reset, not just ended. So it can't take a part for the whole. Before that,

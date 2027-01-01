@@ -17,7 +17,7 @@ from clipstream.frame import (
     OPT_YIELD, ROLE_ACTIVE, pack_options, pack_segments,
 )
 from clipstream.link import FrameLink, MAX_FRAME
-from clipstream.pacing import adaptive_poll
+from clipstream.pacing import MORE, REPLY_WAIT, AckDelay, adaptive_poll, worthwhile
 from clipstream.protocol import Due, Protocol, State
 from clipstream.secure import Cipher
 from clipstream.segment import MAX_INFLATE, MAX_MTU, MAX_RAW, SEGMENT, unpack
@@ -360,6 +360,96 @@ def test_ack_waits_only_for_an_app_that_answers_at_once():
     assert b.reply_wait(now + 1) > 0
     _add(b, b"!", now + 1)
     assert not b.reply_wait(now + 1)                 # nothing to wait for
+
+
+def test_ack_still_waits_if_more_comes_before_the_answer():
+    d = AckDelay()
+    for start in (1.0, 2.0, 3.0):                    # it answers all of a request in parts
+        for t in (0.0, 0.001, 0.002):
+            d.segment_accepted(start + t, last=False)
+        assert 0 < d.left(start + 0.003) < 0.0071
+        d.data_queued(start + 0.004)
+    d.segment_accepted(4.0, last=False)
+    d.segment_accepted(4.02, last=False)             # too late: it only listens
+    assert not d.left(4.02)
+    d.segment_accepted(4.021, last=True)
+    assert d.left(4.021)
+
+    d = AckDelay()
+    d._replies = 0
+    for i in range(3):                               # all in less than REPLY_WAIT
+        d.segment_accepted(5.0 + i * 0.004, last=False)
+        d.data_queued(5.001 + i * 0.004)
+    assert d.left(5.008)
+
+
+def test_ack_follows_soon_after_the_answer():
+    d = AckDelay()
+    d.connected(1.0)
+    assert d.until == 1.0 + REPLY_WAIT
+    d.data_queued(1.001)                             # the first request, with the handshake
+    assert d.until == 1.001 + MORE
+
+    def answer(start, *parts):
+        """-> for how many ms the ACK waits, as seen after each part"""
+        d.segment_accepted(start, last=False)
+        assert d.until == start + REPLY_WAIT
+        out = []
+        for ms in parts:
+            d.data_queued(start + ms / 1000)
+            out.append(round(1000 * (d.until - start), 3))
+        return out
+    more = 1000 * MORE
+    assert answer(2.0, 1) == [1 + more]
+    assert answer(3.0, 1, 2.5) == [1 + more, 2.5 + more]
+    assert answer(4.0, 0, 7) == [2.5, 7 + more]
+    assert answer(5.0, 0, 6) == [7, 6 + more]        # it may take as long again,
+    assert answer(6.0, 0) == [6]
+    assert answer(7.0, 0) == [3]                     # but it seems that it doesn't
+    assert answer(8.0, 9.5) == [1000 * REPLY_WAIT]   # never longer than without an answer
+    d.segment_accepted(9.0, last=False)
+    d.skip()
+    assert not d.left(9.0) and d.took(9.5) == 0.5
+
+
+def test_what_has_come_ends_the_wait_for_an_answer():
+    a, b = _connected()
+    _queue(a, b"?", 1.0)
+    _tell(a, b, 2.0)
+    assert abs(b.answer_wait(2.0) - REPLY_WAIT) < 1e-9
+    _add(b, b"!", 2.0)
+    assert 0 < b.answer_wait(2.0) < MORE + 1e-9 and not b.answer_wait(2.0 + 1.01 * MORE)
+    b.send.closing = True                            # nothing can follow
+    assert not b.answer_wait(2.0)
+
+
+def test_ack_does_not_wait_for_long_if_a_round_trip_is_short():
+    """It costs little to send the answer on its own, as through a file."""
+    assert worthwhile(0.01, None) == worthwhile(0.01, 0.04) == worthwhile(0.01, 9.0) == 0.01
+    assert worthwhile(0.01, 0.02) == 0.005 and worthwhile(0.0, 0.02) == 0.0
+    for late in (False, True):
+        a, b = _connected()
+        b.send.late = late
+        b.timer.srtt = 0.008
+        _queue(a, b"?", 1.0)
+        _tell(a, b, 2.0)
+        assert b.reply_wait(2.0) == 0.002 and 0 < b.reply_wait(2.009) < 0.0011
+
+
+def test_source_that_knows_better_decides_how_long_an_ack_waits():
+    a, b = _connected()
+    b.send.late = True
+    assert not b.reply_wait(2.0)                     # nothing to answer yet
+    for i in range(4):                               # even if it has never answered
+        _queue(a, b"x", 1.0 + i)
+        _tell(a, b, 2.0 + i)
+        assert 0 < b.reply_wait(2.0 + i) < 0.011 and not b.reply_wait(2.02 + i)
+        _add(b, b"small", 2.0 + i)                   # room for an answer all the same
+        assert b.reply_wait(2.0 + i) > 0
+        _segment(b, 2.0 + i)
+        assert not b.reply_wait(2.0 + i)             # no room for more now
+        _tell(b, a, 2.1 + i)
+        _tell(a, b, 2.2 + i)
 
 
 def test_ack_of_the_last_segment_waits_for_our_own_end():
@@ -1074,6 +1164,31 @@ def _size(start=256, largest=4096):
     return FrameSize(start * KIB, largest * KIB, 64 * KIB)
 
 
+def test_frames_stay_small_while_something_small_waits():
+    size = _size()
+    size.hurry()                                      # no reason to change it
+    assert size.now == 256 * KIB and not size.why
+    for _ in range(40):
+        _steady(size, 1, 1.0)
+        size.hurry()
+    assert size.now == 256 * KIB
+    _steady(size, 40, 1.0)                            # nothing small any more
+    assert size.now > 1024 * KIB
+    size.hurry()
+    assert size.now == 256 * KIB and "small" in size.why
+    _steady(size, 8, 1.0)                             # not at once, but it's still possible
+    assert size.now == 256 * KIB
+    _steady(size, 40, 1.0)
+    assert size.now > 1024 * KIB
+
+    size = _size()                                    # not to a size that doesn't arrive
+    size.unanswered(256 * KIB, 2)
+    assert size.now < 256 * KIB
+    now = size.now
+    size.hurry()
+    assert size.now == now
+
+
 def test_answer_that_takes_no_time_to_measure():
     """Windows' clock only ticks every 15 ms."""
     size = _size()
@@ -1124,11 +1239,17 @@ def test_size_that_seemed_no_faster_is_tried_again():
             tried.append(n)
         _steady(size, 1, lambda n: n / (2560 * KIB))
     assert [round(n / 100) for n in tried[::2]] == [1, 3, 7, 15] and len(tried) == 8
-    size = _size()
-    _steady(size, 12, lambda n: n / (256 * KIB))
-    for larger in (256, 512, 1024):                   # faster the second time: start over
+    for restart in (False, True):
+        size = _size()
+        _steady(size, 12, lambda n: n / (256 * KIB))
+        if restart:
+            size.hurry()
         _steady(size, 10, 1.0)
-        assert size.now == larger * KIB
+        assert size.now == (512 if restart else 256) * KIB
+        _steady(size, 10, 1.0)
+        assert size.now == (1024 if restart else 512) * KIB
+        _steady(size, 10, 1.0)                        # faster this time: start over
+        assert size.now == (2048 if restart else 1024) * KIB
 
 
 def test_size_is_judged_by_full_frames_written_once():
@@ -1187,6 +1308,20 @@ def test_limit_just_below_a_size_that_is_not_always_full():
             payload = 64 * KIB
         size.arrived(payload, None)
     assert size.now == 64 * KIB and failed <= 4, failed
+
+
+def test_large_frame_that_fails_after_something_small_had_to_wait():
+    """The size has gone back before, so half of that isn't half of what failed."""
+    size = _size()
+    for _ in range(2):
+        while size.now < 1024 * KIB:
+            _steady(size, 1, 1.0)
+        size.hurry()
+        for times in (1, 2):
+            size.unanswered(1024 * KIB, times)
+        _steady(size, 4, 1.0)
+    _steady(size, 99, 1.0)
+    assert size.now == 512 * KIB
 
 
 def test_first_frame_that_is_lost_by_chance():
@@ -1370,6 +1505,61 @@ def test_late_source():
     _add(a, b"3", 9.7)                                 # too late
     _tell(b, a, 9.8)
     assert not a.segment_due(False, 99.0) and not a.send.has_undelivered
+
+
+def _late(size):
+    """-> two ends, and what makes segments of a late source, as often as it is time to, and
+    says how many and if they were launched. Each takes ``used`` bytes, and has ``payload``."""
+    a, b = _connected(a_opts=dict(size=FrameSize(size, size, 100)))
+    a.send.late = True
+
+    def make(ahead, now, used=100, payload=100):
+        made = 0
+        while a.segment_due(ahead, now):
+            data = a.send.source.take(used)
+            a.add_segment(len(data), data[:payload], False)
+            made += 1
+        return made, a.launch(now)
+    return a, b, make
+
+
+def test_frame_of_a_late_source_is_made_ahead_but_for_the_last_segment():
+    a, b, make = _late(400)
+    waiting = a.send.source._data
+    waiting += bytes(1100)
+    assert make(False, 2.0) == (4, True)
+    _tell(a, b, 2.0)
+    b.recv.take(None)
+    assert make(True, 2.0) == (3, False) and make(True, 2.0) == (0, False)
+    waiting[:0] = b"small"                            # goes first, as `Mux` does it
+    _tell(b, a, 2.1)
+    assert make(False, 2.1) == (1, True)
+    assert _data(_tell(a, b, 2.1)) == bytes(300) + b"small" + bytes(95)
+
+    assert len(waiting) < 400 and make(True, 2.1) == (0, False)   # may not fill one
+    waiting += bytes(400 - len(waiting))
+    a.send.peer_hold = True
+    assert make(True, 2.1) == (0, False)
+    a.send.peer_hold = False
+    assert make(True, 2.1) == (1, False)              # the rest wouldn't
+
+    a, b, make = _late(100)                           # no room for two
+    a.send.source._data += bytes(1000)
+    assert make(False, 2.0) == (1, True) and make(True, 2.0) == (0, False)
+
+
+def test_less_data_in_a_frame_while_something_small_waits():
+    for hurried, used, most, ahead in ((False, 600, 7, 5), (True, 600, 3, 1), (True, 300, 6, 4)):
+        a, b, make = _late(400)
+        a.send.hurried = hurried
+        a.send.source._data += bytes(20_000)          # compresses well
+        assert make(False, 2.0, used=used, payload=10) == (most, True)
+        _tell(a, b, 2.0)
+        b.recv.take(None)
+        assert make(True, 2.0, used=used, payload=10) == (ahead, False)
+        _tell(b, a, 2.1)
+        assert make(False, 2.1, used=used, payload=10) == (most - ahead, True)
+        assert len(a.send.in_flight()) == most
 
 
 def test_more_that_comes_while_a_segment_is_filled_is_no_late_answer():

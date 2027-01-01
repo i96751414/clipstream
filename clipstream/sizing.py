@@ -66,6 +66,15 @@ class FrameSize:
             if len(self._took) >= SAMPLES:
                 self._judge(sum(self._took) / len(self._took))
 
+    def hurry(self) -> None:
+        """Something small had to wait for a frame. A large one is faster, but what comes after
+        it waits longer, and that matters more: to who has asked for something, and to others
+        that share the clipboard. So go back to the first size, and start over."""
+        self._busy, self._failed = 0.0, 0
+        if self.now > self._start:
+            self._good = self._start
+            self._change(self._start, "something small had to wait")
+
     def _judge(self, took: float) -> None:
         rate = self.now / took if took > 0 else float("inf")
         self._took.clear()
@@ -94,10 +103,11 @@ class FrameSize:
         elif times >= 2:             # once, it may just have been lost
             self._lost, self._losses = payload, self._losses + 1
             # If it is larger than all that arrived, the limit may be below it. Else the link may
-            # have changed, but it is more likely to be chance
+            # have changed, but it is more likely to be chance. `now` may be less than what
+            # failed, if something small had to wait meanwhile
             if self._losses >= (2 if payload > self.works else CHANGED):
                 self._losses = 0
-                self._good = self._largest = max(self._smallest, self.now // 2)
+                self._good = self._largest = max(self._smallest, self.now // 2, payload // 2)
                 self.works = min(self.works, self._good)
             self._change(self._smallest, "frames don't arrive")
 

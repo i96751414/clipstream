@@ -69,16 +69,28 @@ for files, a look costs almost nothing, so there is little to gain.
 
 With [`forward`](forward.md), all connections share this speed, and take turns. As the clipboard carries
 everything in order, it also matters how much is waiting already. So `forward` queues nothing: it chooses what to
-send while a frame is being filled. A small request then only waits for the frame that is on its way. In the same
-model, at 50 ms per operation:
+send while a frame is being filled. Most of a frame is compressed while the one before is on its way, but the last
+part only once that has arrived, so that it can take what has come meanwhile. A small request then only waits for the
+frame that is on its way: a connection that had nothing to send gets the first turn, once until all others had one. In
+the same model, at 50 ms per operation:
 
 | next to a stream that sends all it can | small request, there and back | speed of that stream |
 |---|---:|---:|
-| incompressible | ~0.5 s | ~0.9 MiB/s |
-| source code | ~0.5 s | ~3.3 MiB/s |
+| incompressible | ~0.4 s | ~1.0 MiB/s |
+| source code | ~0.4 s | ~3.5 MiB/s |
 
 On its own, such a request takes about 0.2 s. With the connection's buffer of 8 MiB full, it would be about 9 s
 for incompressible data. The benchmark calls these `mux-random` and `mux-source`.
+
+That is the frame on its way, the one with the request, and the answer, which goes along with the ACK of that. So an
+ACK waits for it, up to 10 ms or a quarter of a round trip, but only for connections that usually are answered that
+fast. It costs the other stream about 2% of its speed.
+
+If a stream sends all it can for long, the frames [grow](#choosing---mtu). That makes it faster, but a small request
+would wait for a larger frame. So they only grow while nothing small has to wait, and go back to the first size once
+something has. The first request after a quiet time may still wait for a large one; `--max-mtu 256` on the side that
+sends much avoids that too. With a larger `--mtu`, a request waits longer: some 0.5 s with 1 MiB. Meanwhile there is
+less data in a frame that compresses well, some 1.6 MiB, as compressing and unpacking it takes time too.
 
 ## Choosing `--mtu`
 

@@ -32,7 +32,7 @@ Dependencies point inwards, from the edges to the core:
 
 ```
 cli ──> transfer, pipe ──> stream ──> frame, secure, encoding, transport
- ├────> forward ──> mux ─────┘                                    │
+ ├────> forward ──> mux ─────┴──> pacing                          │
  │         └──────> socks                                         │
  ├────> clipboard (platform adapters) ──> command, wayland ───────┤
  ├────> via (files, commands) ──> command, encoding (its tag) ────┘

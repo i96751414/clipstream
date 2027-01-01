@@ -31,6 +31,7 @@ import time
 from types import TracebackType
 from typing import Optional, Self
 
+from .pacing import REPLY_WAIT, AckDelay
 from .stream import Connection, ConnectionError, ConnectionTimeout
 from .util import MAX_WAIT, printable, wait_until
 
@@ -55,6 +56,10 @@ MAX_URGENT = 16 * MAX_STREAMS  # chunks other than data. Only a peer that floods
 
 READ_SIZE = 256 * 1024
 MIN_PIECE = 256              # of a stream's data, though it may not all fit in a frame
+HURRY = 5.0                  # seconds after something small in which more may follow
+CONFIRM = 1.0                # seconds after which the peer learns that a stream is open although
+                             # there is no data for it
+PLENTY = MIN_BUFFER // 2     # so much waits to be sent that it may fill a large frame
 
 
 class StreamError(ConnectionError):
@@ -87,12 +92,16 @@ class Stream:
         self._unsent = bytearray()
         self._capacity = MIN_BUFFER  # of that
         self._crowded = False        # it has been full since it was last empty
+        self._divided = False        # what is in there is the rest of something larger
         self._offered = 0            # what the mux counts as waiting
         self._credit = MIN_WINDOW    # what we may still send
         self._closing = False        # no more data will be added
         self._resetting = False      # the same, but without a proper end
         self._end_sent = False
-        self._scheduled = False      # waiting for its turn
+        self._scheduled = False      # in `Mux._first` or `Mux._turns`
+        self._ack_delay = AckDelay()  # whether the app answers what it gets at once
+        self._low_until = 0.0        # until when an ACK waits for a larger window
+        self._new = not ours         # our app hasn't sent anything yet
         self._moved = 0.0            # when some was sent, or added to nothing
 
     # -- for the side that accepts --------------------------------------------
@@ -102,7 +111,13 @@ class Stream:
         with self._cond:
             if self._dropped or not self._ended:
                 self._check()
-            if self._error is None:
+            if self._error is not None:
+                return
+            if self._unread or self._ended:  # so the peer didn't wait for this
+                self._mux._confirm_later(self)
+            else:
+                self._ack_delay.data_queued(time.monotonic())
+                self._mux._find_answer_until()
                 self._mux._urgent_chunk(self, OPENED)
 
     # -- for the side that opens ----------------------------------------------
@@ -130,6 +145,7 @@ class Stream:
         `Connection.send`."""
         deadline = None if timeout is None else time.monotonic() + timeout
         with memoryview(data).cast("B") as mv, self._cond:
+            self._answered()
             off = 0
             while off < len(mv):
                 left = None if deadline is None else deadline - time.monotonic()
@@ -157,6 +173,7 @@ class Stream:
             if self._resetting:
                 raise StreamError("send side already closed")
             self._closing = True
+            self._answered()
             self._cond.notify_all()
             self._mux._schedule(self)
 
@@ -176,8 +193,7 @@ class Stream:
                 return b""
             out = bytes(self._unread[:n])
             del self._unread[:n]
-            if not self._ended and self._error is None:
-                self._mux._update_window(self)
+            self._mux._update_window(self)
             self._mux._release(self)
             return out
 
@@ -217,6 +233,20 @@ class Stream:
                 self._mux._release(self)
 
     # -- lock held ------------------------------------------------------------
+    def _answered(self) -> None:
+        now = time.monotonic()
+        if self._new:
+            self._new = False
+            slow = self._ack_delay.took(now) > REPLY_WAIT
+            self._mux._slow = self._mux._slow + 1 if slow else 0
+        self._ack_delay.data_queued(now)
+        self._mux._find_answer_until()
+
+    @property
+    def _ack_at(self) -> float:
+        """Until when to hold back the ACK of what has come for this stream."""
+        return max(self._ack_delay.until, self._low_until)
+
     def _wait_taken(self, patience: float) -> None:
         """Wait until what was sent, and the end if it was, is on its way, or the stream has
         failed, or the peer has made no room for more for ``patience`` seconds."""
@@ -278,11 +308,21 @@ class Mux:
         self._partial = bytearray(HELLO)          # rest of what didn't fit in a frame
         self._urgent: collections.deque[bytes] = collections.deque()
         self._urgent_size = 0
-        self._turns: collections.deque[Stream] = collections.deque()     # with data to send
+        self._first: collections.deque[Stream] = collections.deque()     # with data to send,
+        self._turns: collections.deque[Stream] = collections.deque()     # and after their first
+                                                  # turn. Until the next, they may have none
         self._offered = 0                         # sum of what the streams could send
         self._waiting = 0                         # that, and what is in the first two
         self._extra = 0                           # sum of what windows are over MIN_WINDOW
         self._extra_buffer = 0                    # ... and buffers over MIN_BUFFER
+        self._room: dict[Stream, None] = {}       # with a larger window, but that can wait
+        self._confirmed: list[Stream] = []        # the peer should know, but that can wait
+        self._confirm_at = 0.0                    # ... until then
+        self._answering: dict[Stream, None] = {}  # have got something that the app may answer
+        self._answer_until = 0.0                  # all of them have, then
+        self._slow = 0                            # new streams in a row that got their first
+                                                  # answer too late to go with an ACK
+        self._hurried_until = 0.0                 # see `hurried`
         self._cut_short = False                   # the peer closed before we had sent all
 
         self._reader = threading.Thread(target=self._read, name="clipstream-mux", daemon=True)
@@ -377,8 +417,10 @@ class Mux:
             self._forget(s)
         # Without an error, `accept` still returns those the peer had opened, as some may be
         # complete.
+        self._first.clear()
         self._turns.clear()
         self._urgent.clear()
+        self._confirmed.clear()
         self._urgent_size = 0
         self._count_waiting()
         self._changed.notify_all()
@@ -388,12 +430,14 @@ class Mux:
         self._waiting = len(self._partial) + self._urgent_size + self._offered
 
     def _offer(self, s: Stream) -> None:
-        """Count what ``s`` could send now, and give it a turn if that is something."""
+        """Count what ``s`` could send now, and give it a turn if that is something. Before all
+        others, if it had nothing for a while: it probably has little, and somebody waits for it.
+        But only once until each of them had one, or many such streams could leave them none."""
         self._offered += s._sendable - s._offered
         s._offered = s._sendable
         if s._offered and not s._scheduled:
             s._scheduled = True
-            self._turns.append(s)
+            (self._turns if s._divided else self._first).append(s)
 
     def _urgent_chunk(self, s: Stream, kind: int, payload: bytes = b"") -> None:
         if not self._over:
@@ -410,15 +454,36 @@ class Mux:
         if s._offered:
             self._conn.data_waiting()
 
-    def _update_window(self, s: Stream) -> None:
-        """Let the peer send more once a good part of what it may send has been read."""
-        if s._limit - s._window - len(s._unread) < s._limit // 4:
+    def _confirm_later(self, s: Stream) -> None:
+        """Tell the peer that ``s`` is open when there is data to send. A frame only for this
+        would have to be acknowledged before the answer could be sent, and that comes soon."""
+        if not self._confirmed:
+            self._confirm_at = time.monotonic() + CONFIRM
+        self._confirmed.append(s)
+
+    def _find_answer_until(self) -> None:
+        """A stream has got its answer: find out how long to wait for those of others."""
+        now = time.monotonic()
+        if self._answer_until > now:
+            self._answering = {s: None for s in self._answering if s._ack_at > now}
+            self._answer_until = max((s._ack_at for s in self._answering), default=0.0)
+
+    def _update_window(self, s: Stream, along: bool = False) -> None:
+        """Let the peer send more once a good part of what it may send has been read. While it
+        has enough left, wait until this can go ``along`` with data, as in `_confirm_later`."""
+        if (s._ended or s._error is not None
+                or s._limit - s._window - len(s._unread) < s._limit // 4):
+            return
+        if not along and s._window >= s._limit // 2:
+            self._room[s] = None
             return
         if s._limit < MAX_WINDOW and self._extra + s._limit <= EXTRA_WINDOW:
             self._extra += s._limit
             s._limit *= 2
         more = s._limit - s._window - len(s._unread)
         s._window += more
+        s._low_until = 0.0
+        self._find_answer_until()
         self._urgent_chunk(s, WINDOW_UPDATE, struct.pack(">I", more))
 
     def _forget(self, s: Stream) -> None:
@@ -455,24 +520,43 @@ class Mux:
     # -- for the connection ---------------------------------------------------
     @property
     def waiting(self) -> int:
+        if self._confirmed and not self._waiting:
+            return int(time.monotonic() >= self._confirm_at)
         return self._waiting
+
+    def reply_wait(self, now: float) -> float:
+        return max(0.0, self._answer_until - now)
+
+    def hurried(self, now: float) -> bool:
+        return now < self._hurried_until
 
     def take(self, n: int) -> bytes:
         """Chunks to go in the frame that is being made, up to ``n`` bytes. What doesn't fit
         of the last one goes first in the next."""
         with self._lock:
-            out, self._partial = self._partial, bytearray()
+            out, along = self._partial, self.waiting > 0
+            self._partial = bytearray()
+            if along:
+                for s in self._confirmed:
+                    out += _chunk(s, OPENED)
+                self._confirmed.clear()
+                for s in self._room:
+                    self._update_window(s, along=True)
+                self._room.clear()
             while len(out) < n:
                 if self._urgent:
                     chunk = self._urgent.popleft()
                     self._urgent_size -= len(chunk)
                     out += chunk
-                elif self._turns:
-                    s = self._turns.popleft()
-                    s._scheduled = False
+                elif self._first or self._turns:
+                    first = bool(self._first)
+                    s = (self._first or self._turns).popleft()
                     for chunk in self._take_turn(s, n - len(out)):
                         out += chunk
                     self._offer(s)
+                    s._scheduled = first or s._offered > 0
+                    if s._scheduled:
+                        self._turns.append(s)
                 else:
                     break
             self._partial = out[n:]
@@ -495,6 +579,9 @@ class Mux:
                 self._enlarge(s)
                 s._crowded = False
             s._cond.notify_all()
+            if not s._unsent and not s._divided and self._offered - s._offered >= PLENTY:
+                self._hurried_until = time.monotonic() + HURRY
+            s._divided = bool(s._unsent)
         if s._has_work and not s._unsent:
             chunks.append(_chunk(s, END))
             s._end_sent = True
@@ -577,8 +664,10 @@ class Mux:
                 raise ConnectionError("invalid data: more than allowed")
             s._window -= len(payload)
             s._unread += payload
+            self._received(s)
         elif kind == END:
             s._ended = True
+            self._received(s)
             self._drop_if_finished(s)
         elif kind == OPENED and ours:
             s._opened = True
@@ -590,6 +679,22 @@ class Mux:
         else:
             raise ConnectionError("invalid data: unknown request")
         s._cond.notify_all()
+
+    def _received(self, s: Stream) -> None:
+        """Something has come for the app that uses ``s``. The ACK follows once we have read all
+        of the frame, or a moment later if there may be an answer."""
+        now = time.monotonic()
+        s._ack_delay.segment_accepted(now, last=s._ended)
+        # Nor can the peer go on without a larger window if it has used up most of it.
+        low = not s._ended and s._window < s._limit // 2
+        s._low_until = now + REPLY_WAIT if low else 0.0
+        if self._answer_until <= now:
+            self._answering.clear()
+        self._answering[s] = None
+        self._answer_until = max(self._answer_until, s._ack_at)
+        if s._new and self._slow >= 2 and (s._unread or s._ended):
+            s._ack_delay.skip()  # it has nothing to go by yet, but the last ones have
+            self._find_answer_until()
 
     def _on_open(self, ours: bool, number: int, target: bytes) -> None:
         if ours or number != self._last[False] + 1 or len(target) > MAX_TARGET:
@@ -605,6 +710,7 @@ class Mux:
             self._reset(s, "closed" if self._closing else "too many streams", 0)
             return
         self._streams[s._key] = s
+        self._received(s)
         self._incoming.append(s)
         self._changed.notify_all()
 
