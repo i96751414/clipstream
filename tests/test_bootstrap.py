@@ -1,5 +1,6 @@
 """`clipstream bootstrap`: the text it makes, pasted somewhere without clipstream."""
 import ast
+import bz2
 import io
 import os
 import re
@@ -227,6 +228,19 @@ def test_old_python_is_told_so():
                                     {"__file__": "clip.py"}))
 
 
+def test_python_without_bz2():
+    """One that was built from source, where its headers were missing. Only the script needs it."""
+    blocked = "import runpy, sys; sys.modules['_bz2'] = None; sys.argv = sys.argv[1:]; "
+    p = Pasted(bootstrap.script())
+    assert failed(p.python("-c", blocked + "runpy.run_path('clip.py', run_name='__main__')",
+                           "clip.py", "--help"), "without bz2")
+    cli_code = blocked + "runpy.run_module('clipstream', run_name='__main__')"
+    helped = p.python("-c", cli_code, "clipstream", "--help", PYTHONPATH=ROOT)
+    assert helped.returncode == 0 and "usage" in helped.stdout, helped.stderr
+    assert failed(p.python("-c", cli_code, "clipstream", "bootstrap", "--print", PYTHONPATH=ROOT),
+                  "without bz2")
+
+
 def test_text_is_easy_to_paste():
     text = bootstrap.script()
     assert re.fullmatch(r"[\n -~]*", text)
@@ -235,9 +249,9 @@ def test_text_is_easy_to_paste():
 
 
 def test_text_does_not_depend_on_when_and_where():
-    """Apart from the version of zlib."""
+    """Apart from the version of bz2."""
     made = []
-    with mock.patch.object(bootstrap.zlib, "compress", lambda data, _: made.append(data) or b""):
+    with mock.patch.object(bz2, "compress", lambda data: made.append(data) or b""):
         bootstrap.script()
     with zipfile.ZipFile(io.BytesIO(made[0])) as z:
         assert {(i.date_time, i.create_system) for i in z.infolist()} == \

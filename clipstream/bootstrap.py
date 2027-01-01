@@ -17,7 +17,6 @@ import os
 import shutil
 import textwrap
 import zipfile
-import zlib
 from importlib import resources
 
 # Has to parse in any Python, to be able to say that it is too old. The data comes last,
@@ -40,7 +39,12 @@ sys.path.sort(key=lambda p: os.path.realpath(p) == folder)
 if folder != os.path.dirname(os.path.realpath(sys.executable)):
     sys.path[:] = [p for p in sys.path if os.path.realpath(p) != folder]
 
-import base64, hashlib, importlib.abc, importlib.util, io, zipfile, zlib
+import base64, hashlib, importlib.abc, importlib.util, io, zipfile
+
+try:
+    import bz2
+except ImportError:
+    sys.exit("this Python was built without bz2, which this script needs: use another one")
 
 
 class Package(importlib.abc.ExecutionLoader):
@@ -79,7 +83,7 @@ def run(sha256, data):
         data = b""
     if hashlib.sha256(data).hexdigest() != sha256:
         sys.exit("this script is damaged: copy it again")
-    sys.meta_path.insert(0, Package(zlib.decompress(data)))
+    sys.meta_path.insert(0, Package(bz2.decompress(data)))
     from clipstream.cli import main
     sys.exit(main(pasted=True))
 
@@ -99,15 +103,19 @@ sys.exit(main())
 
 def script() -> str:
     """-> the text of the script. ASCII only."""
+    try:
+        import bz2  # only here, as a Python that was built from source may not have it
+    except ImportError:
+        raise RuntimeError("this Python was built without bz2, which the script needs") from None
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as z:
         for name, content in _sources().items():
             # With a fixed date and system, so that the text only depends on the source
-            # and on the version of zlib.
+            # and on the version of bz2.
             info = zipfile.ZipInfo(f"clipstream/{name}")
             info.create_system = 3
             z.writestr(info, content)
-    data = zlib.compress(out.getvalue(), 9)  # smaller than each file by itself
+    data = bz2.compress(out.getvalue())  # a fifth smaller than with zlib
     text = textwrap.fill(base64.b64encode(data).decode("ascii"), 76)
     return _TEMPLATE % (hashlib.sha256(data).hexdigest(), text)
 
