@@ -30,7 +30,7 @@ import time
 from typing import IO, Optional
 
 from . import command
-from .encoding import looks_like_frame
+from .encoding import version_of
 from .transport import Holds, Transport, TransportBusy, TransportError
 from .util import printable
 
@@ -84,7 +84,7 @@ class FileSlot:
                     raise TransportError(f"{e}. If it holds something else, that would be lost: "
                                          "delete it, or choose another file") from None
                 time.sleep(RETRY)
-        if held is not None and not looks_like_frame(held):
+        if held is not None and version_of(held) is None:
             raise TransportError(f"{self.path} holds something else, which would be lost: "
                                  "delete it, or choose another file")
 

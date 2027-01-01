@@ -4,7 +4,7 @@ import base64
 from _util import main, rand_bytes
 
 from clipstream.encoding import (
-    BASE64, FOR, KNOWN, RAW, TAG, looks_like_frame, unwrap, wrap,
+    BASE64, FOR, KNOWN, RAW, TAG, VERSION, unwrap, version_of, wrap,
 )
 from clipstream.transport import Holds
 
@@ -34,7 +34,7 @@ def test_everything_that_a_slot_can_hold_has_an_encoding():
 
 def test_tags_are_told_apart():
     for a in KNOWN:
-        assert looks_like_frame(a.tag) and a.tag.startswith(TAG)
+        assert version_of(a.tag) == VERSION and a.tag.startswith(TAG)
         assert not any(b.tag.startswith(a.tag) for b in KNOWN if b is not a)
 
 
@@ -54,10 +54,12 @@ def test_foreign_content():
 
 
 def test_what_looks_like_a_frame():
-    for held in (wrap(b"abc"), wrap(b"abc", BASE64), b"CS1:B:!", b"CS2:AAAA", b"CS12:x"):
-        assert looks_like_frame(held), held
-    for held in (b"", b"copied", b"CS:", b"CS1", b" " + wrap(b"abc")):
-        assert not looks_like_frame(held), held
+    for held, version in ((wrap(b"abc"), VERSION), (wrap(b"abc", BASE64), VERSION),
+                          (b"CS1:B:!", 1), (b"CS2:AAAA", 2), (b"CS12:x", 12)):
+        assert version_of(held) == version, held
+    # Python refuses to convert a number that is too long.
+    for held in (b"", b"copied", b"CS:", b"CS1", b" " + wrap(b"abc"), b"CS" + b"1" * 9999 + b":"):
+        assert version_of(held) is None, held
 
 
 if __name__ == "__main__":

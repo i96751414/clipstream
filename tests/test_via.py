@@ -17,7 +17,7 @@ from _util import FAST, SharedSlot, Slot, connect, main, one_way, raises, rand_b
 
 import clipstream
 from clipstream import command, via
-from clipstream.encoding import BASE64, looks_like_frame
+from clipstream.encoding import BASE64, version_of
 from clipstream.frame import F_ACK, Frame, ROLE_ACTIVE
 from clipstream.link import FrameLink
 from clipstream.transport import Holds, Transport, TransportBusy, TransportError
@@ -690,7 +690,7 @@ def test_frame_written_in_place_is_noticed():
         parts = [token for token, held in seen if held not in (None, old, new)]
         assert parts and done not in parts, len(old)
         # Else the peer would take it for something else that has been copied.
-        assert all(held is None or looks_like_frame(held) for _, held in seen), len(old)
+        assert all(held is None or version_of(held) for _, held in seen), len(old)
 
 
 # -- commands ----------------------------------------------------------------------

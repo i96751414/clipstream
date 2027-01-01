@@ -13,8 +13,9 @@ read and written, with the time.
   `--role`, and for `pipe` and `forward` if exactly one side has `--listen`.
 - copying text by hand works, in both directions. Some remote desktops only allow one.
 
-**`... its frames can't be decoded: different password or version?`**: there is a peer, but it uses
-another password, or a version of clipstream with another protocol. With [`--via`](via.md), it may also be that one
+**`... its frames can't be decoded: ...`**: there is a peer, but it uses another password, or only one side uses one. Or
+it is a version of clipstream with another protocol: then the message says so, and `clipstream --version` shows which
+version each side has. With [`--via`](via.md), it may also be that one
 side writes to a file, and the command that the other reads it with doesn't print all bytes unchanged. Let the first
 write with a command too, then the file only holds text.
 
