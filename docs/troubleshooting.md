@@ -58,8 +58,8 @@ over which requests are answered usually stalls only once or twice; with both si
 it can still happen now and then.
 
 In a long transfer, it may also be an attempt to send more at a time, which fails if the link has a limit. That costs
-about 5 s, once. `--debug` says so: `frame size is now ...`. With `--mtu 256`, there are no such attempts. If you know
-the limit, [choose the size](performance.md#choosing---mtu) by it instead: that is faster, too.
+about 5 s, once. `--debug` says so: `frame size is now ...`. With `--max-mtu 256`, there are no such attempts. If you
+know the limit, [choose the size](performance.md#choosing---mtu) by it instead: that is faster, too.
 
 ## Windows flicker, or lose the focus
 

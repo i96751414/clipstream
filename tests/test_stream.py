@@ -118,15 +118,15 @@ def test_frames_are_logged_and_nothing_is_printed():
 def test_new_size_of_the_frames_is_logged():
     s = SharedSlot()
     # Nothing gets lost. So no frame may be repeated, or its time doesn't count.
-    a, b = connect(Slot(s), Slot(s), compress=False, rtx_base=2.0, rtx_cap=8.0)
+    a, b = connect(Slot(s), Slot(s), compress=False, max_mtu=512 * 1024, rtx_base=2.0, rtx_cap=8.0)
     a._send.size.try_after = 0
     # Whether it is faster is up to chance, as all of them take next to no time
     with _logged() as seen, mock.patch.object(sizing, "GAIN", 0):
         a.send(data := rand_bytes(2_000_000))
         assert b.recv_exact(len(data), timeout=10) == data
     a.abort(); b.abort()
-    assert [s for s in seen if "size" in s][0] == \
-        "active frame size is now 512 KiB: trying a larger size"
+    assert [s for s in seen if "size" in s] == \
+        ["active frame size is now 512 KiB: trying a larger size"]
 
 
 def test_with_block():

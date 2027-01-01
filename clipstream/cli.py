@@ -92,6 +92,7 @@ def _make_conn(args: argparse.Namespace, backend: Backend | ViaTransport,
         active=active,
         password=_password(args),
         mtu=args.mtu and args.mtu * 1024,
+        max_mtu=args.max_mtu and args.max_mtu * 1024,
         compress=not args.no_compress,
         poll=args.poll or backend.poll,
         max_poll=args.max_poll,
@@ -178,8 +179,11 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--mtu", type=_mtu, metavar="KIB",
                    help="max data per clipboard write in KiB, after compression; "
                         "the clipboard text is a third larger. Less is used if the link doesn't "
-                        "take that (default: start with 256, and try up to 4096 in a long "
-                        "transfer)")
+                        "take that (default 256)")
+    p.add_argument("--max-mtu", type=_mtu, metavar="KIB",
+                   help="in a long transfer, also try more per write than --mtu, up to this, and "
+                        "keep to it if it is faster (default 4096, but with --mtu: never more "
+                        "than that)")
     p.add_argument("--poll", type=_positive, metavar="S",
                    help="clipboard poll interval in seconds (default "
                         f"{FAST_POLL:g} on Windows, macOS, most of Wayland and for files, else "
@@ -287,6 +291,8 @@ def _misfits(args: argparse.Namespace) -> str:
             return "each -L and -D needs a port of its own"
     if args.via and (args.via_in or args.via_out):
         return "use either --via, or --via-in and --via-out"
+    if args.mtu and args.max_mtu and args.max_mtu < args.mtu:
+        return "--max-mtu can't be less than --mtu"
     if bool(args.via_in) != bool(args.via_out):
         return "--via-in and --via-out need each other"
     if (args.via or "").startswith("cmd:"):

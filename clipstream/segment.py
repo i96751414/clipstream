@@ -5,7 +5,7 @@ from __future__ import annotations
 import zlib
 from typing import Optional, Protocol
 
-from .frame import unpack_segments
+from .frame import MAX_SEGMENTS, unpack_segments
 
 MIN_MTU = 128
 MAX_MTU = 64 * 1024 * 1024
@@ -13,6 +13,7 @@ SEGMENT = 64 * 1024          # bytes, compressed. A frame holds as many as its s
                              # can't be smaller. As text, one has 88 KB, which even the Cloud
                              # Clipboard of Windows takes
 PER_FRAME = 4                # segments that don't have that many bytes
+MAX_FULL = MAX_SEGMENTS // 2  # segments in a frame if all are full. There may be some that aren't
 MAX_RAW = (4 * 1024 * 1024 + 65536) // PER_FRAME  # most uncompressed data we pack in one. So a
                              # frame holds a bit more than the largest window of a `Mux` stream,
                              # for the headers of its chunks: or they are left over, and get a
