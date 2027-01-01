@@ -140,3 +140,7 @@ locked-down RDP or Citrix clipboard may violate that system's policy: make sure 
 | [Library](docs/library.md) | the `Connection` and `Mux` APIs, and your own transports |
 | [Protocol](docs/protocol.md) | how to build a reliable stream on a single slot |
 | [Development](docs/development.md) | tests, benchmarks, architecture |
+
+## License
+
+[MIT](LICENSE)
