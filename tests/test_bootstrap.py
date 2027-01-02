@@ -162,8 +162,12 @@ def test_stopped_install_leaves_nothing():
         return  # nothing to catch: a process is ended without notice
     for sig in (signal.SIGTERM, signal.SIGHUP):
         folder = os.path.join(tempfile.mkdtemp(), "new")
+        # Many short pauses, as a signal that comes just before one doesn't end it.
         code = ("import sys, time; from clipstream import bootstrap, cli\n"
-                "bootstrap._write = lambda *_: (print('writing', flush=True), time.sleep(20))\n"
+                "def write(*_):\n"
+                "    print('writing', flush=True)\n"
+                "    for _ in range(200): time.sleep(0.1)\n"
+                "bootstrap._write = write\n"
                 "sys.exit(cli.main(['install', sys.argv[1]], pasted=True))")
         p = subprocess.Popen([sys.executable, "-c", code, folder], cwd=ROOT, text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
